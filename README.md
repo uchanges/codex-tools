@@ -9,7 +9,7 @@
 
 > 本工具旨在帮助开发者高效管理多个 Codex 与 Antigravity 账号，支持一键切号、配额监控、应用多开隔离及本地 API 聚合服务。
 
-**核心功能**：一键切号 · 多账号管理 · 应用多开 · 配额监控 · Codex API 服务 · 唤醒任务 · 2FA 管理 · 插件联动
+**核心功能**：一键切号 · 多账号管理 · 应用多开 · 配额监控 · Codex API 服务 · 代理管理 · MCP & Skills 管理 · 唤醒任务 · 2FA 管理 · 插件联动
 
 **界面语言**：支持 18 种语言（简体中文 · 繁體中文 · English · 日本語 · Deutsch · Español · Français · Italiano · 한국어 · Português · Русский · Türkçe · Polski · Čeština · العربية · Tiếng Việt · Bahasa Indonesia 等）
 
@@ -50,6 +50,7 @@
 - **纯 Rust 原生宿主引擎**：API 服务统一由宿主进程内的 Rust 引擎运行，已移除 Go sidecar 与切换入口，不再依赖 Go 工具链或外部 sidecar；升级时自动迁移旧配置并保留账号池、代理、端口、API Key 与历史记录，实例网关按 profile 隔离
 - **多协议兼容**：支持 Responses HTTP/SSE/WebSocket、上下文压缩（`/v1/responses/compact`），以及 Chat Completions、Anthropic（Claude）、Gemini、Ollama 协议兼容
 - **多账号池与自动能力兜底**：支持多种账号路由策略、并发限制与配额预留；当当前账号不支持请求所需能力时，自动在当前 Key 已授权账号池内匹配兼容账号（仅针对明确执行前拒绝且历史完整、可安全迁移的请求换号，不重放已输出或状态不明请求；Files、向量库与容器管理接口除外）
+- **混合账号池中的 Tool Search**：如果第三方 Responses 账号也提供同名模型但未声明支持 Tool Search，可在 API 服务的「禁用模型」中为冲突的第三方账号排除该模型 ID，或通过独立 Key 的自定义账号池限制兼容账号
 - **请求身份对照与上下文续接**：请求记录「详情」可对照客户端原始 `Session-Id`、`Thread-Id` 及每次上游尝试的请求头、账号与传输方式；基于本地 `codex_native_api/identity.sqlite`（实例网关使用各自 profile 目录内的 `native-identity.sqlite`）保存跨账号续接历史缓存（单检查点上限 8 MiB、总计 64 MiB、最多 128 个检查点），原样保留 reasoning、compaction、工具与子 Agent 密文及 `item.id` / `call_id`
 - **语音反代与音频转写**：支持 Codex backend 实时语音路由与 `/transcribe` 入口，并提供 `/v1/audio/transcriptions`、`/v1/audio/translations`、`/v1/audio/speech` 及无 `/v1` 别名；请求上限 26 MiB、超时 2 分钟，音频内容不写入请求快照
 
@@ -72,6 +73,7 @@
 
 - **独立账号与目录**：每个实例拥有独立的 `CODEX_HOME` 与启动参数
 - **会话与配置治理**：支持快速配置、`config.toml` 与模型目录管理、跨实例会话同步 / 导入导出 / 回收站 / 可见性修复，以及终端 CLI 续跑
+- **批量续跑与运行中自动切号**：支持在切号、重启或先停后启时自动向本次中断的原会话发送续跑提示，并可按需开启「允许任务运行期间自动切号」
 
 > ![Codex Instances](docs/images/codex_instances.png)
 
@@ -80,8 +82,8 @@
 ### 3. Antigravity 账号管理与多开
 
 - **统一账号入口**：从账号页打开启动弹框，选择 Antigravity、Antigravity IDE 或官方 CLI（`agy`），支持仅切号或切号后启动（CLI 支持指定工作目录）
-- **共享登录**：IDE 2.6 起，默认 IDE、采用系统凭据的 App 与使用 Google 登录的 `agy` 共用登录凭据；旧版 IDE 使用独立的本地 SQLite 登录状态
-- **多种导入与 Token 用量**：支持 OAuth 授权、Refresh Token、插件同步，并提供 Token 用量查询与会话统计
+- **共享登录与 CLI 独立登录**：IDE 2.6 起默认 IDE、采用系统凭据的 App 与 `agy` 共用登录凭据；同时支持为 `agy`（1.5.22 起）开启「CLI 独立登录」，每个账号使用独立主目录与凭据文件并行运行而不影响桌面端
+- **多种导入、就地重授权与 Token 用量**：支持 OAuth 授权、Refresh Token、插件同步与就地重新授权，并提供 Token 用量查询、趋势分析与配额预测
 - **唤醒任务与验证**：支持基于 Cron 表达式的定时唤醒任务、执行历史查看与批量验证，提前触发配额重置周期
 
 > ![Antigravity IDE Accounts](docs/images/antigravity_list.png)
@@ -104,7 +106,7 @@
 
 - **个性化与界面**：支持明暗主题切换、18 种语言、界面缩放、减少动态效果及各平台自动刷新间隔
 - **平台专项设置**：统一管理 Codex 与 Antigravity 的应用路径、CLI 路径、OpenCode 联动与配额预警阈值
-- **实用工具集**：提供本地加密 2FA/MFA 保险库、定时自动备份与 WebDAV 同步、桌面悬浮配额卡片以及日志查看器
+- **实用工具集**：提供统一代理管理、MCP / Skills 扩展管理、本地加密 2FA/MFA 保险库、定时自动备份与 WebDAV 同步、桌面悬浮配额卡片以及日志查看器
 
 > ![Settings](docs/images/settings_page.png)
 
@@ -120,7 +122,7 @@
   - `~/.codex`：Codex 官方当前登录 `auth.json` 与配置文件目录。
   - `mfa_vault.sqlite`：已保存的 2FA 密钥与记录在应用数据目录中加密保存，加密材料存放在私有密钥文件内。
   - `com.jlcodes.cockpit-tools`：系统应用数据目录下保留的宿主 WebView 状态等数据（历史 `com.antigravity.cockpit-tools` 目录仅用于旧数据兼容导入）。
-- **WebSocket 默认仅本机访问**：监听 `127.0.0.1`，默认端口 `19528`，可在设置中关闭或更改端口。
+- **WebSocket 默认仅本机访问**：监听 `127.0.0.1`，默认端口 `19528`，可在设置中关闭或更改端口；首选端口被占用时，备用端口也仅监听 `127.0.0.1`。
 - **什么时候会联网**：仅在 OAuth 登录、Token 刷新、配额查询、代理检测、WebDAV 同步与版本更新检查等场景发起请求；本地 API 服务仅处理发送至本地网关的请求。
 - **macOS 隐私权限弹窗说明**：在 `codex tools` 中启动 Codex/agent 后，若子进程执行的命令访问桌面、文稿、下载或照片等受保护目录，macOS 可能会将权限弹窗归因到宿主应用 `codex tools`。这不等同于主程序主动扫描这些目录，是否允许请依据当前任务与执行命令自行判断。
 - **实用安全建议**：
@@ -139,7 +141,7 @@
 ```
 
 - `runtime_target: "antigravity"`：2.0 及以上版本写入系统凭据并同步 `~/.gemini/jetski-standalone-oauth-token`（保留 `id_token`，Unix 权限 `0600`）及已初始化的 `agy` 会话；旧版桌面 App 写入本地 SQLite 登录状态。仅当凭据与回退文件写入成功后才更新当前账号与默认实例绑定。
-- `launch_on_switch`：仅用于 `"antigravity"`，默认 `false`（不重启客户端）；显式传 `true` 时执行关闭、写入并重启流程。IDE 请求不要传该字段。
+- `launch_on_switch`：仅用于 `"antigravity"`，默认 `false`（不重启客户端）；显式传 `true` 时执行关闭、写入并重启桌面版流程。IDE 请求不要传该字段。
 - `request_id`：可选，传入后返回对应的 `response.success` 或 `response.error`。常见错误码包括 `WS_SWITCH_TARGET_INVALID`、`WS_SWITCH_LAUNCH_POLICY_INVALID`、`ANTIGRAVITY_SWITCH_BUSY`、`ANTIGRAVITY_SWITCH_PREPARATION_TIMEOUT` 与 `ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED`。
 
 ---
@@ -189,8 +191,8 @@
 
 前往 [GitHub Releases](https://github.com/uchanges/codex-tools/releases) 下载对应系统的正式安装包（支持本仓库独立签名自动更新，不回退到上游源项目）：
 
-- **Windows x64**：`.msi`（推荐）或 `-setup.exe`
-- **Linux x64**：`.deb`（Debian/Ubuntu）或 `.AppImage`
+- **Windows**：`.msi`（推荐）、`-setup.exe` 或 `x64-portable.zip`（便携版解压后直接运行主程序，需系统具备 WebView2 Runtime；更新时下载新版便携 ZIP 解压覆盖启动）
+- **Linux**：`.deb`（Debian/Ubuntu）、`.rpm` 或 `.AppImage`
 - **macOS**：正式签名与公证包需发布流程配置 `APPLE_*` 证书与公证密钥；未配置时可使用下方预览包
 
 ### 开发预览包（Package main）
@@ -242,12 +244,29 @@ npm run test:rust
 
 ### 命令行 (`cockpit-cli`)
 
-可从源码运行内置 CLI 工具管理本地 Codex 账号，支持 `--json` 输出结构化结果：
+macOS 和 Windows 桌面包随附 `cockpit-cli`。打开 **设置 → 关于 → 命令行工具**，选择 **安装命令**，按需 **加入 PATH**，再打开一个新终端。Linux 可从本仓库 [GitHub Releases](https://github.com/uchanges/codex-tools/releases) 下载 `cockpit-cli_<版本>_linux_<架构>.tar.gz` 独立运行，或从源码运行：
 
 ```bash
 cargo run --locked --package cockpit-cli -- list codex --json
 cargo run --locked --package cockpit-cli -- switch codex "你的账号ID" --json
 ```
+
+#### 账号自动化与本机 MCP / 技能
+
+启动桌面端后，在同一台机器与同一用户下可通过 CLI 或本机 MCP 执行账号查询、配额刷新、切号及 Codex API 服务成员管理：
+
+```bash
+cockpit-cli account platforms --json
+cockpit-cli account list codex --json
+cockpit-cli account quota codex "账号ID" --refresh --json
+cockpit-cli account switch codex "账号ID" --launch --json
+cockpit-cli account codex-status --json
+cockpit-cli api-service members --json
+cockpit-cli api-service add "Codex账号ID" --json
+cockpit-cli api-service remove "服务成员账号ID" --json
+```
+
+在 **设置 → 关于 → 命令行工具** 安装后，可一键复制 MCP 配置（`cockpit-cli mcp`）或导出 [cockpit-local 技能](skills/cockpit-local/SKILL.md)（`cockpit-cli skill`），接入 Codex 等本机 AI 客户端。
 
 ---
 

@@ -32,7 +32,7 @@ export interface ClaudeApiProviderPreset {
 
 export const CLAUDE_API_PROVIDER_CUSTOM_ID = 'custom';
 export const CLAUDE_APIKEY_FUN_PROVIDER_ID = 'apikey_fun';
-export const CLAUDE_APIKEY_FUN_BASE_URL = APIKEY_FUN_GLOBAL_ENDPOINT;
+export { APIKEY_FUN_GLOBAL_ENDPOINT as CLAUDE_APIKEY_FUN_BASE_URL };
 
 const CLAUDE_MODEL_ENV_KEYS = [
   'ANTHROPIC_MODEL',
@@ -214,7 +214,7 @@ const CC_SWITCH_DIRECT_CLAUDE_PROVIDER_PRESETS: readonly ClaudeApiProviderPreset
     baseUrl: 'https://api.minimaxi.com/anthropic',
     website: 'https://platform.minimaxi.com/docs',
     apiKeyUrl: 'https://platform.minimaxi.com/subscribe/coding-plan',
-    modelCatalog: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M2.7'],
+    modelCatalog: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M2.7'],
     extraEnv: modelEnv('MiniMax-M3', {}, {
       API_TIMEOUT_MS: '3000000',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -226,7 +226,7 @@ const CC_SWITCH_DIRECT_CLAUDE_PROVIDER_PRESETS: readonly ClaudeApiProviderPreset
     baseUrl: 'https://api.minimax.io/anthropic',
     website: 'https://platform.minimax.io/docs',
     apiKeyUrl: 'https://platform.minimax.io/subscribe/coding-plan',
-    modelCatalog: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M2.7'],
+    modelCatalog: ['MiniMax-M3', 'MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M2.7'],
     extraEnv: modelEnv('MiniMax-M3', {}, {
       API_TIMEOUT_MS: '3000000',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -497,6 +497,17 @@ const CC_SWITCH_DIRECT_CLAUDE_PROVIDER_PRESETS: readonly ClaudeApiProviderPreset
     }),
   }),
   createClaudeApiProviderPreset({
+    id: 'teamorouter',
+    name: 'TeamoRouter',
+    baseUrl: 'https://api.teamorouter.com',
+    website: 'https://teamorouter.com',
+    apiKeyUrl: 'https://teamorouter.com/dashboard?tab=api-keys',
+    extraEnv: modelEnv('claude-sonnet-5-5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
     id: 'pipellm',
     name: 'PIPELLM',
     baseUrl: 'https://cc-api.pipellm.ai',
@@ -559,13 +570,140 @@ const CC_SWITCH_DIRECT_CLAUDE_PROVIDER_PRESETS: readonly ClaudeApiProviderPreset
       AWS_REGION: { label: 'AWS Region', placeholder: 'us-west-2', editorValue: 'us-west-2' },
     },
   }),
+  createClaudeApiProviderPreset({
+    id: 'aigrow',
+    name: 'AIGROW',
+    baseUrl: 'https://aigrow.gg',
+    website: 'https://aigrow.gg/ai-api',
+    apiKeyUrl: 'https://aigrow.gg/dashboard/api',
+    extraEnv: modelEnv('claude-haiku-5.5', {
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5.5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5.5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'lazu',
+    name: 'Lazu',
+    baseUrl: 'https://api.lazu.ai',
+    website: 'https://lazu.ai',
+    apiKeyUrl: 'https://lazu.ai/console/token',
+    extraEnv: modelEnv('claude-sonnet-5-5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'worldrouter',
+    name: 'WorldRouter',
+    baseUrl: 'https://inference-api.worldrouter.ai',
+    website: 'https://www.worldrouter.ai',
+    apiKeyUrl: 'https://www.worldrouter.ai/dashboard/api-keys',
+    extraEnv: modelEnv('claude-sonnet-5-5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'onomeo',
+    name: 'onomeo',
+    baseUrl: 'https://onomeo.com',
+    website: 'https://onomeo.com',
+    apiKeyUrl: 'https://onomeo.com/dashboard',
+    extraEnv: modelEnv('claude-sonnet-5.5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5.5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5.5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'llmtr',
+    name: 'LLMTR',
+    baseUrl: 'https://llmtr.com',
+    website: 'https://llmtr.com',
+    apiKeyUrl: 'https://llmtr.com/dashboard/keys',
+    extraEnv: modelEnv('anthropic/claude-sonnet-5.5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'anthropic/claude-haiku-5.5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'anthropic/claude-opus-5.5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'morse',
+    name: 'Morse',
+    baseUrl: 'https://inference.trymorse.ai',
+    website: 'https://trymorse.ai/inference',
+    apiKeyUrl: 'https://console.trymorse.ai',
+    modelCatalog: [
+      'deepseek/deepseek-v4.1-flash',
+      'z-ai/glm-5.3-uncensored',
+      'deepseek/deepseek-v4-pro-0813',
+      'z-ai/glm-5.3',
+    ],
+    extraEnv: modelEnv('deepseek/deepseek-v4.1-flash', {
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'deepseek/deepseek-v4-pro-0813',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'impact-relay',
+    name: 'Impact Relay',
+    baseUrl: 'https://api.impact-relay.com',
+    website: 'https://impact-relay.com',
+    apiKeyUrl: 'https://impact-relay.com/api-keys',
+    extraEnv: modelEnv('claude-sonnet-5-5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'topxai',
+    name: 'TopxAI',
+    baseUrl: 'https://api.topxai.xyz',
+    website: 'https://api.topxai.xyz',
+    apiKeyUrl: 'https://api.topxai.xyz/keys',
+    extraEnv: modelEnv('topx-arc', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'topx-pip',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'topx-orb',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'ruapi',
+    name: 'RuAPI',
+    baseUrl: 'https://www.ruapi.ai',
+    website: 'https://www.ruapi.ai',
+    apiKeyUrl: 'https://www.ruapi.ai/register?lng=en',
+    extraEnv: modelEnv('claude-sonnet-5-5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'infer',
+    name: 'Infer by Flow7',
+    baseUrl: 'https://infer.flow7.org',
+    website: 'https://infer.flow7.org',
+    apiKeyUrl: 'https://infer.flow7.org/app#/keys',
+    extraEnv: modelEnv('infer/claude-sonnet-5-5:low-cost', {
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'infer/claude-opus-5-5:low-cost',
+    }, {
+      CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1',
+    }),
+  }),
+  createClaudeApiProviderPreset({
+    id: 'brocoding',
+    name: 'Brocoding',
+    baseUrl: 'https://brocod.ing',
+    website: 'https://brocod.ing',
+    apiKeyUrl: 'https://brocod.ing/keys',
+    extraEnv: modelEnv('claude-sonnet-5.5', {
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5.5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5.5',
+    }),
+  }),
 ];
 
 export const CLAUDE_API_PROVIDER_PRESETS: readonly ClaudeApiProviderPreset[] = [
   {
     id: CLAUDE_APIKEY_FUN_PROVIDER_ID,
     name: 'APIKEY.FUN',
-    baseUrls: [CLAUDE_APIKEY_FUN_BASE_URL, APIKEY_FUN_DIRECT_ENDPOINT],
+    get baseUrls() { return [APIKEY_FUN_GLOBAL_ENDPOINT, APIKEY_FUN_DIRECT_ENDPOINT]; },
     apiKeyField: 'ANTHROPIC_AUTH_TOKEN',
     website: 'https://apikey.fan',
     apiKeyUrl: APIKEY_FUN_REGISTER_URL,

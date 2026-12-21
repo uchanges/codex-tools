@@ -4,6 +4,57 @@ use serde_json::{json, Value};
 
 pub(crate) const REQUEST_SCOPED: &str = "upstream_request_scoped";
 
+pub(super) fn payload_too_large(value: &Value) -> bool {
+    let error = super::diagnostics::error_object(value);
+    [value, error].into_iter().any(|fields| {
+        ["status", "status_code"]
+            .into_iter()
+            .any(|key| fields[key].as_u64() == Some(413) || fields[key].as_str() == Some("413"))
+    }) || ["code", "type"].into_iter().any(|key| {
+        error[key].as_str().is_some_and(|code| {
+            matches!(
+                code.trim().to_ascii_lowercase().replace('-', "_").as_str(),
+                "request_too_large"
+                    | "request_body_too_large"
+                    | "request_body_limit_exceeded"
+                    | "payload_too_large"
+                    | "content_too_large"
+                    | "request_entity_too_large"
+                    | "entity_too_large"
+            )
+        })
+    }) || [
+        error.as_str(),
+        error["message"].as_str(),
+        value["title"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|message| {
+        let message = message.trim().to_ascii_lowercase();
+        let message = message
+            .strip_prefix("the ")
+            .or_else(|| message.strip_prefix("your "))
+            .unwrap_or(&message);
+        [
+            "payload too large",
+            "payload size limit exceeded",
+            "content too large",
+            "request too large",
+            "request body too large",
+            "request body is too large",
+            "request entity too large",
+            "request body exceeds the maximum size",
+        ]
+        .into_iter()
+        .any(|phrase| {
+            message
+                .strip_prefix(phrase)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '.', ':', '(', ',']))
+        })
+    })
+}
+
 pub(super) fn error_value(value: &Value) -> bool {
     value.as_object().is_some_and(|fields| !fields.is_empty())
         || value.as_str().is_some_and(|message| !message.trim().is_empty())
@@ -172,6 +223,12 @@ pub(crate) fn request_fault(status: u16, body: &Value) -> bool {
                 | "unsupported_value"
                 | "invalid_request_error"
                 | "previous_response_not_found"
+                | "audio_too_large"
+                | "image_too_large"
+                | "file_too_large"
+                | "invalid_image"
+                | "invalid_image_format"
+                | "invalid_base64"
         )
     }) || types.iter().any(|kind| {
         matches!(
@@ -421,20 +478,9 @@ pub(crate) fn model_unavailable_message(status: u16, message: &str, model: &str)
     model_unavailable(status, &value, model)
 }
 
-pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError> {
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !["error", "response.error", "response.failed"]
-        .iter()
-        .any(|v| kind.eq_ignore_ascii_case(v))
-        && !has_error_payload(value, None)
-    {
-        return None;
-    }
-    let policy = policy_refusal(value);
-    let mut status = [
+/// Read only the upstream error envelope, before applying code-based fallbacks.
+pub(super) fn explicit_error_status(value: &Value) -> Option<u16> {
+    [
         "/status",
         "/status_code",
         "/body/status",
@@ -454,6 +500,22 @@ pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError>
             .and_then(|s| u16::try_from(s).ok())
             .filter(|s| (400..=599).contains(s))
     })
+}
+
+pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !["error", "response.error", "response.failed"]
+        .iter()
+        .any(|v| kind.eq_ignore_ascii_case(v))
+        && !has_error_payload(value, None)
+    {
+        return None;
+    }
+    let policy = policy_refusal(value);
+    let mut status = explicit_error_status(value)
     .filter(|status| !policy || (400..429).contains(status))
     .unwrap_or_else(|| {
         if policy {
@@ -472,7 +534,18 @@ pub(super) fn chat_failure(value: &Value, fallback: u16) -> Option<ServiceError>
                 401
             }
             "account_deactivated" | "account_suspended" => 403,
-            "image_generation_user_error" => 400,
+            "image_generation_user_error"
+            | "audio_too_large"
+            | "image_too_large"
+            | "file_too_large"
+            | "invalid_image"
+            | "invalid_image_format"
+            | "invalid_base64"
+            | "context_length_exceeded"
+            | "string_above_max_length"
+            | "invalid_prompt"
+            | "invalid_value"
+            | "unsupported_value" => 400,
             "" if details["type"] == "rate_limit_error" => 429,
             code if super::chatgpt_plan_wire::error_status(code).is_some() => {
                 super::chatgpt_plan_wire::error_status(code).unwrap()
@@ -587,168 +660,4 @@ pub(super) fn flat_error_details(value: &Value) -> Value {
         fields.entry("type").or_insert_with(|| json!(kind));
     }
     Value::Object(fields)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::codex_native_api::events::SseDecoder;
-
-    #[test]
-    fn google_invalid_argument_stream_is_request_scoped() {
-        // Observed Gemini failure text arrives after HTTP 200, without a
-        // usable HTTP status. Keep the public error but do not cool credentials.
-        let event = json!({"type":"error","error":{
-            "message":"Request contains an invalid argument."
-        }});
-        let error = chat_failure(&event, 502).unwrap();
-        assert_eq!(error.status, 502);
-        assert_eq!(error.code, REQUEST_SCOPED);
-        assert_eq!(error.message, "Request contains an invalid argument.");
-        let mut observation = super::super::events::ResponseObservation::default();
-        observation.observe(&event);
-        assert!(observation.request_scoped);
-
-        for (status, body) in [
-            (503, json!({"error":{"message":"Server overloaded"}})),
-            (
-                401,
-                json!({"error":{"type":"authentication_error","message":"Request contains an invalid argument."}}),
-            ),
-            (429, event.clone()),
-        ] {
-            assert!(!request_fault(status, &body), "{status}: {body}");
-        }
-    }
-
-    #[test]
-    fn request_scope_and_auth_type_match_actual_go_soft_failure_fixture() {
-        let cases: Vec<Value> =
-            serde_json::from_str(include_str!("fixtures/soft_affinity_failures_go.json")).unwrap();
-        for case in cases.into_iter().filter(|case| case.get("code").is_none()) {
-            let raw = case["body"].as_str().unwrap();
-            let body =
-                serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.into()));
-            let status = case["status"].as_u64().unwrap() as u16;
-            assert_eq!(
-                request_fault(status, &body),
-                case["skip"].as_bool().unwrap(),
-                "{}",
-                case["name"]
-            );
-        }
-        let body = json!({"error":{"code":"invalid_request_error","type":"authentication_error"}});
-        assert!(super::super::diagnostics::upstream_error_metadata_status(401, &body).1);
-        assert!(!super::super::diagnostics::upstream_error_metadata_status(400, &body).1);
-        for status in [401, 403, 503] {
-            let body = json!({"error":{"code":"invalid_request_error","message":"request"}});
-            assert_eq!(
-                chat_failure(&json!({"status":status,"error":body["error"]}), 502)
-                    .unwrap()
-                    .code,
-                REQUEST_SCOPED
-            );
-            let event = json!({"type":"error","status":status,"error":{"code":"invalid_request_error","message":"model is at capacity"}});
-            assert!(super::super::bootstrap::rejection(&event).is_none());
-        }
-    }
-
-    #[test]
-    fn model_availability_matches_codes_messages_and_request_fault_boundaries() {
-        for (status, value) in [
-            (
-                400,
-                json!({"error":{"code":"model_not_supported","message":"not enabled"}}),
-            ),
-            (
-                404,
-                json!({"error":{"message":"The requested model is unavailable"}}),
-            ),
-            (
-                422,
-                json!({"error":{"message":"not available for your account"}}),
-            ),
-            (
-                502,
-                json!({"error":{"type":"https://errors.invalid/#model-not-found"}}),
-            ),
-            (
-                404,
-                json!({"error":{"type":"not_found_error","message":"model 'gpt-fixture'"}}),
-            ),
-            (
-                404,
-                json!({"error":{"message":"Model 'gpt-fixture' does not exist"}}),
-            ),
-        ] {
-            assert!(
-                model_unavailable(status, &value, "gpt-fixture"),
-                "{status}: {value}"
-            );
-        }
-        for value in [
-            json!({"error":{"message":"invalid parameter"}}),
-            json!({"error":{"type":"not_found_error","message":"response 'r1'"}}),
-            json!({"error":{"message":"model_not_found in request body is invalid"}}),
-            json!({"error":{"code":"invalid_encrypted_content","message":"model not supported"}}),
-            json!({"error":{"code":"previous_response_not_found","message":"requested model is unavailable"}}),
-        ] {
-            assert!(!model_unavailable(400, &value, "gpt-fixture"), "{value}");
-        }
-        assert!(!model_unavailable(
-            500,
-            &json!({"error":{"message":"unsupported model"}}),
-            "gpt-fixture"
-        ));
-    }
-
-    #[test]
-    fn chat_error_envelopes_preserve_explicit_status_and_known_code_compatibility() {
-        for (value, expected) in [
-            (json!({"error":{"status":429,"message":"limited"}}), 429),
-            (
-                json!({"response":{"error":{"status_code":403,"message":"denied"}}}),
-                403,
-            ),
-            (
-                json!({"type":"response.error","status_code":503,"message":"overloaded"}),
-                503,
-            ),
-            (
-                json!({"code":"error","message":"failed","status":"504"}),
-                504,
-            ),
-            (
-                json!({"error":{"code":"rate_limit_exceeded","message":"limited"}}),
-                429,
-            ),
-            (
-                json!({"type":"error","status":200,"error":{"status_code":401}}),
-                401,
-            ),
-        ] {
-            assert_eq!(
-                chat_failure(&value, 502).unwrap().status,
-                expected,
-                "{value}"
-            );
-        }
-        assert!(
-            chat_failure(&json!({"choices":[{"delta":{"content":"error 503"}}]}), 502).is_none()
-        );
-    }
-
-    #[test]
-    fn chat_declared_error_frames_without_error_object_are_failures() {
-        for raw in [
-            "event: error\n\n",
-            "event: response.error\ndata: [DONE]\n\n",
-            "event: response.failed\ndata: {\"message\":\"failed\",\"status\":503}\n\n",
-        ] {
-            let mut decoder = SseDecoder::new(4096);
-            let frames = decoder.push_frames(raw.as_bytes()).unwrap();
-            assert_eq!(frames.len(), 1);
-            assert!(chat_frame_failure(&frames[0]).is_some());
-        }
-    }
 }

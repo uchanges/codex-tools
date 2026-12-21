@@ -3,14 +3,6 @@
 include!("codex_account_model_config_transfer.rs");
 /// 获取 Codex 数据目录
 pub fn get_codex_home() -> PathBuf {
-    // The plan lifecycle fixture isolates both storage and client projection;
-    // no test may inspect the developer's active Codex credentials.
-    #[cfg(test)]
-    if std::env::var_os("CHATGPT_PLAN_TEST_SERVER").is_some() {
-        if let Some(root) = std::env::var_os("COCKPIT_TOOLS_TEST_DATA_DIR") {
-            return PathBuf::from(root).join("chatgpt-plan-test-codex-home");
-        }
-    }
     if let Some(from_env) = resolve_codex_home_from_env() {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if crate::modules::codex_instance::is_inherited_managed_codex_home(&from_env) {
@@ -60,7 +52,7 @@ struct ExperimentalModelCatalogState {
     conflict: Option<String>,
 }
 
-fn catalog_ref_targets_profile_file(value: &str, base_dir: &Path, file_name: &str) -> bool {
+pub(crate) fn catalog_ref_targets_profile_file(value: &str, base_dir: &Path, file_name: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return false;
@@ -338,6 +330,8 @@ struct ExperimentalModelCatalogConfig {
     default_model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     migrations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seen_official_models: Option<std::collections::BTreeSet<String>>,
 }
 
 const GPT_6_ASTRA_DEFAULT_REPAIR_MIGRATION_ID: &str = "repair-gpt-6-astra-default-model";
@@ -392,6 +386,8 @@ fn prefixed_builtin_display_name(
 }
 
 fn migrate_builtin_model_display_names(base_dir: &Path, doc: &Document) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+
     let configured_catalog = doc
         .get(CODEX_CONFIG_MODEL_CATALOG_JSON_KEY)
         .and_then(|item| item.as_str())
@@ -464,7 +460,7 @@ fn migrate_builtin_model_display_names(base_dir: &Path, doc: &Document) -> Resul
                 }
             }
         }
-        cached_config = Some(config);
+        cached_config = Some((Sha256::digest(content.as_bytes()).into(), config));
     }
 
     if migration_already_applied {
@@ -515,24 +511,21 @@ fn migrate_builtin_model_display_names(base_dir: &Path, doc: &Document) -> Resul
                 }
             }
         }
-        catalog = Some(parsed);
+        catalog = Some((Sha256::digest(content.as_bytes()).into(), parsed));
     }
 
     if catalog_changed {
-        let mut content = serde_json::to_string_pretty(
-            catalog
-                .as_ref()
-                .expect("catalog is present when marked changed"),
-        )
-        .map_err(|error| format!("序列化 Codex 受管模型目录失败: {}", error))?;
-        content.push('\n');
-        write_string_atomic(&catalog_path, &content).map_err(|error| {
-            format!(
-                "写入 Codex 受管模型目录迁移失败: path={}, error={}",
-                catalog_path.display(),
-                error
-            )
-        })?;
+        let (expected, catalog) = catalog.expect("catalog is present when marked changed");
+        let saved = crate::modules::atomic_write::write_string_atomic_if_hash_matches(
+            &catalog_path, expected, || {
+                let mut content = serde_json::to_string_pretty(&catalog).map_err(|error| error.to_string())?;
+                content.push('\n');
+                Ok(content)
+            },
+        )?;
+        if !saved {
+            return Ok(false);
+        }
         if let Err(error) =
             crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir)
         {
@@ -544,20 +537,14 @@ fn migrate_builtin_model_display_names(base_dir: &Path, doc: &Document) -> Resul
     }
 
     if cached_config_needs_write {
-        let mut content = serde_json::to_string_pretty(
-            cached_config
-                .as_ref()
-                .expect("cached config is present when marked changed"),
-        )
-        .map_err(|error| format!("序列化 Codex 模型配置缓存失败: {}", error))?;
-        content.push('\n');
-        write_string_atomic(&config_path, &content).map_err(|error| {
-            format!(
-                "写入 Codex 模型配置缓存迁移失败: path={}, error={}",
-                config_path.display(),
-                error
-            )
-        })?;
+        let (expected, config) = cached_config.expect("cached config is present when marked changed");
+        cached_config_needs_write = crate::modules::atomic_write::write_string_atomic_if_hash_matches(
+            &config_path, expected, || {
+                let mut content = serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?;
+                content.push('\n');
+                Ok(content)
+            },
+        )?;
     }
 
     Ok(catalog_changed || cached_config_needs_write)
@@ -905,8 +892,10 @@ fn is_valid_model_catalog_id(model_id: &str) -> bool {
     !model_id.is_empty()
         && model_id.len() <= 128
         && model_id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-' | b'@' | b'+')
         })
+        && !model_id.split('/').any(|segment| matches!(segment, "." | ".."))
 }
 
 fn normalize_reasoning_efforts(
@@ -974,13 +963,31 @@ pub(crate) fn model_reasoning_efforts_for_profile(
     models: &[CodexExperimentalModelDefinition],
 ) -> HashMap<String, Vec<String>> {
     let mut result = model_reasoning_efforts(models);
+    // Validation also runs while migrating the catalog. Inspect the saved input
+    // directly so this lookup cannot start the migration again.
+    let saved_definitions = read_experimental_model_catalog_config(base_dir)
+        .map(|config| config.models)
+        .unwrap_or_default();
     let catalog = fs::read_to_string(experimental_model_catalog_path(base_dir))
         .ok()
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok());
     for model in models {
+        if let Ok(Some(explicit)) = normalize_reasoning_efforts(model.reasoning_efforts.clone()) {
+            result.insert(model.model_id.clone(), explicit);
+            continue;
+        }
         // Official GPT metadata comes from the bundled source, rather than a previously
-        // narrowed user override. Supplier/namespaced models use the actual profile template.
-        if model.model_id.to_ascii_lowercase().starts_with("gpt-") {
+        // narrowed user override. Skip disk catalog if this model previously saved custom
+        // reasoning efforts so switching back to "follow official" never locks in stale levels.
+        if model.model_id.to_ascii_lowercase().starts_with("gpt-")
+            || saved_definitions.iter().any(|saved| {
+                saved.model_id.eq_ignore_ascii_case(&model.model_id)
+                    && saved
+                        .reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|efforts| !efforts.is_empty())
+            })
+        {
             continue;
         }
         let entry = catalog
@@ -1001,12 +1008,6 @@ pub(crate) fn model_reasoning_efforts_for_profile(
             .into_iter()
             .flatten()
             .filter_map(|level| level["effort"].as_str().map(str::to_owned))
-            .filter(|effort| {
-                model
-                    .reasoning_efforts
-                    .as_ref()
-                    .is_none_or(|efforts| efforts.contains(effort))
-            })
             .collect::<Vec<_>>();
         if !efforts.is_empty() {
             result.insert(model.model_id.clone(), efforts);
@@ -1087,7 +1088,7 @@ pub(crate) fn normalize_experimental_model_definitions_with_template(
     let mut seen = HashSet::new();
     let mut normalized = Vec::with_capacity(models.len());
     for model in models {
-        let model_id = model.model_id.trim();
+        let model_id = model.model_id.as_str();
         let display_name = model.display_name.trim();
         if !is_valid_model_catalog_id(model_id) {
             return Err("EXPERIMENTAL_MODEL_CATALOG_MODEL_ID_INVALID".to_string());
@@ -1150,15 +1151,7 @@ pub(crate) fn normalize_experimental_model_definitions_with_template(
                 .into_iter()
                 .flatten()
                 .map(|effort| effort.trim().to_ascii_lowercase())
-                .filter(|effort| {
-                    template["supported_reasoning_levels"]
-                        .as_array()
-                        .is_some_and(|levels| {
-                            levels
-                                .iter()
-                                .any(|level| level["effort"].as_str() == Some(effort.as_str()))
-                        })
-                })
+                .filter(|effort| CODEX_REASONING_EFFORTS.contains(&effort.as_str()))
                 .collect::<Vec<_>>();
             if !template["default_reasoning_level"]
                 .as_str()
@@ -1219,6 +1212,7 @@ pub(crate) fn read_experimental_model_definitions(
         .and_then(|config| {
             let requires_catalog_migration =
                 config.version < EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION;
+            let keep_saved_order = config.migrations.iter().any(|id| id == OFFICIAL_MODEL_ORDER_MIGRATION);
             let should_add_astra = config.version == EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION
                 && !config
                     .migrations
@@ -1240,6 +1234,7 @@ pub(crate) fn read_experimental_model_definitions(
                     (
                         models,
                         requires_catalog_migration,
+                        keep_saved_order,
                         should_add_astra,
                         should_add_sol_luna,
                         should_add_sol_61,
@@ -1248,13 +1243,14 @@ pub(crate) fn read_experimental_model_definitions(
                 },
             )
         }) {
-        Ok((_models, true, _, _, _, _)) => {
+        Ok((_models, true, _, _, _, _, _)) => {
             // A release migration intentionally resets all pre-release lists to the
             // shipped visible-model preset. Later user edits are preserved by version 4+
             // and the additive Astra / GPT-6 Sol-Luna migration markers.
             default_experimental_model_definitions(base_dir)
         }
-        Ok((models, false, should_add_astra, should_add_sol_luna, should_add_sol_61, should_add_terra_61)) => {
+        Ok((models, false, true, _, _, _, _)) => models,
+        Ok((models, false, false, should_add_astra, should_add_sol_luna, should_add_sol_61, should_add_terra_61)) => {
             let models = if should_add_astra {
                 maybe_add_gpt_6_astra_to_previous_shipped_model_definitions(base_dir, models)
             } else {
@@ -1324,9 +1320,14 @@ fn persist_experimental_model_definitions(
         .and_then(|config| config.default_model_id.as_deref())
         .is_some_and(|model_id| model_id.eq_ignore_ascii_case(GPT_6_ASTRA_MODEL_ID));
     let models = without_retired_gpt55_models(base_dir, models);
-    let models = prioritize_gpt_6_model_definitions(
-        normalize_experimental_model_definitions_for_profile(Some(base_dir), models)?,
-    );
+    let models = normalize_experimental_model_definitions_for_profile(Some(base_dir), models)?;
+    let models = if previous_config.as_ref().is_some_and(|config| {
+        config.migrations.iter().any(|id| id == OFFICIAL_MODEL_ORDER_MIGRATION)
+    }) {
+        models
+    } else {
+        prioritize_gpt_6_model_definitions(models)
+    };
     validate_profile_reasoning_efforts(base_dir, &models)?;
     let mut default_model_id = default_model_id.and_then(|value| {
         models
@@ -1376,16 +1377,7 @@ fn persist_experimental_model_definitions(
     if !migrations.iter().any(|item| item == GPT_6_1_TERRA_MODEL_CATALOG_MIGRATION_ID) {
         migrations.push(GPT_6_1_TERRA_MODEL_CATALOG_MIGRATION_ID.to_string());
     }
-    let mut content = serde_json::to_string_pretty(&ExperimentalModelCatalogConfig {
-        version: EXPERIMENTAL_MODEL_CATALOG_CONFIG_VERSION,
-        models: models.clone(),
-        default_model_id,
-        migrations,
-    })
-    .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_CONFIG_SERIALIZE_FAILED".to_string())?;
-    content.push('\n');
-    write_string_atomic(&experimental_model_config_path(base_dir), &content)
-        .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_CONFIG_WRITE_FAILED".to_string())?;
+    save_model_definitions_with_official_history(base_dir, &models, default_model_id, migrations)?;
     Ok(models)
 }
 
@@ -1440,7 +1432,7 @@ pub(crate) fn read_enabled_profile_model_definitions(base_dir: &Path) -> Vec<Cod
     }
 }
 
-fn apply_model_reasoning_config_to_catalog(
+pub(crate) fn apply_model_reasoning_config_to_catalog(
     catalog: &mut serde_json::Value,
     definitions: &[CodexExperimentalModelDefinition],
 ) -> Result<(), String> {
@@ -1460,11 +1452,14 @@ fn apply_model_reasoning_config_to_catalog(
             let selected = CODEX_REASONING_EFFORTS
                 .iter()
                 .filter(|effort| efforts.iter().any(|value| value == **effort))
-                .filter_map(|effort| {
+                .map(|effort| {
                     levels
                         .iter()
                         .find(|level| level["effort"].as_str() == Some(effort))
                         .cloned()
+                        .unwrap_or_else(|| {
+                            crate::modules::codex_protocol::canonical_reasoning_level_entry(effort)
+                        })
                 })
                 .collect::<Vec<_>>();
             if !selected.is_empty() {
@@ -1688,7 +1683,6 @@ pub(crate) fn catalog_model_definitions(
             let model_id = model
                 .get("slug")
                 .and_then(serde_json::Value::as_str)
-                .map(str::trim)
                 .filter(|value| is_valid_model_catalog_id(value))?;
             if uses_chatgpt_models && is_retired_gpt55_model(model_id) {
                 return None;
@@ -1849,11 +1843,13 @@ fn apply_experimental_model_catalog_to_doc(
     let has_saved_model_definitions = experimental_model_config_path(base_dir).is_file();
     let migrate_saved_model_definitions = has_saved_model_definitions
         && experimental_model_config_requires_catalog_migration(base_dir);
-    let mut experimental_models =
-        crate::modules::codex_local_access::overlay_rendered_pool_models_on_experimental_catalog(
+    let mut experimental_models = read_experimental_model_definitions(base_dir);
+    if !has_saved_model_definitions || migrate_saved_model_definitions {
+        experimental_models = crate::modules::codex_local_access::overlay_rendered_pool_models_on_experimental_catalog(
             base_dir,
-            read_experimental_model_definitions(base_dir),
+            experimental_models,
         );
+    }
     let user_catalog_reference = configured_catalog
         .as_deref()
         .filter(|catalog| !catalog_ref_targets_cockpit_managed_file(catalog, base_dir)
@@ -1928,9 +1924,15 @@ fn apply_experimental_model_catalog_to_doc(
     };
     let mut catalog = serde_json::from_str(&content)
         .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_SERIALIZE_FAILED".to_string())?;
-    crate::modules::codex_local_access::apply_attached_catalog_route_capabilities(doc, &mut catalog)?;
+    crate::modules::codex_local_access::apply_attached_catalog_route_capabilities(
+        doc, &mut catalog, Some(&experimental_models),
+    )?;
     apply_model_context_config_to_catalog(&mut catalog, &experimental_models);
+    apply_model_reasoning_config_to_catalog(&mut catalog, &experimental_models)?;
     crate::modules::codex_model_catalog_capabilities::supplement(&mut catalog)?;
+    if experimental_model_catalog_has_migration(base_dir, OFFICIAL_MODEL_ORDER_MIGRATION) {
+        apply_saved_model_order_to_catalog(&mut catalog, &experimental_models);
+    }
     let content = serde_json::to_string_pretty(&catalog)
         .map_err(|_| "EXPERIMENTAL_MODEL_CATALOG_SERIALIZE_FAILED".to_string())?;
     let path = experimental_model_catalog_path(base_dir);
@@ -1989,7 +1991,7 @@ const CODEX_MODEL_MANAGEMENT_DEFAULT_OFF_MARKER_FILE: &str =
 /// 只在首次执行时生效（成功后写入标记文件），用户之后自己再开启模型管理不再被干预；
 /// 已保存的模型清单文件会保留，用户重新开启时仍能看到自己的清单。
 pub fn migrate_model_management_default_off_once(base_dir: &Path) -> Result<bool, String> {
-    if base_dir.as_os_str().is_empty() {
+    if base_dir.as_os_str().is_empty() || !base_dir.is_dir() {
         return Ok(false);
     }
     migrate_retired_chatgpt_default_for_dir(base_dir)?;
@@ -2579,7 +2581,7 @@ fn write_api_provider_to_config_toml(
     base_dir: &Path,
     provider_config: &ApiProviderConfig,
 ) -> Result<(), String> {
-    write_api_provider_to_config_toml_with_options(base_dir, provider_config, true)
+    write_api_provider_to_config_toml_with_options(base_dir, provider_config, true, false)
 }
 
 /// 本次账号投影应写的官方登录方式。以写入 auth.json 的凭据归属为准：
@@ -2783,6 +2785,7 @@ fn write_api_provider_to_config_toml_with_options(
     base_dir: &Path,
     provider_config: &ApiProviderConfig,
     cleanup_managed_model_catalog: bool,
+    cleanup_api_service_overrides: bool,
 ) -> Result<(), String> {
     let config_path = get_config_toml_path(base_dir);
     let normalized = provider_config.base_url.clone();
@@ -2798,6 +2801,12 @@ fn write_api_provider_to_config_toml_with_options(
         crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
             .map_err(|e| format!("解析 config.toml 失败: {}", e))?
     };
+
+    if cleanup_api_service_overrides {
+        crate::modules::codex_local_access::remove_api_service_overrides_for_account_switch(
+            base_dir, &mut doc,
+        );
+    }
 
     match provider_config.mode {
         CodexApiProviderMode::OpenaiBuiltin => {
@@ -3003,17 +3012,7 @@ fn cleanup_experimental_model_catalog_for_dir(base_dir: &Path) -> Result<(), Str
     }
 
     cleanup_standalone_profile_managed_catalog_references(base_dir)?;
-    if managed_catalog_path.exists() {
-        crate::modules::atomic_write::remove_file_locked(&managed_catalog_path).map_err(
-            |error| {
-                format!(
-                    "清理 Codex 实验模型目录失败: path={}, error={}",
-                    managed_catalog_path.display(),
-                    error
-                )
-            },
-        )?;
-    }
+    crate::modules::codex_model_catalog_capabilities::remove_unreferenced_catalog(&managed_catalog_path);
     cleanup_legacy_managed_model_catalogs(base_dir);
     let _ = crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir);
     clear_previous_experimental_catalog_reference(base_dir)?;
@@ -3033,24 +3032,9 @@ fn account_syncs_model_catalog_to_codex(account: &CodexAccount) -> bool {
         && !account.api_model_catalog.is_empty()
 }
 
-fn sync_api_key_model_catalog_to_dir(
-    base_dir: &Path,
-    account: &CodexAccount,
-) -> Result<bool, String> {
-    sync_provider_catalog_to_dir(base_dir, account, false)
-}
-
 pub(crate) fn sync_discovered_provider_catalog_to_dir(
     base_dir: &Path,
     account: &CodexAccount,
-) -> Result<bool, String> {
-    sync_provider_catalog_to_dir(base_dir, account, true)
-}
-
-fn sync_provider_catalog_to_dir(
-    base_dir: &Path,
-    account: &CodexAccount,
-    direct_upstream: bool,
 ) -> Result<bool, String> {
     if !account_syncs_model_catalog_to_codex(account) {
         return Ok(false);
@@ -3088,12 +3072,8 @@ fn sync_provider_catalog_to_dir(
     let upstream_models = remote_catalog.as_ref().and_then(|c|c["models"].as_array()).map(|models|
         models.iter().filter_map(|m|m["slug"].as_str().map(str::to_owned)).collect())
         .unwrap_or_else(||normalize_api_model_catalog(account.api_model_catalog.clone()));
-    // 直连上游 / CDP 注入用上游真实模型 ID；其余按官方壳位分配。
-    let slots = if direct_upstream {
-        crate::modules::codex_local_access::raw_provider_model_slots(&upstream_models)
-    } else {
-        crate::modules::codex_local_access::provider_model_slots_for_account(account, &upstream_models)
-    };
+    // 账号凭据写入的是上游地址。只有实例网关接管地址后才能发布别名目录。
+    let slots = crate::modules::codex_local_access::raw_provider_model_slots(&upstream_models);
     let client_models = slots
         .iter()
         .map(|slot| slot.client_model.clone())
@@ -3147,6 +3127,7 @@ fn sync_provider_catalog_to_dir(
     crate::modules::codex_config_format::write_codex_config_toml_atomic(&config_path, &content)
         .map_err(|e| format!("写入 config.toml 失败: {}", e))?;
     cleanup_legacy_managed_model_catalogs(base_dir);
+    crate::modules::codex_local_access::invalidate_codex_model_cache(base_dir)?;
     // 模型目录变更后同步生图 header：无 gpt-image-2 时清掉残留 actor，避免客户端误开生图卡住。
     if let Err(err) = refresh_api_key_provider_projection_in_dir(base_dir, account) {
         logger::log_warn(&format!(
@@ -3187,7 +3168,7 @@ fn sync_or_cleanup_account_model_catalog_for_dir(
             let _ = cleanup_managed_model_catalog_for_dir(base_dir)?;
             return Ok(());
         }
-        let _ = sync_api_key_model_catalog_to_dir(base_dir, account)?;
+        let _ = sync_discovered_provider_catalog_to_dir(base_dir, account)?;
     } else {
         let _ = cleanup_managed_model_catalog_for_dir(base_dir)?;
         // 未同步受管目录时仍按账号 catalog 收敛 header（无 image 则清）。
@@ -3254,14 +3235,7 @@ fn cleanup_managed_model_catalog_for_dir(base_dir: &Path) -> Result<bool, String
         CODEX_LEGACY_LOCAL_ACCESS_MODEL_CATALOG_FILE,
     ] {
         let catalog_path = base_dir.join(file_name);
-        if catalog_path.exists() {
-            fs::remove_file(&catalog_path).map_err(|e| {
-                format!(
-                    "删除 Codex 模型目录失败: path={}, error={}",
-                    catalog_path.display(),
-                    e
-                )
-            })?;
+        if crate::modules::codex_model_catalog_capabilities::remove_unreferenced_catalog(&catalog_path) {
             crate::modules::codex_managed_model_catalog_version::remove_managed_catalog_meta(
                 &catalog_path,
             );
@@ -3272,15 +3246,35 @@ fn cleanup_managed_model_catalog_for_dir(base_dir: &Path) -> Result<bool, String
     Ok(changed)
 }
 
+include!("codex_account_provider_catalog_repair.rs");
+
 /// 启动时按版本戳重建落后的受管模型目录。
 ///
 /// 目录内容用「旧目录里的模型清单 + 当前生成逻辑」重建，刷新结构/能力字段，
 /// 并为未自定义的默认清单补入新型号；展示名沿用旧目录，保留用户模型选择。
 pub(crate) fn rebuild_stale_managed_model_catalogs() -> usize {
     let mut rebuilt = 0usize;
-    for base_dir in managed_catalog_profile_dirs() {
+    let bindings = provider_repair_bindings();
+    let mut dirs = managed_catalog_profile_dirs();
+    dirs.extend(bindings.keys().cloned());
+    dirs.sort();
+    dirs.dedup();
+    for base_dir in dirs {
         let catalog_path = base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE);
-        match rebuild_stale_managed_model_catalog(&base_dir) {
+        if !catalog_path.is_file() {
+            continue;
+        }
+        let result = (|| {
+            let _lease = try_acquire_profile_mutation_lease(&base_dir, "catalog-upgrade")?;
+            recover_model_config_import(&base_dir)?;
+            if crate::modules::codex_managed_model_catalog_version::needs_provider_route_check(&catalog_path)
+                && repair_provider_route(&base_dir, bindings.get(&base_dir))?
+            {
+                return Ok(true);
+            }
+            rebuild_stale_managed_model_catalog(&base_dir)
+        })();
+        match result {
             Ok(true) => {
                 rebuilt += 1;
                 logger::log_info(&format!(
@@ -3300,11 +3294,20 @@ pub(crate) fn rebuild_stale_managed_model_catalogs() -> usize {
 }
 
 pub(crate) fn rebuild_stale_managed_model_catalog(base_dir: &Path) -> Result<bool, String> {
+    use crate::modules::codex_managed_model_catalog_version::{self as version, CatalogRefresh};
     let catalog_path = base_dir.join(CODEX_MANAGED_MODEL_CATALOG_FILE);
-    if !crate::modules::codex_managed_model_catalog_version::managed_catalog_needs_rebuild(&catalog_path) {
-        return Ok(false);
+    match version::catalog_refresh(&catalog_path) {
+        CatalogRefresh::Current => return Ok(false),
+        CatalogRefresh::AcpInstructions(existing) => {
+            let mut catalog = serde_json::from_str(&existing).map_err(|e| e.to_string())?;
+            if !version::refresh_acp_instructions(&mut catalog) {
+                version::write_managed_catalog_meta(&catalog_path)?;
+                return Ok(false);
+            }
+            save_rebuilt_managed_model_catalog(&catalog_path, &existing, &catalog)?;
+        }
+        CatalogRefresh::Rebuild => rebuild_managed_catalog_from_existing(&catalog_path)?,
     }
-    rebuild_managed_catalog_from_existing(&catalog_path)?;
     Ok(true)
 }
 
@@ -3326,7 +3329,6 @@ fn managed_catalog_profile_dirs() -> Vec<PathBuf> {
 
 fn rebuild_managed_catalog_from_existing(catalog_path: &Path) -> Result<(), String> {
     use serde_json::Value as JsonValue;
-    use sha2::{Digest, Sha256};
 
     let existing =
         fs::read_to_string(catalog_path).map_err(|e| format!("读取现有模型目录失败: {}", e))?;
@@ -3459,16 +3461,31 @@ fn rebuild_managed_catalog_from_existing(catalog_path: &Path) -> Result<(), Stri
             Ok(text) => {
                 let doc = crate::modules::codex_config_format::read_codex_config_doc_from_str(&text)
                     .map_err(|error| error.to_string())?;
-                crate::modules::codex_local_access::apply_attached_catalog_route_capabilities(&doc, &mut rebuilt)?;
+                crate::modules::codex_local_access::apply_attached_catalog_route_capabilities(
+                    &doc, &mut rebuilt, experimental_model_policy_enabled(profile).then_some(configured.as_slice()),
+                )?;
                 if experimental_model_policy_enabled(profile) {
                     apply_model_context_config_to_catalog(&mut rebuilt, &configured);
+                    apply_model_reasoning_config_to_catalog(&mut rebuilt, &configured)?;
+                    if experimental_model_catalog_has_migration(profile, OFFICIAL_MODEL_ORDER_MIGRATION) {
+                        apply_saved_model_order_to_catalog(&mut rebuilt, &configured);
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
     }
-    let mut content = serde_json::to_string_pretty(&rebuilt)
+    save_rebuilt_managed_model_catalog(catalog_path, &existing, &rebuilt)
+}
+
+fn save_rebuilt_managed_model_catalog(
+    catalog_path: &Path,
+    existing: &str,
+    rebuilt: &serde_json::Value,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut content = serde_json::to_string_pretty(rebuilt)
         .map_err(|e| format!("序列化重建后的模型目录失败: {}", e))?;
     content.push('\n');
     let expected_hash: [u8; 32] = Sha256::digest(existing.as_bytes()).into();
@@ -3641,6 +3658,14 @@ fn remove_imagegen_headers(provider_table: &mut toml_edit::Table) {
     remove_provider_static_header(provider_table, CODEX_DISABLE_HOSTED_IMAGE_GENERATION_HEADER);
 }
 
+pub(crate) fn configure_acp_image_headers(provider: &mut toml_edit::Table, enabled: bool) {
+    if enabled {
+        set_imagegen_headers(provider, false);
+    } else {
+        remove_imagegen_headers(provider);
+    }
+}
+
 fn set_imagegen_headers(provider_table: &mut toml_edit::Table, images_only_for_chat: bool) {
     remove_imagegen_headers(provider_table);
     set_provider_static_header(
@@ -3667,6 +3692,7 @@ fn write_api_key_bearer_provider_override_to_config_toml(
     // false → 纯 API Key，配合 actor 走 bearer 生图。
     require_openai_auth: bool,
     wire_api: &str,
+    cleanup_api_service_overrides: bool,
 ) -> Result<(), String> {
     // This is the compatibility path for runtimes that need a bearer distinct from auth.json or
     // provider-only capabilities that Codex's built-in `openai` entry cannot be configured with.
@@ -3695,6 +3721,12 @@ fn write_api_key_bearer_provider_override_to_config_toml(
             .map_err(|e| format!("解析 config.toml 失败: {}", e))?
     };
 
+    if cleanup_api_service_overrides {
+        crate::modules::codex_local_access::remove_api_service_overrides_for_account_switch(
+            base_dir, &mut doc,
+        );
+    }
+
     // A custom compatibility provider owns its endpoint. Drop any URL left by the previously
     // active built-in OpenAI relay so two accounts' routing state cannot coexist.
     let _ = doc.remove(CODEX_CONFIG_OPENAI_BASE_URL_KEY);
@@ -3711,6 +3743,9 @@ fn write_api_key_bearer_provider_override_to_config_toml(
     let provider_table = model_providers[CODEX_RUNTIME_MODEL_PROVIDER_ID]
         .as_table_mut()
         .ok_or("config.toml 中目标 provider 不是合法表结构")?;
+    let was_loopback = is_loopback_http_base_url(
+        provider_table.get("base_url").and_then(toml_edit::Item::as_str),
+    );
     provider_table["name"] = value(provider_name);
     provider_table["base_url"] = value(base_url);
     provider_table["wire_api"] = value(wire_api);
@@ -3723,6 +3758,17 @@ fn write_api_key_bearer_provider_override_to_config_toml(
     let is_local_access_loopback = provider_config.provider_id.as_deref()
         == Some(CODEX_RUNTIME_MODEL_PROVIDER_ID)
         && is_loopback_http_base_url(Some(base_url));
+    if is_local_access_loopback {
+        // The local gateway routes the hosted web search per model: official
+        // upstreams keep the native `web_search` tool (the managed catalog
+        // marks those models `web_search_provider = "standalone"`), while
+        // third-party upstreams already have hosted web tools stripped at
+        // request time. Declaring the capability on the generated provider
+        // makes the Codex client advertise the native web search tool again.
+        provider_table["supports_standalone_web_search"] = value(true);
+    } else if was_loopback {
+        provider_table.remove("supports_standalone_web_search");
+    }
     if supports_image_generation {
         set_imagegen_headers(provider_table, is_local_access_loopback);
     } else {
@@ -3738,6 +3784,10 @@ fn write_api_key_bearer_provider_override_to_config_toml(
         );
     } else {
         remove_provider_static_header(provider_table, CODEX_CLIENT_INSTANCE_ID_HEADER);
+        remove_provider_static_header(
+            provider_table,
+            crate::modules::codex_native_api::acp_local_history::PROFILE_HEADER,
+        );
     }
 
     if let Some(parent) = config_path.parent() {
@@ -3766,6 +3816,7 @@ fn write_api_key_builtin_openai_to_config_toml(
         base_dir,
         &builtin_openai_config,
         cleanup_managed_model_catalog,
+        true,
     )
 }
 
@@ -3828,6 +3879,9 @@ fn write_deepseek_official_responses_runtime_to_dir(
             .map_err(|e| format!("解析 config.toml 失败: {}", e))?
     };
 
+    crate::modules::codex_local_access::remove_api_service_overrides_for_account_switch(
+        base_dir, &mut doc,
+    );
     // 记录写入前的 model / model_provider / provider 表，切回官方账号时按同一份快照还原。
     record_provider_override_snapshot(&doc, base_dir, DEEPSEEK_PROVIDER_ID);
     doc["model"] = value(selected_model.as_str());
@@ -3836,7 +3890,6 @@ fn write_deepseek_official_responses_runtime_to_dir(
     crate::modules::codex_account::apply_deepseek_config_overrides(&mut doc, base_dir);
     doc[CODEX_CONFIG_MODEL_PROVIDER_KEY] = value(DEEPSEEK_PROVIDER_ID);
     doc[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
-    doc["preferred_auth_method"] = value("apikey");
     let _ = doc.remove(CODEX_CONFIG_OPENAI_BASE_URL_KEY);
 
     if doc.get(CODEX_CONFIG_MODEL_PROVIDERS_KEY).is_none() {
@@ -3931,5 +3984,6 @@ fn write_api_key_runtime_provider_to_config_toml(
         supports_image,
         oauth_bound || !supports_image,
         wire_api,
+        !crate::modules::codex_local_access::is_local_access_runtime_account_id(&account.id),
     )
 }

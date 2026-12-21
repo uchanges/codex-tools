@@ -9,7 +9,9 @@ import * as cursorService from './cursorService';
 import * as codebuddyService from './codebuddyService';
 import * as codebuddyCnService from './codebuddyCnService';
 import * as qoderService from './qoderService';
+import * as qoderCnService from './qoderCnService';
 import * as zcodeService from './zcodeService';
+import * as t3codeService from './t3codeService';
 import * as traeService from './traeService';
 import * as workbuddyService from './workbuddyService';
 import * as workbuddyAiService from './workbuddyAiService';
@@ -34,21 +36,23 @@ async function listClaudeManagerTransferAccounts(): Promise<AccountWithId[]> {
 interface TransferAdapter {
   listAccounts: () => Promise<AccountWithId[]>;
   exportAccounts: (accountIds: string[]) => Promise<string>;
-  importFromJson: (jsonContent: string) => Promise<unknown[]>;
+  importFromJson: (jsonContent: string) => Promise<
+    unknown[] | accountService.FileImportResult | claudeService.ClaudeJsonImportResult
+  >;
 }
 
-// Grok exports are intentionally metadata-only and cannot restore a login, so
-// it is excluded from the generic credential backup/import pipeline.
+// Grok and Gemini Desktop sessions are bound to the local device/client state
+// and are excluded from the generic credential backup/import pipeline.
 const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
   antigravity: {
     listAccounts: accountService.listAccounts,
     exportAccounts: accountService.exportAccounts,
-    importFromJson: accountService.importFromJson,
+    importFromJson: (content) => accountService.importFromJsonWithResults(content, false),
   },
   antigravity_ide: {
     listAccounts: accountService.listAccounts,
     exportAccounts: accountService.exportAccounts,
-    importFromJson: accountService.importFromJson,
+    importFromJson: (content) => accountService.importFromJsonWithResults(content, false),
   },
   codex: {
     listAccounts: codexService.listCodexAccounts,
@@ -58,7 +62,7 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
   claude_manager: {
     listAccounts: listClaudeManagerTransferAccounts,
     exportAccounts: claudeService.exportClaudeAccounts,
-    importFromJson: claudeService.importClaudeFromJson,
+    importFromJson: claudeService.importClaudeFromJsonWithResults,
   },
   zed: {
     listAccounts: zedService.listZedAccounts,
@@ -95,6 +99,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     exportAccounts: codebuddyCnService.exportCodebuddyCnAccounts,
     importFromJson: codebuddyCnService.importCodebuddyCnFromJson,
   },
+  qoder_cn: {
+    listAccounts: qoderCnService.listQoderAccounts,
+    exportAccounts: qoderCnService.exportQoderAccounts,
+    importFromJson: qoderCnService.importQoderFromJson,
+  },
   qoder: {
     listAccounts: qoderService.listQoderAccounts,
     exportAccounts: qoderService.exportQoderAccounts,
@@ -104,6 +113,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     listAccounts: zcodeService.listZcodeAccounts,
     exportAccounts: zcodeService.exportZcodeAccounts,
     importFromJson: zcodeService.importZcodeFromJson,
+  },
+  t3code: {
+    listAccounts: t3codeService.listT3codeAccounts,
+    exportAccounts: t3codeService.exportT3codeAccounts,
+    importFromJson: t3codeService.importT3codeFromJson,
   },
   trae: {
     listAccounts: traeService.listTraeAccounts,
@@ -271,7 +285,10 @@ function estimatePayloadCount(payload: AccountTransferPlatformPayload): number {
   return 1;
 }
 
-async function exportPlatformPayload(platform: PlatformId): Promise<AccountTransferPlatformPayload> {
+async function exportPlatformPayload(
+  platform: PlatformId,
+  _purpose: 'transfer' | 'backup',
+): Promise<AccountTransferPlatformPayload> {
   const adapter = PLATFORM_ADAPTERS[platform];
   if (!adapter) {
     return {
@@ -299,10 +316,10 @@ async function exportPlatformPayload(platform: PlatformId): Promise<AccountTrans
   };
 }
 
-export async function buildAccountTransferBundle(): Promise<AccountTransferBundle> {
+export async function buildAccountTransferBundle(purpose: 'transfer' | 'backup' = 'transfer'): Promise<AccountTransferBundle> {
   const entries: Array<readonly [PlatformId, AccountTransferPlatformPayload]> = [];
   for (const platform of ALL_PLATFORM_IDS) {
-    const payload = await exportPlatformPayload(platform);
+    const payload = await exportPlatformPayload(platform, purpose);
     entries.push([platform, payload] as const);
   }
 
@@ -368,6 +385,23 @@ function parseAccountTransferBundle(jsonContent: string): Record<PlatformId, Acc
   }
 
   return platforms;
+}
+
+// A platform can commit records on both sides of a bad row. Preserve those
+// counts and the row errors for bundles and single-platform backups alike.
+export async function importAccountTransferPlatform(
+  platform: PlatformId,
+  jsonContent: string,
+): Promise<AccountTransferPlatformImportDetail> {
+  const adapter = PLATFORM_ADAPTERS[platform];
+  if (!adapter) throw new Error('unsupported_legacy_account_json');
+  const result = await adapter.importFromJson(jsonContent);
+  const accounts = Array.isArray(result) ? result : result.imported;
+  const error = Array.isArray(result) ? undefined : result.failed.slice(0, 3).map((row) => {
+    const label = 'index' in row ? '#' + (row.index + 1) : row.email.startsWith('#') ? row.email : '';
+    return [label, row.error].filter(Boolean).join(' ');
+  }).join('\n') || undefined;
+  return { platform, imported_count: accounts.length, skipped: false, error };
 }
 
 export async function importAllAccountsFromTransferJson(
@@ -445,12 +479,12 @@ export async function importAllAccountsFromTransferJson(
     emitProgress(platform);
 
     try {
-      const imported = await adapter.importFromJson(JSON.stringify(data));
+      const result = await importAccountTransferPlatform(platform, JSON.stringify(data));
       progressDetails[detailIndex] = {
         ...progressDetails[detailIndex],
-        status: 'success',
-        imported_count: Array.isArray(imported) ? imported.length : 0,
-        error: undefined,
+        status: result.error ? 'failed' : 'success',
+        imported_count: result.imported_count,
+        error: result.error,
       };
       emitProgress(null);
     } catch (error) {

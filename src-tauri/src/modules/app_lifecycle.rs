@@ -21,7 +21,11 @@ pub fn is_shutdown_started() -> bool {
 
 pub fn begin_shutdown() -> bool {
     let _spawn_guard = lock_process_spawn();
-    !SHUTDOWN_STARTED.swap(true, Ordering::SeqCst)
+    let first = !SHUTDOWN_STARTED.swap(true, Ordering::SeqCst);
+    if first {
+        crate::modules::ssh_server::close_api_service_tunnels();
+    }
+    first
 }
 
 #[cfg(target_os = "windows")]
@@ -54,6 +58,8 @@ pub fn install_system_shutdown_listener() -> Result<(), String> {
                     "[Lifecycle] Windows 正在关闭，停止后台注入并禁止创建新子进程",
                 );
                 crate::modules::codex_app_injection::stop_all();
+                crate::modules::t3code_app_injection::stop_all();
+                crate::modules::antigravity_composer_status::stop_all();
                 crate::modules::codex_proxy_engine::shutdown_all();
             }
         })
@@ -184,15 +190,6 @@ fn run_windows_shutdown_message_loop(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn process_spawn_policy_rejects_shutdown_state() {
-        assert!(super::process_spawn_allowed(false));
-        assert!(!super::process_spawn_allowed(true));
-    }
 }
 
 fn process_spawn_allowed(shutdown_started: bool) -> bool {

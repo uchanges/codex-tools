@@ -1,7 +1,8 @@
 import { PlatformWorkspaceHeader } from './PlatformWorkspaceHeader';
 import { ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Clock3, FolderOpen, Github, Globe2, Layers, MoreHorizontal, PanelTop, Server } from 'lucide-react';
+import { Clock3, FolderOpen, Globe2, Layers, MoreHorizontal, PanelTop, Server } from 'lucide-react';
+import { CopilotIcon } from '../icons/CopilotIcon';
 import { CodexIcon } from '../icons/CodexIcon';
 import { ClaudeIcon } from '../icons/ClaudeIcon';
 import { WindsurfIcon } from '../icons/WindsurfIcon';
@@ -15,6 +16,10 @@ import { WorkbuddyIcon } from '../icons/WorkbuddyIcon';
 import { MinimaxCodeIcon } from '../icons/MinimaxCodeIcon';
 import { ZedIcon } from '../icons/ZedIcon';
 import { ZcodeIcon } from '../icons/ZcodeIcon';
+import { T3CodeIcon } from '../icons/T3CodeIcon';
+import { OrcaIcon } from '../icons/OrcaIcon';
+import { GeminiIcon } from '../icons/GeminiIcon';
+import { AccountPageHeader } from './AccountPageHeader';
 import { ManualHelpIconButton } from '../ManualHelpIconButton';
 import { PlatformId } from '../../types/platform';
 import {
@@ -47,7 +52,11 @@ export type PlatformOverviewHeaderId =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'zcode'
+  | 't3code'
+  | 'orca'
+  | 'gemini_desktop'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
@@ -91,7 +100,7 @@ const CONFIGS: Record<PlatformOverviewHeaderId, PlatformOverviewConfig> = {
   },
   'github-copilot': {
     platformLabel: 'GitHub Copilot',
-    overviewIcon: <Github className="tab-icon" />,
+    overviewIcon: <CopilotIcon className="tab-icon" size={16} />,
   },
   windsurf: {
     platformLabel: 'Devin',
@@ -121,9 +130,25 @@ const CONFIGS: Record<PlatformOverviewHeaderId, PlatformOverviewConfig> = {
     platformLabel: 'Qoder',
     overviewIcon: <QoderIcon className="tab-icon" />,
   },
+  qoder_cn: {
+    platformLabel: 'Qoder CN',
+    overviewIcon: <QoderIcon className="tab-icon" region="cn" />,
+  },
   zcode: {
     platformLabel: 'ZCode',
     overviewIcon: <ZcodeIcon className="tab-icon" />,
+  },
+  t3code: {
+    platformLabel: 'T3 Code',
+    overviewIcon: <T3CodeIcon className="tab-icon" />,
+  },
+  orca: {
+    platformLabel: 'Orca',
+    overviewIcon: <OrcaIcon size={16} className="tab-icon" />,
+  },
+  gemini_desktop: {
+    platformLabel: 'Gemini',
+    overviewIcon: <GeminiIcon size={16} />,
   },
   trae: {
     platformLabel: 'Trae',
@@ -253,12 +278,9 @@ export function PlatformOverviewTabsHeader<T extends string = PlatformOverviewTa
   };
   const registry = pageRegistry ? Object.fromEntries(pageRegistry.map(page => [page.id, { key: page.id, label: page.label, icon: page.icon }])) : tabLabels;
   const tabSpecs: TabSpec[] = tabOrder.flatMap((tab) => registry[tab] ? [registry[tab]] : []);
-  const visibleTabSpecs = tabSpecs.filter(
-    (tab) => tabPlacement?.[tab.key as T] !== 'more',
-  );
-  const moreTabSpecs = tabSpecs.filter(
-    (tab) => tabPlacement?.[tab.key as T] === 'more',
-  );
+  const visibleTabSpecs = tabSpecs.filter((tab) => tabPlacement?.[tab.key as T] !== 'more');
+  const moreTabSpecs = tabSpecs.filter((tab) => tabPlacement?.[tab.key as T] === 'more');
+  const moreLabel = t('codex.more.title', '更多');
   const hasMoreMenu = moreTabSpecs.length > 0 || platform === 'codex';
 
   useEffect(() => {
@@ -365,23 +387,71 @@ export function PlatformOverviewTabsHeader<T extends string = PlatformOverviewTa
   }
 
   return (
-    <>
-      <div className="page-top-strip">
-        <div className="page-top-strip-left">
-          <span className="page-top-strip-label">
-            {t('settings.general.accountManagement', 'Account')}
-          </span>
-          <ManualHelpIconButton className="platform-header-help" />
+    <AccountPageHeader>
+      <div className="page-tabs-leading">
+        <PlatformGroupSwitcher
+          currentPlatformId={currentPlatformId}
+          currentLabel={currentDisplayName}
+          options={switchOptions}
+          currentGroupId={currentGroup?.id ?? null}
+        />
+      </div>
+      {visibleTabSpecs.length > 0 ? (
+        <div className="page-tabs filter-tabs">
+          {visibleTabSpecs.map((tab) => (
+            <button
+              key={tab.key}
+              className={`filter-tab${active === tab.key ? ' active' : ''}${tab.key.startsWith('plugin:') ? ' plugin-nav-tab' : ''}`}
+              title={tab.label}
+              aria-label={tab.label}
+              aria-current={active === tab.key ? 'page' : undefined}
+              onClick={() => onTabChange?.(tab.key as T)}
+            >
+              {tab.icon}
+              <span>{tab.label}</span>
+            </button>
+          ))}
         </div>
-        <div className="page-top-strip-right-placeholder" aria-hidden="true" />
-      </div>
-      <div className="page-tabs-row page-tabs-center page-tabs-row-with-leading">
-        <div className="page-tabs-leading">{identity}</div>
-        {visibleTabSpecs.length > 0 ? (
-          <div className="page-tabs filter-tabs">{renderTabs(false)}</div>
-        ) : null}
-        {moreMenu ?? <div className="page-tabs-trailing-placeholder" aria-hidden="true" />}
-      </div>
-    </>
+      ) : null}
+      {hasMoreMenu ? (
+        <div className="page-tabs-trailing" ref={moreRef}>
+          <button
+            type="button"
+            className={`page-more-trigger${moreOpen ? ' is-open' : ''}${moreTabSpecs.some((tab) => tab.key === active) ? ' is-active' : ''}`}
+            aria-label={moreLabel}
+            title={moreLabel}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            disabled={moreTabSpecs.length === 0}
+            onClick={() => setMoreOpen((previous) => !previous)}
+          >
+            <MoreHorizontal size={18} />
+            <span>{moreLabel}</span>
+          </button>
+          {moreOpen ? (
+            <div className="page-more-menu" role="menu">
+              {moreTabSpecs.map((tab) => (
+                <button
+                  type="button"
+                  role="menuitem"
+                  key={tab.key}
+                  className={`page-more-menu-item${active === tab.key ? ' active' : ''}${tab.key.startsWith('plugin:') ? ' plugin-nav-tab' : ''}`}
+                  title={tab.label}
+                  onClick={() => {
+                    onTabChange?.(tab.key as T);
+                    setMoreOpen(false);
+                  }}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="page-tabs-trailing-placeholder" aria-hidden="true" />
+      )}
+    </AccountPageHeader>
   );
 }

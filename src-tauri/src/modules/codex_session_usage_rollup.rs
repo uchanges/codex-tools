@@ -39,7 +39,8 @@ fn schedule_session_rollup_backfill(path: PathBuf) {
             if !cleanup_rewrite_batch(&conn)? {
                 return Ok(false);
             }
-            SESSION_USAGE_ROLLUP.batch(&conn).map_err(|e| e.to_string())
+            let done = SESSION_USAGE_ROLLUP.batch(&conn).map_err(|e| e.to_string())?;
+            Ok(done)
         },
     );
 }

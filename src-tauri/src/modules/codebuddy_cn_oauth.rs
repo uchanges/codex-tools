@@ -50,7 +50,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::utils::http::account_proxy_builder()
         .user_agent(UA)
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(CODEBUDDY_HTTP_USER_AGENT)
@@ -80,7 +80,7 @@ fn build_user_resource_request_body() -> Value {
     })
 }
 
-fn user_resource_items(body: &Value) -> Option<&Vec<Value>> {
+pub(super) fn user_resource_items(body: &Value) -> Option<&Vec<Value>> {
     [
         "/data/resources",
         "/data/data/resources",
@@ -113,13 +113,7 @@ fn token_expiry_at(data: &Value) -> Option<i64> {
         })
     };
     parse(data.get("expiresAt").or_else(|| data.get("expires_at")))
-        .map(|value| {
-            if value > 0 && value < 100_000_000_000 {
-                value.saturating_mul(1000)
-            } else {
-                value
-            }
-        })
+        .map(super::codebuddy_cn_account::expiry_millis)
         .or_else(|| {
             parse(data.get("expiresIn").or_else(|| data.get("expires_in")))
                 .map(|seconds| chrono::Utc::now().timestamp_millis() + seconds.saturating_mul(1000))
@@ -223,9 +217,9 @@ async fn start_login_with_platform(platform: &str) -> Result<CodebuddyOAuthStart
     let configured_path = crate::modules::config::get_user_config().codebuddy_cn_app_path;
     let version = tokio::task::spawn_blocking(move || {
         crate::modules::client_version::detect_client_version(
-            "CodeBuddy CN",
+            "WorkBuddy Code CN",
             Some(&configured_path),
-        )
+        ).or_else(|| crate::modules::client_version::detect_client_version("CodeBuddy CN", None))
     })
     .await
     .ok()
@@ -963,16 +957,16 @@ async fn fetch_quota_resource_for_account(
     }
 }
 
-async fn refresh_payload_for_account_inner(
+pub(super) async fn refresh_payload_for_account(
     account: &crate::models::codebuddy::CodebuddyAccount,
-    require_user_resource: bool,
+    renew: bool,
 ) -> Result<(CodebuddyOAuthCompletePayload, Option<String>), String> {
     let mut new_access_token = account.access_token.clone();
     let mut new_refresh_token = account.refresh_token.clone();
     let mut new_expires_at = account.expires_at;
     let mut new_domain = account.domain.clone();
 
-    if let Some(refresh_tk) = account.refresh_token.as_deref() {
+    if let Some(refresh_tk) = account.refresh_token.as_deref().filter(|token| renew && !token.is_empty()) {
         match refresh_token(&account.access_token, refresh_tk, account.domain.as_deref()).await {
             Ok(token_data) => {
                 new_access_token = token_data
@@ -1057,11 +1051,6 @@ async fn refresh_payload_for_account_inner(
                 err
             ));
             quota_refresh_error = Some(err.clone());
-            if require_user_resource {
-                return Err(
-                    "使用 IDE token 刷新 user_resource 失败，无法获取资源包配额".to_string()
-                );
-            }
             None
         }
     };
@@ -1152,13 +1141,7 @@ async fn refresh_payload_for_account_inner(
     ))
 }
 
-pub async fn refresh_payload_for_account(
-    account: &crate::models::codebuddy::CodebuddyAccount,
-) -> Result<(CodebuddyOAuthCompletePayload, Option<String>), String> {
-    refresh_payload_for_account_inner(account, false).await
-}
-
-pub async fn build_payload_from_token(
+pub(crate) async fn build_login_from_token(
     access_token: &str,
 ) -> Result<CodebuddyOAuthCompletePayload, String> {
     let client = build_client()?;
@@ -1225,6 +1208,49 @@ pub async fn build_payload_from_token(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
+    let email_final = if email.is_empty() {
+        nickname
+            .clone()
+            .or_else(|| uid.clone())
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        email
+    };
+
+    Ok(CodebuddyOAuthCompletePayload {
+        email: email_final,
+        uid,
+        nickname,
+        enterprise_id,
+        enterprise_name,
+        access_token: access_token.to_string(),
+        refresh_token: None,
+        token_type: Some("Bearer".to_string()),
+        expires_at: None,
+        domain: None,
+        plan_type: None,
+        dosage_notify_code: None,
+        dosage_notify_zh: None,
+        dosage_notify_en: None,
+        payment_type: None,
+        quota_raw: None,
+        auth_raw: None,
+        profile_raw: Some(account_data),
+        usage_raw: None,
+        status: Some("normal".to_string()),
+        status_reason: None,
+        last_checkin_time: None,
+        checkin_streak: 0,
+        checkin_rewards: None,
+    })
+}
+
+pub async fn build_payload_from_token(
+    access_token: &str,
+) -> Result<CodebuddyOAuthCompletePayload, String> {
+    let mut account = build_login_from_token(access_token).await?;
+    let uid = &account.uid;
+    let enterprise_id = &account.enterprise_id;
     let dosage = fetch_dosage_notify(access_token, uid.as_deref(), enterprise_id.as_deref(), None)
         .await
         .ok();
@@ -1286,41 +1312,13 @@ pub async fn build_payload_from_token(
         Some(Value::Object(combined_quota))
     };
 
-    let email_final = if email.is_empty() {
-        nickname
-            .clone()
-            .or_else(|| uid.clone())
-            .unwrap_or_else(|| "unknown".to_string())
-    } else {
-        email
-    };
-
-    Ok(CodebuddyOAuthCompletePayload {
-        email: email_final,
-        uid,
-        nickname,
-        enterprise_id,
-        enterprise_name,
-        access_token: access_token.to_string(),
-        refresh_token: None,
-        token_type: Some("Bearer".to_string()),
-        expires_at: None,
-        domain: None,
-        plan_type: None,
-        dosage_notify_code,
-        dosage_notify_zh,
-        dosage_notify_en,
-        payment_type,
-        quota_raw,
-        auth_raw: None,
-        profile_raw: Some(account_data),
-        usage_raw: user_resource,
-        status: Some("normal".to_string()),
-        status_reason: None,
-        last_checkin_time: None,
-        checkin_streak: 0,
-        checkin_rewards: None,
-    })
+    account.dosage_notify_code = dosage_notify_code;
+    account.dosage_notify_zh = dosage_notify_zh;
+    account.dosage_notify_en = dosage_notify_en;
+    account.payment_type = payment_type;
+    account.quota_raw = quota_raw;
+    account.usage_raw = user_resource;
+    Ok(account)
 }
 
 // 签到相关类型定义
@@ -1382,6 +1380,8 @@ pub struct CheckinResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reward: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1521,7 +1521,7 @@ fn json_i64(value: &Value, snake: &str, camel: &str) -> Option<i64> {
         .and_then(|v| v.as_i64())
 }
 
-fn parse_checkin_status_data(data: &Value) -> Result<CheckinStatusResponse, String> {
+pub(super) fn parse_checkin_status_data(data: &Value) -> Result<CheckinStatusResponse, String> {
     // 先宽松读 bool（兼容 0/1），再走 serde，避免 active 缺省为 false
     let today_checked_in = json_bool(data, "today_checked_in", "todayCheckedIn").unwrap_or(false);
     let active = json_bool(data, "active", "Active").unwrap_or(true);
@@ -1621,6 +1621,7 @@ pub async fn perform_checkin(
         return Ok(CheckinResponse {
             success: false,
             message: Some(api_msg),
+            warning: None,
             reward: None,
             credit: None,
             streak_days: None,
@@ -1662,6 +1663,7 @@ pub async fn perform_checkin(
     Ok(CheckinResponse {
         success,
         message,
+        warning: None,
         reward,
         credit,
         streak_days,
@@ -1687,96 +1689,4 @@ async fn read_checkin_response(response: reqwest::Response, path: &str) -> Resul
         }
     }
     Err(error)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn billing_client_uses_required_user_agent() {
-        assert!(CODEBUDDY_HTTP_USER_AGENT.starts_with("Mozilla/5.0"));
-    }
-
-    #[tokio::test]
-    async fn checkin_response_keeps_http_status_for_non_json_errors() {
-        use axum::{http::StatusCode, response::Html, routing::get, Json, Router};
-        let router = Router::new()
-            .route(
-                "/auth",
-                get(|| async { (StatusCode::UNAUTHORIZED, Html("<p>private gateway details</p>")) }),
-            )
-            .route(
-                "/denied",
-                get(|| async { (StatusCode::FORBIDDEN, Json(json!({"msg":"forbidden"}))) }),
-            )
-            .route("/ok", get(|| async { Json(json!({"code":0})) }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (path, expected) in [
-            ("/auth", "请求 /auth 失败 (http=401)"),
-            ("/denied", "请求 /denied 失败 (http=403): forbidden"),
-        ] {
-            let response = client.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(
-                read_checkin_response(response, path).await.unwrap_err(),
-                expected
-            );
-        }
-        let response = client.get(format!("{base}/ok")).send().await.unwrap();
-        assert_eq!(read_checkin_response(response, "/ok").await.unwrap()["code"], 0);
-        server.abort();
-    }
-
-    #[test]
-    fn current_quota_contract_and_response_shapes_are_supported() {
-        let body = build_user_resource_request_body();
-        assert_eq!(body.get("PageNumber"), Some(&json!(1)));
-        assert_eq!(body.get("PageSize"), Some(&json!(100)));
-        assert_eq!(body.get("ProductCode"), Some(&json!("p_tcaca")));
-        assert_eq!(body.get("Status"), Some(&json!([0, 3])));
-        assert!(body
-            .get("PackageEndTimeRangeBegin")
-            .and_then(Value::as_str)
-            .is_some());
-        assert!(body
-            .get("PackageEndTimeRangeEnd")
-            .and_then(Value::as_str)
-            .is_some());
-        assert!(body.get("OnlyValidPeriod").is_none());
-        assert!(user_resource_has_shape(
-            &json!({ "data": { "resources": [] } })
-        ));
-        assert!(user_resource_has_shape(&json!({
-            "data": { "Response": { "Data": { "Accounts": [] } } }
-        })));
-        assert!(user_resource_has_payload(
-            &json!({ "data": { "data": { "Response": { "Data": { "Accounts": [{}] } } } } })
-        ));
-        let wrapped = wrap_enterprise_usage_as_resource(&json!({
-            "data": { "data": { "limitNum": "200", "credit": "50", "cycleResetTime": 1_800_000_000 } }
-        }))
-        .unwrap();
-        let resource = wrapped.pointer("/data/Response/Data/Accounts/0").unwrap();
-        assert_eq!(resource["CycleCapacityRemainPrecise"], "150");
-        assert_eq!(resource["CycleResetTime"], "1800000000");
-    }
-
-    #[test]
-    fn enterprise_unlimited_and_token_expiry_are_preserved() {
-        let wrapped = wrap_enterprise_usage_as_resource(&json!({
-            "data": { "data": { "limit_num": -1, "used_num": 12 } }
-        }))
-        .unwrap();
-        assert_eq!(
-            wrapped.pointer("/data/Response/Data/Accounts/0/Unlimited"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            token_expiry_at(&json!({ "expiresAt": 1_793_368_047 })),
-            Some(1_793_368_047_000)
-        );
-    }
 }

@@ -247,11 +247,7 @@ pub fn create_instance_for_platform(
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
@@ -374,7 +370,10 @@ pub fn update_instance_after_start_for_platform(
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store_for_platform(platform, &store)?;
+    instance_store::record_process_state(
+        instances_file_for_platform(platform),
+        save_instance_store_for_platform(platform, &store),
+    );
     Ok(updated)
 }
 
@@ -404,7 +403,10 @@ pub fn update_instance_pid_for_platform(
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store_for_platform(platform, &store)?;
+    instance_store::record_process_state(
+        instances_file_for_platform(platform),
+        save_instance_store_for_platform(platform, &store),
+    );
     Ok(updated)
 }
 
@@ -422,7 +424,10 @@ pub fn update_default_pid_for_platform(
     let mut store = load_instance_store_for_platform(platform)?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store_for_platform(platform, &store)?;
+    instance_store::record_process_state(
+        instances_file_for_platform(platform),
+        save_instance_store_for_platform(platform, &store),
+    );
     Ok(updated)
 }
 

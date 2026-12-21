@@ -1,11 +1,138 @@
 import { emit } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { Page } from '../types/navigation';
-import { ALL_PLATFORM_IDS, PLATFORM_PAGE_MAP, type PlatformId } from '../types/platform';
+import { ALL_PLATFORM_IDS, isPlatformAvailable, PLATFORM_PAGE_MAP, type PlatformId } from '../types/platform';
 import { FLOATING_CARD_PLATFORM_STORAGE_KEY, previewDurableUiSetting, readDurableUiSetting } from './durableUiSettings';
 
 export const ACCOUNTS_CHANGED_EVENT = 'accounts:changed';
 export const CURRENT_ACCOUNT_CHANGED_EVENT = 'accounts:current-changed';
+
+const ANTIGRAVITY_EXTERNAL_SYNC_REASONS = new Set([
+  'auto_import_from_local',
+  'external_credential_sync',
+  'agy_powertools_sync',
+  'ws_switch_account',
+]);
+
+const ANTIGRAVITY_BACKGROUND_SYNC_REASONS = new Set([
+  'automatic-quota-refresh',
+  'cdp-quota-sync',
+  'local-reset-elapsed',
+  'oauth-quota-refresh',
+  'import-quota-refresh',
+  ...ANTIGRAVITY_EXTERNAL_SYNC_REASONS,
+]);
+
+const ANTIGRAVITY_FRESH_CURRENT_REASONS = new Set([
+  'oauth-quota-refresh',
+  ...ANTIGRAVITY_EXTERNAL_SYNC_REASONS,
+]);
+
+export function isAntigravityPlatformId(platformId?: PlatformId | string | null): boolean {
+  return platformId === 'antigravity' || platformId === 'antigravity_ide';
+}
+
+export function isBackgroundAccountSyncReason(reason?: string | null): boolean {
+  return Boolean(reason) && ANTIGRAVITY_BACKGROUND_SYNC_REASONS.has(reason!);
+}
+
+export function shouldRefreshAntigravityCurrentAccountFresh(reason?: string | null): boolean {
+  return Boolean(reason) && ANTIGRAVITY_FRESH_CURRENT_REASONS.has(reason!);
+}
+
+export function shouldSyncAntigravityAccountsOnChangedEvent(
+  payload?: Pick<AccountSyncEventPayload, 'platformId' | 'reason'> | null,
+): boolean {
+  return (
+    isAntigravityPlatformId(payload?.platformId)
+    && Boolean(payload?.reason)
+    && ANTIGRAVITY_BACKGROUND_SYNC_REASONS.has(payload!.reason!)
+  );
+}
+
+export function matchesFloatingCardSyncPlatform(
+  eventPlatformId: PlatformId | string,
+  selectedPlatform: PlatformId | string,
+): boolean {
+  return (
+    eventPlatformId === selectedPlatform
+    || (isAntigravityPlatformId(eventPlatformId) && isAntigravityPlatformId(selectedPlatform))
+  );
+}
+
+export function shouldFollowCurrentAccountPlatformSwitch(
+  payload: Pick<AccountSyncEventPayload, 'platformId' | 'reason'> | null | undefined,
+  selectedPlatform: PlatformId | string,
+): boolean {
+  if (!payload || matchesFloatingCardSyncPlatform(payload.platformId, selectedPlatform)) {
+    return false;
+  }
+  return !isBackgroundAccountSyncReason(payload.reason);
+}
+
+export function resolveFloatingCardSyncedViewedAccountId(
+  payload: Pick<AccountSyncEventPayload, 'platformId' | 'accountId'>,
+  selectedPlatform: PlatformId | string,
+  fetchedCurrentAccountId: string | null | undefined,
+): string | null | undefined {
+  if (!matchesFloatingCardSyncPlatform(payload.platformId, selectedPlatform)) {
+    return undefined;
+  }
+  if (fetchedCurrentAccountId) {
+    return fetchedCurrentAccountId;
+  }
+  return payload.platformId === selectedPlatform ? (payload.accountId ?? null) : null;
+}
+
+export function createThrottledFocusReconciler(
+  reconcile: () => Promise<unknown>,
+  cooldownMs = 1500,
+  now: () => number = () => Date.now(),
+): () => Promise<void> {
+  let inFlight: Promise<void> | null = null;
+  let lastRunAt = Number.NEGATIVE_INFINITY;
+  return () => {
+    if (inFlight) return inFlight;
+    const current = now();
+    if (current - lastRunAt < cooldownMs) {
+      return Promise.resolve();
+    }
+    lastRunAt = current;
+    inFlight = Promise.resolve()
+      .then(() => reconcile())
+      .catch((error) => {
+        console.warn('[account-sync] Focus reconcile failed:', error);
+      })
+      .then(() => {
+        inFlight = null;
+      });
+    return inFlight;
+  };
+}
+
+// The store discards a list result if a newer read has started. While a slow
+// disk read is in flight, remember further batches and fetch the latest once.
+export function createImportQuotaSync(read: () => Promise<void>) {
+  let running = false;
+  let queued = false;
+  return async () => {
+    queued = true;
+    if (running) return;
+    running = true;
+    try {
+      while (queued) {
+        queued = false;
+        await read().catch((error) => console.warn('[Accounts] Import quota sync failed', error));
+      }
+    } finally {
+      running = false;
+    }
+  };
+}
+
+export function isAntigravityDeletionRefresh(source: string): boolean {
+  return ['account_deleted', 'accounts_deleted', 'extension_delete_account'].includes(source);
+}
 /** 主窗口当前平台（侧栏/页面）变化：悬浮窗/菜单应跟随，而不是锁死 antigravity */
 export const ACTIVE_PLATFORM_FOCUS_EVENT = 'platform:active-focus';
 
@@ -25,6 +152,8 @@ export type ActivePlatformFocusPayload = {
 
 const PROVIDER_PAGE_PLATFORM_MAP: Record<string, PlatformId> = {
   antigravity: 'antigravity',
+  gemini_desktop: 'gemini_desktop',
+  geminidesktop: 'gemini_desktop',
   codex: 'codex',
   claude: 'claude_manager',
   zed: 'zed',
@@ -38,7 +167,11 @@ const PROVIDER_PAGE_PLATFORM_MAP: Record<string, PlatformId> = {
   codebuddycn: 'codebuddy_cn',
   codebuddy_cn: 'codebuddy_cn',
   qoder: 'qoder',
+  qoder_cn: 'qoder_cn',
+  qodercn: 'qoder_cn',
   zcode: 'zcode',
+  t3code: 't3code',
+  orca: 'orca',
   trae: 'trae',
   trae_solo: 'trae_solo',
   traesolo: 'trae_solo',
@@ -135,7 +268,8 @@ export function resolvePlatformIdFromPage(page: Page | string): PlatformId | nul
   if (ALL_PLATFORM_IDS.includes(normalized as PlatformId)) {
     return normalized as PlatformId;
   }
-  return normalizeProviderPagePlatformId(normalized);
+  const platformId = normalizeProviderPagePlatformId(normalized);
+  return platformId && isPlatformAvailable(platformId) ? platformId : null;
 }
 
 export function persistFloatingCardPlatform(platformId: PlatformId): void {

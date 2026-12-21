@@ -102,6 +102,146 @@ test("Requesty preset uses its native Responses endpoint directly", () => {
   assert.equal(profile.requiresGateway, false);
 });
 
+test("Atlas Cloud preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.atlascloud.ai/v1/");
+  assert.equal(preset?.id, "atlascloud");
+  assert.ok(preset.modelCatalog?.includes("deepseek-ai/deepseek-v4-flash"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("AIGROW preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://aigrow.gg/v1/");
+  assert.equal(preset?.id, "aigrow");
+  assert.equal(preset.modelCatalog?.[0], "gpt-6.2-sol");
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("Lazu preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.lazu.ai/v1/");
+  assert.equal(preset?.id, "lazu");
+  assert.ok(preset.modelCatalog?.includes("gpt-6.2-astra"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("WorldRouter preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://inference-api.worldrouter.ai/v1/");
+  assert.equal(preset?.id, "worldrouter");
+  assert.ok(preset.modelCatalog?.includes("gpt-5.4"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("onomeo preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://onomeo.com/v1/");
+  assert.equal(preset?.id, "onomeo");
+  assert.ok(preset.modelCatalog?.includes("gpt-6.2-sol"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("TeamoRouter preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.teamorouter.com/v1/");
+  assert.equal(preset?.id, "teamorouter");
+  assert.ok(preset.modelCatalog?.includes("gpt-6.2-astra"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("TrustedRouter preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.trustedrouter.com/v1/");
+  assert.equal(preset?.id, "trustedrouter");
+  assert.ok(preset.modelCatalog?.includes("deepseek/deepseek-v4-flash"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("LLMTR preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://llmtr.com/v1/");
+  assert.equal(preset?.id, "llmtr");
+  assert.equal(preset.modelCatalog?.[0], "openai/gpt-6.2-sol");
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("Morse preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://inference.trymorse.ai/v1/");
+  assert.equal(preset?.id, "morse");
+  assert.equal(preset.modelCatalog?.[0], "deepseek/deepseek-v4.1-flash");
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("Impact Relay preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.impact-relay.com/v1/");
+  assert.equal(preset?.id, "impact-relay");
+  assert.ok(preset.modelCatalog?.includes("gpt-6.2-sol"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("TopxAI preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://api.topxai.xyz/v1/");
+  assert.equal(preset?.id, "topxai");
+  assert.equal(preset.modelCatalog?.[0], "topx-arc");
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("RuAPI preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://www.ruapi.ai/v1/");
+  assert.equal(preset?.id, "ruapi");
+  assert.deepEqual(preset.modelCatalog, ["gpt-6-luna", "gpt-6.2-sol"]);
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("Infer preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://infer.flow7.org/v1/");
+  assert.equal(preset?.id, "infer");
+  assert.equal(preset.modelCatalog?.[0], "infer/gpt-6.2-sol:low-cost");
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
+test("Brocoding preset uses its native Responses endpoint directly", () => {
+  const preset = findCodexApiProviderPresetByBaseUrl("https://brocod.ing/v1/");
+  assert.equal(preset?.id, "brocoding");
+  assert.ok(preset.modelCatalog?.includes("gpt-6.2-sol"));
+  const profile = resolveCodexProviderCapabilityProfile({ baseUrl: preset.baseUrls[0] });
+  assert.equal(profile.wireApi, "responses");
+  assert.equal(profile.supportsDirect, true);
+  assert.equal(profile.requiresGateway, false);
+});
+
 test("DeepSeek keeps its native Responses default", () => {
   const profile = resolveCodexProviderCapabilityProfile({
     presetId: "deepseek",
@@ -135,10 +275,11 @@ test("both MiniMax presets declare image input for their vision-capable models",
     const preset = findCodexApiProviderPresetById(presetId);
 
     assert.ok(preset);
-    assert.deepEqual(preset.modelCatalog, ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7"]);
-    assert.deepEqual(preset.visionModelCatalog, ["MiniMax-M3", "MiniMax-M3.1-Flash"]);
+    assert.deepEqual(preset.modelCatalog, ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M2.7"]);
+    assert.deepEqual(preset.visionModelCatalog, ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"]);
 
     const support = codexApiProviderPresetVisionSupport(preset);
+    assert.equal(support["minimax-m4"], true);
     assert.equal(support["minimax-m3"], true);
     assert.equal(support["minimax-m3.1-flash"], true);
     assert.equal(support["minimax-m2.7"], undefined);

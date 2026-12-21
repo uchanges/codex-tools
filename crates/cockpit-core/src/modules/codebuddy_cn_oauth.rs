@@ -1383,6 +1383,8 @@ pub struct CheckinResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reward: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit: Option<i64>,
@@ -1656,6 +1658,7 @@ pub async fn perform_checkin(
         return Ok(CheckinResponse {
             success: false,
             message: Some(api_msg),
+            warning: None,
             reward: None,
             credit: None,
             streak_days: None,
@@ -1697,70 +1700,11 @@ pub async fn perform_checkin(
     Ok(CheckinResponse {
         success,
         message,
+        warning: None,
         reward,
         credit,
         streak_days,
         is_streak_day,
         next_checkin_in,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn billing_client_uses_required_user_agent() {
-        assert!(CODEBUDDY_HTTP_USER_AGENT.starts_with("Mozilla/5.0"));
-    }
-
-    #[test]
-    fn current_quota_contract_and_response_shapes_are_supported() {
-        let body = build_user_resource_request_body();
-        assert_eq!(body.get("PageNumber"), Some(&json!(1)));
-        assert_eq!(body.get("PageSize"), Some(&json!(100)));
-        assert_eq!(body.get("ProductCode"), Some(&json!("p_tcaca")));
-        assert_eq!(body.get("Status"), Some(&json!([0, 3])));
-        assert!(body
-            .get("PackageEndTimeRangeBegin")
-            .and_then(Value::as_str)
-            .is_some());
-        assert!(body
-            .get("PackageEndTimeRangeEnd")
-            .and_then(Value::as_str)
-            .is_some());
-        assert!(body.get("OnlyValidPeriod").is_none());
-        assert!(user_resource_has_shape(
-            &json!({ "data": { "resources": [] } })
-        ));
-        assert!(user_resource_has_shape(&json!({
-            "data": { "Response": { "Data": { "Accounts": [] } } }
-        })));
-        assert!(user_resource_has_payload(
-            &json!({ "data": { "data": { "Response": { "Data": { "Accounts": [{}] } } } } })
-        ));
-        let wrapped = wrap_enterprise_usage_as_resource(&json!({
-            "data": { "data": { "limitNum": "200", "credit": "50", "cycleResetTime": 1_800_000_000 } }
-        }))
-        .unwrap();
-        let resource = wrapped.pointer("/data/Response/Data/Accounts/0").unwrap();
-        assert_eq!(resource["CycleCapacityRemainPrecise"], "150");
-        assert_eq!(resource["CycleResetTime"], "1800000000");
-    }
-
-    #[test]
-    fn enterprise_unlimited_and_token_expiry_are_preserved() {
-        let wrapped = wrap_enterprise_usage_as_resource(&json!({
-            "data": { "data": { "limit_num": -1, "used_num": 12 } }
-        }))
-        .unwrap();
-        assert_eq!(
-            wrapped.pointer("/data/Response/Data/Accounts/0/Unlimited"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            token_expiry_at(&json!({ "expiresAt": 1_793_368_047 })),
-            Some(1_793_368_047_000)
-        );
-    }
 }

@@ -3,6 +3,7 @@ export type Page =
   | 'manual'
   | 'api-relay'
   | 'overview'
+  | 'gemini-desktop'
   | 'antigravity-usage'
   | 'codex'
   | 'claude'
@@ -17,7 +18,10 @@ export type Page =
   | 'codebuddy'
   | 'codebuddy-cn'
   | 'qoder'
+  | 'qoder-cn'
   | 'zcode'
+  | 't3code'
+  | 'orca'
   | 'trae'
   | 'trae-solo'
   | 'trae-cn'
@@ -30,6 +34,9 @@ export type Page =
   | 'accounts'
   | 'wakeup'
   | 'verification'
+  | 'proxy-management'
+  | 'mcp-manager'
+  | 'skills-manager'
   | '2fa'
   | 'settings';
 
@@ -43,11 +50,18 @@ export const MAIN_WINDOW_NAVIGABLE_PAGES: readonly Page[] = [
   'instances',
   'wakeup',
   'verification',
+  'proxy-management',
+  'mcp-manager',
+  'skills-manager',
   '2fa',
   'manual',
   'settings',
 ];
 
 export function isMainWindowNavigablePage(page: string): page is Page {
-  return (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+  return isPageAvailable(page) && (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
+}
+
+export function isPageAvailable(page: string): boolean {
+  return page !== 'gemini-desktop' && (MAIN_WINDOW_NAVIGABLE_PAGES as readonly string[]).includes(page);
 }

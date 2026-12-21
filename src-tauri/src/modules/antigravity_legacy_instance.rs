@@ -83,6 +83,25 @@ pub fn update_default_settings(
     Ok(updated)
 }
 
+/// Update `default_settings.bind_account_id` only if follow-local is still disabled
+/// and another account is currently bound (checked atomically under `INSTANCE_STORE_LOCK`).
+pub(crate) fn update_default_bind_if_other(account_id: &str) -> Result<bool, String> {
+    let _lock = INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    let settings = &mut store.default_settings;
+    if settings.follow_local_account
+        || !settings
+            .bind_account_id
+            .as_deref()
+            .is_some_and(|bound| bound != account_id)
+    {
+        return Ok(false);
+    }
+    settings.bind_account_id = Some(account_id.to_string());
+    save_instance_store(&store)?;
+    Ok(true)
+}
+
 pub fn get_default_user_data_dir() -> Result<PathBuf, String> {
     modules::antigravity_paths::legacy_default_user_data_dir()
 }
@@ -181,24 +200,41 @@ pub fn resolve_auth_mode() -> AntigravityDesktopAuthMode {
         );
         return AntigravityDesktopAuthMode::SystemCredential;
     };
-    match compare_versions(&info.version, "2.0.0") {
+    auth_mode_for_version(Some(&info.version))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn auth_mode_for_launch_path(executable: &Path) -> AntigravityDesktopAuthMode {
+    let version = crate::commands::system::antigravity_desktop_version_at(executable);
+    auth_mode_for_version(version.as_deref())
+}
+
+fn auth_mode_for_version(version: Option<&str>) -> AntigravityDesktopAuthMode {
+    match version.and_then(|version| compare_versions(version, "2.0.0")) {
         Some(std::cmp::Ordering::Less) => AntigravityDesktopAuthMode::LegacyStateDb,
-        Some(_) => AntigravityDesktopAuthMode::SystemCredential,
-        None => AntigravityDesktopAuthMode::SystemCredential,
+        _ => AntigravityDesktopAuthMode::SystemCredential,
     }
 }
 
 pub fn inject_account_to_profile(profile_dir: &Path, account_id: &str) -> Result<(), String> {
     let account = modules::load_account(account_id)?;
+    account.require_saved_login()?;
     match resolve_auth_mode() {
         AntigravityDesktopAuthMode::SystemCredential => {
             modules::antigravity_credential::write_antigravity_system_credential(&account)
         }
         AntigravityDesktopAuthMode::LegacyStateDb => {
-            let db_path = ensure_state_db_for_injection(profile_dir)?;
-            modules::db::inject_account_token_to_path(&db_path, &account).map(|_| ())
+            inject_legacy_account_to_profile(profile_dir, &account)
         }
     }
+}
+
+pub(crate) fn inject_legacy_account_to_profile(
+    profile_dir: &Path,
+    account: &crate::models::Account,
+) -> Result<(), String> {
+    let db_path = ensure_state_db_for_injection(profile_dir)?;
+    modules::db::inject_account_token_to_path(&db_path, account).map(|_| ())
 }
 
 fn is_ignored_entry_name(name: &str) -> bool {
@@ -304,11 +340,7 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
@@ -385,25 +417,49 @@ pub fn delete_instance(instance_id: &str) -> Result<(), String> {
         crate::modules::instance::delete_instance_directory(&dir_path)?;
     }
 
+    #[cfg(target_os = "windows")]
+    modules::antigravity_desktop_isolation::delete_home(instance_id)?;
+
     store.instances.remove(index);
     save_instance_store(&store)?;
     Ok(())
 }
 
-pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<InstanceProfile, String> {
+pub fn update_instance_after_start(
+    instance_id: &str,
+    pid: u32,
+    switched_account_id: Option<String>,
+) -> Result<InstanceProfile, String> {
     let _lock = INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
-    let mut store = load_instance_store()?;
+    save_started_instance(load_instance_store()?, instance_id, pid, switched_account_id, save_instance_store)
+}
+
+fn save_started_instance(
+    mut store: InstanceStore,
+    instance_id: &str,
+    pid: u32,
+    switched_account_id: Option<String>,
+    save: impl FnOnce(&InstanceStore) -> Result<(), String>,
+) -> Result<InstanceProfile, String> {
+    let changes_binding = switched_account_id.is_some();
     let mut updated = None;
     for instance in &mut store.instances {
         if instance.id == instance_id {
             instance.last_launched_at = Some(Utc::now().timestamp_millis());
             instance.last_pid = Some(pid);
+            if let Some(account_id) = switched_account_id {
+                instance.bind_account_id = Some(account_id);
+            }
             updated = Some(instance.clone());
             break;
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    if changes_binding {
+        save(&store)?;
+    } else {
+        instance_store::record_process_state(INSTANCES_FILE, save(&store));
+    }
     Ok(updated)
 }
 
@@ -419,7 +475,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -428,7 +484,7 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -441,4 +497,29 @@ pub fn clear_all_pids() -> Result<(), String> {
     }
     save_instance_store(&store)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_record_tests {
+    use super::*;
+
+    #[test]
+    fn only_pid_and_time_are_optional_after_start() {
+        let store: InstanceStore = serde_json::from_value(serde_json::json!({
+            "instances": [{
+                "id": "test", "name": "test", "userDataDir": "profile", "extraArgs": "",
+                "createdAt": 1, "bindAccountId": "original"
+            }]
+        })).unwrap();
+        let read_only = |_: &InstanceStore| Err("read-only".to_string());
+        let view = save_started_instance(store.clone(), "test", 42, None, read_only).unwrap();
+        assert_eq!(view.last_pid, Some(42));
+        assert!(view.last_launched_at.is_some());
+        assert_eq!(view.bind_account_id.as_deref(), Some("original"));
+
+        let error = save_started_instance(store.clone(), "test", 42, Some("new".into()), read_only)
+            .unwrap_err();
+        assert_eq!(error, "read-only");
+        assert!(save_started_instance(store, "missing", 42, None, |_| panic!("missing instance")).is_err());
+    }
 }

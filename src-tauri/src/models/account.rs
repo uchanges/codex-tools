@@ -2,6 +2,10 @@ use super::{quota::QuotaData, token::TokenData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[path = "../../../crates/cockpit-core/src/models/antigravity_agy_quota.rs"]
+mod agy_quota;
+pub(crate) use agy_quota::{AgyCliDiagnostic, AgyProxySource, AgyQuotaCheck, AgyQuotaError};
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -32,6 +36,9 @@ pub struct Account {
     #[serde(default)]
     pub pending_oauth: bool,
     pub token: TokenData,
+    /// The other OAuth client for this identity. Written only by storage_value.
+    #[serde(default, skip_serializing)]
+    pub(crate) alternate_login: Option<TokenData>,
     pub quota: Option<QuotaData>,
     /// Disabled accounts are ignored by the proxy token pool (e.g. revoked refresh_token -> invalid_grant).
     #[serde(default)]
@@ -49,12 +56,24 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<QuotaErrorInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_quota_check: Option<AgyQuotaCheck>,
+    /// Unix seconds of the last account-matched agy statusLine plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agy_plan_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at: Option<i64>,
     pub created_at: i64,
     pub last_used: i64,
     /// Last successful credential switch; absent for historical/imported accounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_switched_at: Option<i64>,
+    /// Changes when a removed account is imported again or restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) storage_generation: Option<String>,
+    /// Legacy Antigravity exit URL (may contain credentials). Never serialized to IPC, exports or
+    /// websocket clients; only `modules::account::storage_value` writes it into the encrypted file.
+    #[serde(default, skip_serializing)]
+    pub egress_proxy_url: Option<String>,
 }
 
 impl Account {
@@ -62,6 +81,7 @@ impl Account {
         let now = chrono::Utc::now().timestamp();
         Self {
         last_switched_at: None,
+            egress_proxy_url: None,
             id,
             email,
             name: None,
@@ -74,15 +94,55 @@ impl Account {
             aux_email: None,
             pending_oauth: false,
             token,
+            alternate_login: None,
             quota: None,
             disabled: false,
             disabled_reason: None,
             disabled_at: None,
             protected_models: HashSet::new(),
             quota_error: None,
+            agy_quota_check: None,
+            agy_plan_checked_at: None,
             usage_updated_at: None,
             created_at: now,
             last_used: now,
+            storage_generation: Some(uuid::Uuid::new_v4().to_string()),
+        }
+    }
+
+    pub(crate) fn require_saved_login(&self) -> Result<(), String> {
+        if self.pending_oauth || self.token.refresh_token.trim().is_empty() {
+            return Err("ANTIGRAVITY_UNIFIED_LOGIN_REQUIRED".into());
+        }
+        if self.token.lacks_aicode_scope() {
+            return Err("ANTIGRAVITY_INSUFFICIENT_SCOPE".into());
+        }
+        Ok(())
+    }
+
+    // Old records may store unified credentials in the secondary slot.
+    pub(crate) fn prefer_unified_login(&mut self) {
+        self.select_login(true);
+        if self.token.is_unified_oauth() {
+            self.token.oauth_client_key = Some(crate::modules::oauth::UNIFIED_OAUTH_CLIENT_KEY.into());
+        }
+    }
+
+    pub(crate) fn select_login(&mut self, unified: bool) -> bool {
+        if let Some(other) = &mut self.alternate_login {
+            if self.token.is_unified_oauth() != unified && other.is_unified_oauth() == unified {
+                std::mem::swap(&mut self.token, other);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn replace_login(&mut self, next: TokenData) {
+        let different = self.token.is_unified_oauth() != next.is_unified_oauth();
+        let previous = std::mem::replace(&mut self.token, next);
+        if different && !previous.refresh_token.trim().is_empty() {
+            self.alternate_login = (previous.refresh_token != self.token.refresh_token).then_some(previous);
         }
     }
 
@@ -90,7 +150,18 @@ impl Account {
         self.last_used = chrono::Utc::now().timestamp();
     }
 
-    pub fn update_quota(&mut self, quota: QuotaData) {
+    pub fn update_quota(&mut self, mut quota: QuotaData) {
+        let is_known_tier = |tier: &String| {
+            let tier = tier.trim();
+            !tier.is_empty() && !tier.eq_ignore_ascii_case("unknown")
+        };
+        quota.subscription_tier = quota.subscription_tier.filter(is_known_tier).or_else(|| {
+            self.quota
+                .as_ref()?
+                .subscription_tier
+                .clone()
+                .filter(is_known_tier)
+        });
         self.quota = Some(quota);
     }
 
@@ -155,5 +226,41 @@ impl AccountIndex {
 impl Default for AccountIndex {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod antigravity_login_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_records_can_switch_and_prefer_an_existing_unified_login() {
+        let token = TokenData::new("access".into(), "old".into(), 3600, None, None, None);
+        let mut account = Account::new("fixture".into(), "fixture@example.test".into(), token);
+        account.notes = Some("note".into());
+        account.tags = vec!["work".into()];
+        account.prefer_unified_login();
+        account.require_saved_login().unwrap();
+        account.pending_oauth = true;
+        assert!(account.require_saved_login().is_err());
+        account.pending_oauth = false;
+        account.token.granted_scopes = Some("openid email".into());
+        assert_eq!(account.require_saved_login().unwrap_err(), "ANTIGRAVITY_INSUFFICIENT_SCOPE");
+        account.token.granted_scopes = None;
+        assert_eq!(account.token.refresh_token, "old");
+
+        let mut other = account.token.clone();
+        other.refresh_token = "new".into();
+        other.granted_scopes = Some(crate::modules::oauth::FLEXIBLE_API_SCOPE.into());
+        account.alternate_login = Some(other);
+        account.prefer_unified_login();
+        account.prefer_unified_login();
+        account.require_saved_login().unwrap();
+        assert_eq!(account.token.refresh_token, "new");
+        assert_eq!(account.token.oauth_client_key.as_deref(), Some("antigravity_unified"));
+        assert_eq!(account.id, "fixture");
+        assert_eq!(account.notes.as_deref(), Some("note"));
+        assert_eq!(account.tags, ["work"]);
+        assert_eq!(account.alternate_login.unwrap().refresh_token, "old");
     }
 }

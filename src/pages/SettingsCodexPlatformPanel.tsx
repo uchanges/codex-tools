@@ -1,19 +1,19 @@
 import { CodexAppEnhancementSettings } from '../components/codex/CodexAppEnhancementSettings';
 import { CodexRefreshPlanScopeControl } from '../components/CodexRefreshPlanScopeControl';
 import { CodexRequestPayloadSetting } from '../components/codex/CodexRequestPayloadSetting';
-import { CodexOverloadRetrySetting } from '../components/codex/CodexOverloadRetrySetting';
 import { CodexQuotaRecoverySettings } from '../components/codex/CodexQuotaRecoverySettings';
 import { CodexQuotaHistorySettings } from '../components/codex/CodexQuotaHistorySettings';
 import { AutoSwitchAccountScopeSelector } from '../components/AutoSwitchAccountScopeSelector';
 import { CodexContextManagementControl } from '../components/codex/CodexContextManagementControl';
 import { CodexSshSyncSettingsControl } from '../components/codex/CodexSshSyncSettingsControl';
+import { CodexSessionSettings } from '../components/codex/CodexSessionSettings';
 import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import './settings/Settings.css';
 import { RefreshCw } from 'lucide-react';
-import type { CodexAutomaticSessionRepair } from '../types/codex';
 import type { SettingsPageViewProps } from "./SettingsPageView";
 import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
 import { PlatformSettingsSection } from "./settings/PlatformSettingsSection";
+import { GeneralPlatformProxySettings } from '../components/PlatformProxySettings';
 
 /** 渲染 SettingsGeneralPanel 的 jsx:platformSettingsOrder.codex 业务面板。 */
 export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
@@ -29,6 +29,8 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
     codexAutoRefreshIsPreset,
     codexAutoSwitchAccountScopeMode,
     codexAutoSwitchEnabled,
+    codexAutoSwitchWhileRunning,
+    setCodexAutoSwitchWhileRunning,
     codexAutoSwitchSelectedAccountIds,
     codexGroups,
     codexHideRelayQuota,
@@ -99,6 +101,7 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
   return <PlatformSettingsSection platformId={'codex'} order={platformSettingsOrder.codex}>
                 <div className="group-title">{t('settings.general.codexSettingsTitle', 'Codex 设置')}</div>
                 <div className="settings-group">
+                  <GeneralPlatformProxySettings platform="codex" />
               <div className="settings-row">
                 <div className="row-label">
                   <div className="row-title">
@@ -188,7 +191,6 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
 
               <CodexRefreshPlanScopeControl value={codexAutoRefreshPlanTypes} onChange={setCodexAutoRefreshPlanTypes} />
               <CodexRequestPayloadSetting />
-              <CodexOverloadRetrySetting />
               {renderCurrentAccountRefreshRow('codex')}
               {renderAccountLevelRefreshConfig('codex')}
 
@@ -363,43 +365,14 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                 </div>
               </div>
 
-              {isMacOS && <div className="settings-row">
-                <div className="row-label">
-                  <div className="row-title" id="codex-cli-auto-refresh-label">{t('codex.cliDaemon.autoRefresh')}</div>
-                  <div className="row-desc">{t('codex.cliDaemon.autoRefreshHint')}</div>
-                </div>
-                <div className="row-control">
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      aria-labelledby="codex-cli-auto-refresh-label"
-                      checked={codexCliAutoRefreshOnSwitch}
-                      onChange={(event) => setCodexCliAutoRefreshOnSwitch(event.target.checked)}
-                    />
-                    <span className="slider"></span>
-                  </label>
-                </div>
-              </div>}
-
-              <div className="settings-row">
-                <div className="row-label">
-                  <div className="row-title">{t('settings.general.codexAutomaticSessionRepair')}</div>
-                  <div className="row-desc">{t('settings.general.codexAutomaticSessionRepairDesc')}</div>
-                </div>
-                <div className="row-control">
-                  <SingleSelectDropdown
-                    className="settings-dropdown"
-                    value={codexAutomaticSessionRepair}
-                    ariaLabel={t('settings.general.codexAutomaticSessionRepair')}
-                    options={[
-                      { value: 'off', label: t('common.disabled') },
-                      { value: 'index_only', label: t('settings.general.codexAutomaticSessionRepairIndexOnly') },
-                      { value: 'quick', label: t('settings.general.codexAutomaticSessionRepairQuick') },
-                    ]}
-                    onChange={(value) => setCodexAutomaticSessionRepair(value as CodexAutomaticSessionRepair)}
-                  />
-                </div>
-              </div>
+              <CodexSessionSettings
+                variant="general"
+                isMacOS={isMacOS}
+                cliAutoRefresh={codexCliAutoRefreshOnSwitch}
+                sessionRepair={codexAutomaticSessionRepair}
+                onCliAutoRefreshChange={setCodexCliAutoRefreshOnSwitch}
+                onSessionRepairChange={setCodexAutomaticSessionRepair}
+              />
 
               <div className="settings-row">
                 <div className="row-label">
@@ -488,6 +461,22 @@ export function SettingsCodexPlatformPanel(props: SettingsPageViewProps) {
                   </div>
                 </div>
               </div>
+              {codexAutoSwitchEnabled && (
+                <div className="settings-row">
+                  <div className="row-label">
+                    <div className="row-title">{t('codex.activeSwitch.enable')}</div>
+                    <div className="row-desc">{t(codexLaunchOnSwitch ? 'codex.activeSwitch.hint' : 'codex.activeSwitch.needsRestart')}</div>
+                  </div>
+                  <div className="row-control">
+                    <label className="switch">
+                      <input type="checkbox" aria-label={t('codex.activeSwitch.enable')}
+                        checked={codexAutoSwitchWhileRunning}
+                        onChange={(e) => setCodexAutoSwitchWhileRunning(e.target.checked)} />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                </div>
+              )}
               <div className="settings-row settings-row--align-start">
                 <div className="row-label">
                   <div className="row-title">{t('settings.general.codexAutoSwitchAccountScope')}</div>

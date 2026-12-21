@@ -234,11 +234,6 @@ fn parse_external_import_url_with_reason(
     })
 }
 
-#[cfg(test)]
-fn parse_external_import_url(raw_url: &str) -> Option<ExternalProviderImportPayload> {
-    parse_external_import_url_with_reason(raw_url).ok()
-}
-
 fn set_pending(payload: ExternalProviderImportPayload) {
     if let Ok(mut guard) = PENDING_EXTERNAL_PROVIDER_IMPORT.lock() {
         logger::log_info(&format!(
@@ -375,7 +370,13 @@ pub fn handle_external_import_args<R: Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_external_import_url, should_skip_argv0};
+    use super::{
+        parse_external_import_url_with_reason, should_skip_argv0, ExternalProviderImportPayload,
+    };
+
+    fn parse_external_import_url(raw: &str) -> Option<ExternalProviderImportPayload> {
+        parse_external_import_url_with_reason(raw).ok()
+    }
 
     // --- argv0 skip logic ---
 

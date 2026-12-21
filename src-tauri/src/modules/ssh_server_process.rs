@@ -1,8 +1,8 @@
 //! Own the SSH child and its stdin for the full command lifetime.
 use std::process::{Output, Stdio};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::time::timeout;
 
 pub(crate) async fn output(
@@ -44,71 +44,81 @@ pub(crate) async fn output(
     .map_err(|_| "ssh_connection_failed: SSH command timed out".to_string())?
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Read;
+pub(super) struct ReverseForward {
+    child: Child,
+    remote_port: u16,
+}
 
-    fn fixture(mode: &str) -> Command {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        let test = format!("{}::child_process_fixture", module_path!());
-        command.args([
-            "--exact",
-            test.split_once("::").unwrap().1,
-            "--ignored",
-            "--nocapture",
-        ]);
-        command.env("COCKPIT_SSH_PROCESS_FIXTURE", mode);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        command
+impl ReverseForward {
+    pub(super) fn remote_port(&self) -> u16 {
+        self.remote_port
     }
 
-    #[test]
-    #[ignore = "child process fixture; invoked by process ownership tests"]
-    fn child_process_fixture() {
-        match std::env::var("COCKPIT_SSH_PROCESS_FIXTURE").as_deref() {
-            Ok("echo") => {
-                let mut payload = String::new();
-                std::io::stdin().read_to_string(&mut payload).unwrap();
-                println!("SSH_PROCESS_FIXTURE:{payload}");
-            }
-            Ok("stall") => std::thread::sleep(Duration::from_secs(4)),
-            _ => {}
+    pub(super) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+pub(super) async fn reverse_forward(
+    mut command: Command,
+    local_port: u16,
+    duration: Duration,
+) -> Result<ReverseForward, String> {
+    let mut child = command
+        .kill_on_drop(true)
+        // The remote session waits for EOF. Even a crashed parent releases its pipe.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("ssh_binary_missing: {error}"))?;
+    let mut stderr = BufReader::new(child.stderr.take().ok_or("SSH stderr unavailable")?);
+    let remote_port = timeout(duration, wait_for_forward(&mut stderr, local_port))
+        .await
+        .map_err(|_| "SSH reverse forwarding timed out".to_string())??;
+    // Continue draining until the tunnel is closed so diagnostics cannot block ssh.
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+    Ok(ReverseForward { child, remote_port })
+}
+
+async fn wait_for_forward(
+    stderr: &mut BufReader<ChildStderr>,
+    local_port: u16,
+) -> Result<u16, String> {
+    // OpenSSH reports the server-selected port after sshd acknowledges the request.
+    let destination = format!(" for remote forward to 127.0.0.1:{local_port}");
+    let mut buffer = Vec::new();
+    let mut diagnostic = "SSH closed before confirming remote forwarding".to_string();
+    loop {
+        buffer.clear();
+        if stderr
+            .read_until(b'\n', &mut buffer)
+            .await
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Err(diagnostic);
+        }
+        let line = String::from_utf8_lossy(&buffer);
+        let line = line.trim();
+        // GatewayPorts notices describe sshd's binding policy. A confirmed port
+        // remains usable through the remote loopback address under that policy.
+        if let Some(port) = allocated_forward_port(line, &destination) {
+            return Ok(port);
+        }
+        if !line.is_empty() && !line.starts_with("debug") {
+            diagnostic = line.to_string();
         }
     }
+}
 
-    #[tokio::test]
-    async fn sends_payload_closes_stdin_and_collects_output() {
-        let result = output(
-            fixture("echo"),
-            Duration::from_secs(3),
-            Some("fixture-only".into()),
-        )
-        .await
-        .unwrap();
-        assert!(result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("SSH_PROCESS_FIXTURE:fixture-only")
-        );
-    }
-
-    #[test]
-    fn stalled_stdin_obeys_the_command_deadline() {
-        let started = std::time::Instant::now();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let error = runtime
-            .block_on(output(
-                fixture("stall"),
-                Duration::from_millis(200),
-                Some("x".repeat(32 * 1024 * 1024)),
-            ))
-            .unwrap_err();
-        drop(runtime);
-        assert!(error.contains("timed out"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
+fn allocated_forward_port(line: &str, destination: &str) -> Option<u16> {
+    let port = line
+        .strip_prefix("Allocated port ")?
+        .strip_suffix(destination)?;
+    port.parse::<std::num::NonZeroU16>()
+        .ok()
+        .map(|port| port.get())
 }

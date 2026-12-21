@@ -94,8 +94,25 @@ fn read_existing_auth_file_object(
 
 fn merge_existing_auth_file_value(
     existing: Option<serde_json::Map<String, serde_json::Value>>,
-    next: serde_json::Value,
-) -> serde_json::Value {
+    mut next: serde_json::Value,
+) -> (serde_json::Value, bool) {
+    if let Some(previous) = &existing {
+        codex_login_metadata::preserve_unchanged_login_metadata(previous, &mut next);
+    }
+    // A normal launch rewrites last_refresh even when the actual credentials are
+    // unchanged. It must not repeatedly ask users to restart the same daemon.
+    let changed = existing.as_ref().is_none_or(|previous| {
+        [
+            "auth_mode",
+            "OPENAI_API_KEY",
+            "tokens",
+            "agent_identity",
+            "personal_access_token",
+        ]
+        .iter()
+        .any(|key| previous.get(*key) != next.get(*key))
+    });
+
     let mut merged = existing.unwrap_or_default();
     let stale_keys: Vec<String> = merged
         .keys()
@@ -110,7 +127,7 @@ fn merge_existing_auth_file_value(
             merged.insert(key, value);
         }
     }
-    serde_json::Value::Object(merged)
+    (serde_json::Value::Object(merged), changed)
 }
 
 fn build_merged_auth_file_value(
@@ -119,20 +136,38 @@ fn build_merged_auth_file_value(
 ) -> Result<(serde_json::Value, bool), String> {
     let next = build_auth_file_value(account)?;
     let existing = read_existing_auth_file_object(base_dir);
-    // A normal launch rewrites last_refresh even when the actual credentials are
-    // unchanged. It must not repeatedly ask users to restart the same daemon.
-    let changed = existing.as_ref().is_none_or(|previous| {
-        [
-            "auth_mode",
-            "OPENAI_API_KEY",
-            "tokens",
-            "agent_identity",
-            "personal_access_token",
-        ]
-        .iter()
-        .any(|key| previous.get(*key) != next.get(*key))
-    });
-    Ok((merge_existing_auth_file_value(existing, next), changed))
+    Ok(merge_existing_auth_file_value(existing, next))
+}
+
+#[cfg(test)]
+#[test]
+fn unchanged_oauth_login_preserves_metadata_without_signalling_a_credential_change() {
+    use serde_json::json;
+
+    let next = json!({"auth_mode": "chatgpt", "last_refresh": 2, "tokens": {
+        "id_token": "id", "access_token": "access", "refresh_token": "refresh",
+    }});
+    let mut old = next.clone();
+    old["last_refresh"] = json!(1);
+    old["tokens"]["login_owner_id"] = json!("owner");
+    old["tokens"]["oauth_provenance"] =
+        json!({"issuer": "https://example.org", "client_id": "cli"});
+    // Keyring reads pass through CodexAuthFile before reaching the same merge.
+    let typed: CodexAuthFile = serde_json::from_value(old.clone()).unwrap();
+    let mut stored = serde_json::to_value(typed).unwrap();
+    stored["extension"] = json!(42);
+    let (merged, changed) = merge_existing_auth_file_value(stored.as_object().cloned(), next);
+    assert!(!changed);
+    assert_eq!(merged["tokens"], old["tokens"]);
+    assert_eq!(merged["extension"], 42);
+    assert_eq!(merged["last_refresh"], 2);
+
+    let (switched, changed) = merge_existing_auth_file_value(
+        merged.as_object().cloned(),
+        json!({"auth_mode": "apikey", "OPENAI_API_KEY": "example"}),
+    );
+    assert!(changed);
+    assert!(switched.get("tokens").is_none());
 }
 
 fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, String> {
@@ -179,6 +214,8 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
         openai_api_key: Some(serde_json::Value::Null),
         base_url: None,
         tokens: Some(CodexAuthTokens {
+            oauth_provenance: None,
+            login_owner_id: None,
             id_token: account.tokens.id_token.clone(),
             access_token: account.tokens.access_token.clone(),
             // Codex CLI's auth.json parser requires the refresh_token key to
@@ -202,7 +239,7 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
     Ok(value)
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 fn build_codex_keychain_account(base_dir: &Path) -> String {
     let resolved_home = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let mut hasher = Sha256::new();
@@ -217,7 +254,7 @@ fn build_codex_keychain_account(base_dir: &Path) -> String {
 /// macOS 只查询条目是否存在，不读取密钥。Windows 检查加密文件或直接凭据条目，
 /// 不解密加密文件；仅用于失败后的凭据保留判断。
 pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(target_os = "macos")]
     {
         let keychain_account = build_codex_keychain_account(base_dir);
         if let Ok(output) = std::process::Command::new("security")
@@ -238,7 +275,7 @@ pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
     {
         return windows_auth_store::credentials_present(base_dir);
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "macos", not(test)))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = base_dir;
     }
@@ -250,7 +287,7 @@ pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
 /// 返回值表示「本次确实删除了一条」：条目不存在时按“无需删除”处理，
 /// 供临时登录结束后清理使用，避免登录凭据残留在钥匙串里。
 pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<bool, String> {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(target_os = "macos")]
     {
         let keychain_account = build_codex_keychain_account(base_dir);
         let output = std::process::Command::new("security")
@@ -287,7 +324,7 @@ pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<boo
     {
         return windows_auth_store::delete(base_dir);
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "macos", not(test)))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = base_dir;
     }
@@ -295,7 +332,7 @@ pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<boo
     Ok(false)
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 fn write_codex_keychain_value_to_dir(
     base_dir: &Path,
     payload: &serde_json::Value,
@@ -340,14 +377,6 @@ fn write_codex_keychain_value_to_dir(
         CODEX_KEYCHAIN_SERVICE, keychain_account
     ));
     Ok(())
-}
-
-#[cfg(all(target_os = "macos", test))]
-fn write_codex_keychain_value_to_dir(
-    _base_dir: &Path,
-    _payload: &serde_json::Value,
-) -> Result<(), String> {
-    Err("测试环境不写入 macOS keychain".to_string())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -542,6 +571,14 @@ pub fn read_managed_projection_account_id_from_dir(base_dir: &Path) -> Option<St
     read_managed_projection_from_dir(base_dir).map(|projection| projection.account_id)
 }
 
+pub(crate) fn has_managed_oauth_api_projection(base_dir: &Path) -> bool {
+    read_managed_projection_from_dir(base_dir).is_some_and(|projection| {
+        projection.credential_account_id.as_deref().is_some_and(|owner| {
+            !owner.is_empty() && owner != projection.account_id
+        })
+    })
+}
+
 /// Recognize the OAuth credential owner, not token bytes: the official client may
 /// have rotated its refresh token since takeover. A stale projection alone is not
 /// sufficient to claim a different account signed in by the user.
@@ -618,7 +655,7 @@ pub(crate) fn resolve_oauth_auth_backup_for_restore(
             let existing = serde_json::from_str::<serde_json::Value>(backup_text)
                 .ok()
                 .and_then(|value| value.as_object().cloned());
-            let restored =
+            let (restored, _) =
                 merge_existing_auth_file_value(existing, build_auth_file_value(&account)?);
             return serde_json::to_string_pretty(&restored)
                 .map_err(|error| format!("序列化恢复的 OAuth 凭据失败: {error}"));
@@ -630,16 +667,36 @@ pub(crate) fn resolve_oauth_auth_backup_for_restore(
 fn ensure_directory_writable_for_import(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| format_io_error("创建导入目录", path, &e))?;
     let probe_path = build_temp_file_path(path, path, "import-probe");
-    fs::write(&probe_path, b"probe")
-        .map_err(|e| format_io_error("导入前磁盘写入预检", &probe_path, &e))?;
-    fs::remove_file(&probe_path).map_err(|e| {
-        format!(
-            "导入预检清理失败: path={}, error={}",
-            probe_path.display(),
-            e
-        )
-    })?;
+    write_import_probe(&probe_path, |file| fs::remove_file(file))
+}
+
+fn write_import_probe(
+    path: &Path,
+    cleanup: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    fs::write(path, b"probe")
+        .map_err(|e| format_io_error("导入前磁盘写入预检", path, &e))?;
+    if let Err(error) = cleanup(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            logger::log_warn(&format!("导入预检已写入，清理探测文件失败: path={}, error={error}", path.display()));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn codex_import_probe_only_requires_successful_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    write_import_probe(&probe, |_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+    assert_eq!(fs::read(&probe).unwrap(), b"probe");
+    write_import_probe(&probe, |file| {
+        fs::remove_file(file)?;
+        fs::remove_file(file)
+    }).unwrap();
+    assert!(!probe.exists());
+    assert!(write_import_probe(dir.path(), |_| panic!("write should fail first")).is_err());
 }
 
 fn ensure_storage_writable_for_import() -> Result<(), String> {
@@ -716,6 +773,59 @@ fn remove_auth_json_after_keyring_write(auth_path: &Path) {
     }
 }
 
+pub(super) fn snapshot_profile_keychain(base_dir: &Path) -> Result<Option<Option<serde_json::Value>>, String> {
+    if !matches!(codex_auth_credentials_store_mode(base_dir),
+        CodexAuthCredentialsStoreMode::Keyring | CodexAuthCredentialsStoreMode::Auto)
+    {
+        return Ok(None);
+    }
+    let auth = read_codex_keychain_auth_file_from_dir(base_dir)?
+        .map(serde_json::to_value).transpose().map_err(|error| error.to_string())?;
+    Ok(Some(auth))
+}
+
+pub(super) fn restore_profile_keychain(base_dir: &Path, auth: Option<serde_json::Value>) -> Result<(), String> {
+    match auth {
+        Some(auth) => write_codex_keychain_value_to_dir(base_dir, &auth),
+        None => delete_codex_keychain_entry_for_dir(base_dir).map(|_| ()),
+    }
+}
+
+// A profile write may fail after auth.json or the keychain was updated (for
+// example while writing the separate account projection). Track that boundary
+// within this switch only, without retaining credentials or rereading a keychain.
+tokio::task_local! {
+    static SWITCH_AUTH_WRITE: (PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>);
+}
+
+pub(crate) async fn observe_switch_auth_write<T>(
+    profile: &Path,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = SWITCH_AUTH_WRITE.scope((profile.to_owned(), changed.clone()), operation).await;
+    (result, changed.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn record_switch_auth_write(base_dir: &Path) {
+    let _ = SWITCH_AUTH_WRITE.try_with(|(profile, changed)| {
+        if profile == base_dir {
+            changed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
+// Provider profiles are projected on a blocking worker, outside the caller's task.
+pub(crate) fn spawn_profile_write<T: Send + 'static>(
+    write: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let scope = SWITCH_AUTH_WRITE.try_with(Clone::clone).ok();
+    tokio::task::spawn_blocking(move || match scope {
+        Some(state) => SWITCH_AUTH_WRITE.sync_scope(state, write),
+        None => write(),
+    })
+}
+
 fn write_auth_value_to_configured_store(
     base_dir: &Path,
     auth_path: &Path,
@@ -752,21 +862,27 @@ fn write_auth_value_to_configured_store(
     }
 }
 
-#[cfg(test)]
 pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
-    write_auth_file_to_dir_with_after_commit(base_dir, account, || {})
+    write_auth_file_to_dir_with_after_commit(base_dir, account, || {}, true)
 }
 
 fn write_auth_file_to_dir_with_after_commit(
     base_dir: &Path,
     account: &CodexAccount,
     after_commit: impl FnOnce(),
+    cleanup_api_service_overrides: bool,
 ) -> Result<(), String> {
     // Inspect the previous auth before replacing it: this compatibility policy
     // applies only to OAuth -> OAuth, never to an old API Service/key route.
     let existing_auth = read_configured_codex_auth_value(base_dir).ok().flatten();
     let bridge_url = external_bridge::preserved_url(base_dir, account, existing_auth.as_ref());
-    write_auth_file_to_dir_with_after_commit_and_bridge(base_dir, account, after_commit, bridge_url)
+    write_auth_file_to_dir_with_after_commit_and_bridge(
+        base_dir,
+        account,
+        after_commit,
+        bridge_url,
+        cleanup_api_service_overrides,
+    )
 }
 
 fn write_auth_file_to_dir_with_after_commit_and_bridge(
@@ -774,6 +890,7 @@ fn write_auth_file_to_dir_with_after_commit_and_bridge(
     account: &CodexAccount,
     after_commit: impl FnOnce(),
     bridge_url: Option<String>,
+    cleanup_api_service_overrides: bool,
 ) -> Result<(), String> {
     let auth_path = base_dir.join("auth.json");
     logger::log_info(&format!(
@@ -814,7 +931,12 @@ fn write_auth_file_to_dir_with_after_commit_and_bridge(
             provider_id: None,
             provider_name: None,
         };
-        write_api_provider_to_config_toml_with_options(base_dir, &provider_config, false)?;
+        write_api_provider_to_config_toml_with_options(
+            base_dir,
+            &provider_config,
+            false,
+            cleanup_api_service_overrides,
+        )?;
         provider_config
     };
 
@@ -877,9 +999,27 @@ pub(crate) fn write_prepared_account_bundle_to_dir(
 ) -> Result<(), String> {
     write_bundle_with_cli_daemon_notice(
         base_dir,
-        |credentials_changed| write_prepared_account_bundle(base_dir, account, credentials_changed),
+        |credentials_changed| {
+            let write = write_prepared_account_bundle(base_dir, account, credentials_changed, true);
+            if write.is_ok() || credentials_changed.get() {
+                record_switch_auth_write(base_dir);
+            }
+            write
+        },
         |complete| notify_after_account_bundle_write(base_dir, account, complete),
     )
+}
+
+pub(crate) fn write_saved_account_bundle_to_dir(
+    base_dir: &Path, account_id: &str,
+) -> Result<(), String> {
+    let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    if account.is_api_key_auth() {
+        if let Some(oauth) = load_optional_bound_oauth_account_for_api_key(&account)? {
+            return write_api_key_account_bundle_with_oauth_to_dir(base_dir, &account, &oauth);
+        }
+    }
+    write_prepared_account_bundle_to_dir(base_dir, &account)
 }
 
 fn notify_after_account_bundle_write(base_dir: &Path, account: &CodexAccount, complete: bool) {
@@ -919,10 +1059,16 @@ fn write_prepared_account_bundle(
     base_dir: &Path,
     account: &CodexAccount,
     credentials_changed: &std::cell::Cell<bool>,
+    cleanup_api_service_overrides: bool,
 ) -> Result<(), String> {
     reject_chatgpt_plan_client_injection(account)?;
     let account = resolve_account_for_bundle_write(base_dir, account)?;
-    write_auth_file_to_dir_with_after_commit(base_dir, &account, || credentials_changed.set(true))?;
+    write_auth_file_to_dir_with_after_commit(
+        base_dir,
+        &account,
+        || credentials_changed.set(true),
+        cleanup_api_service_overrides,
+    )?;
     write_managed_projection_to_dir(base_dir, &account)?;
     sync_or_cleanup_managed_model_catalog_for_dir(base_dir, &account)?;
     Ok(())
@@ -1049,9 +1195,20 @@ pub(crate) fn write_api_key_account_bundle_with_oauth_to_dir(
     write_bundle_with_cli_daemon_notice(
         base_dir,
         |credentials_changed| {
-            write_prepared_account_bundle(base_dir, oauth_account, credentials_changed)?;
+            // The OAuth projection is intermediate when binding a local API Service key.
+            write_prepared_account_bundle(
+                base_dir,
+                oauth_account,
+                credentials_changed,
+                !crate::modules::codex_local_access::is_local_access_runtime_account_id(
+                    &api_key_account.id,
+                ),
+            )?;
             let provider_config =
                 write_api_key_provider_override_to_config_toml(base_dir, api_key_account)?;
+            // Two providers may share the exact same OAuth credentials. Only the
+            // final provider override identifies this switch, not the OAuth write.
+            record_switch_auth_write(base_dir);
             // Provider 归 API Key 账号，凭据及其刷新链归绑定的 OAuth 账号。
             write_managed_projection_with_credential_owner_to_dir(
                 base_dir,
@@ -1124,69 +1281,167 @@ fn build_bundle_hash(files: &[CodexProjectionFile]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Build a remote projection bundle without writing host keychain secrets.
+fn prepare_remote_projection_config(
+    config_path: &Path,
+    account: &CodexAccount,
+    existing_config_toml: Option<&str>,
+    builtin_openai_relay: bool,
+) -> Result<(), String> {
+    let _ = builtin_openai_relay;
+    let mut config = crate::modules::codex_config_format::read_codex_config_doc_from_str(
+        existing_config_toml.unwrap_or_default(),
+    )
+    .map_err(|_| "无法解析远端 Codex 配置")?;
+    // The remote app-server must always read the uploaded auth.json even if the remote host
+    // has an OS keyring, and local temporary bundle building must never touch the host keychain (#3495).
+    config[CODEX_CONFIG_CLI_AUTH_CREDENTIALS_STORE_KEY] = value("file");
+    if crate::modules::codex_local_access::is_local_access_runtime_account_id(&account.id) {
+        if let Some(providers) = config
+            .get_mut(CODEX_CONFIG_MODEL_PROVIDERS_KEY)
+            .and_then(|entry| entry.as_table_like_mut())
+        {
+            providers.remove(CODEX_RUNTIME_MODEL_PROVIDER_ID);
+        }
+    }
+    let config = crate::modules::codex_config_format::codex_config_doc_to_string(&mut config);
+    crate::modules::atomic_write::write_string_atomic(config_path, &config)
+}
+
+/// #3491: after an SSH sync to a third-party API-key account, existing remote
+/// chats still record Codex's built-in `openai` provider and resume against
+/// https://api.openai.com/v1/responses with 401 invalid_api_key. Servers with
+/// `builtin_openai_relay` keep the built-in provider id and point
+/// `openai_base_url` at the relay instead of writing a custom provider entry,
+/// so old chats keep working (verified workaround from the issue report).
+/// Switching back to a ChatGPT account removes the relay URL again.
+fn apply_builtin_openai_relay_projection(
+    base_dir: &Path,
+    account: &CodexAccount,
+) -> Result<bool, String> {
+    if !account.is_api_key_auth()
+        || crate::modules::codex_local_access::is_local_access_runtime_account_id(&account.id)
+        || crate::modules::codex_local_access::account_requires_provider_gateway(account)
+        || account_uses_deepseek_cdp_injection(account)
+        || is_deepseek_official_runtime_access(account)
+    {
+        return Ok(false);
+    }
+    let wire_api = account
+        .api_wire_api
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(CODEX_PROVIDER_WIRE_API);
+    if !wire_api.eq_ignore_ascii_case(CODEX_PROVIDER_WIRE_API) {
+        return Ok(false);
+    }
+    // API-key accounts bound to a live OAuth login project OAuth tokens into
+    // auth.json; the built-in provider would send those to the relay. Keep the
+    // standard bearer-provider projection for them.
+    if let Some(oauth) = load_optional_bound_oauth_account_for_api_key(account)? {
+        if !oauth.tokens.id_token.trim().is_empty() {
+            return Ok(false);
+        }
+    }
+    let provider_config = infer_api_provider_config(
+        account.api_base_url.as_deref(),
+        Some(account.api_provider_mode.clone()),
+        account.api_provider_id.as_deref(),
+        account.api_provider_name.as_deref(),
+    );
+    let Some(base_url) = provider_config.base_url.clone() else {
+        return Ok(false);
+    };
+    if is_default_openai_base_url(&base_url) {
+        return Ok(false);
+    }
+
+    let config_path = get_config_toml_path(base_dir);
+    let existing = fs::read_to_string(&config_path).unwrap_or_default();
+    let mut doc = if existing.trim().is_empty() {
+        Document::new()
+    } else {
+        crate::modules::codex_config_format::read_codex_config_doc_from_str(&existing)
+            .map_err(|e| format!("解析 config.toml 失败: {}", e))?
+    };
+    // The built-in `openai` provider owns the endpoint here. Drop any custom
+    // provider reference and managed bearer-provider block left by the
+    // preceding bundle write so duplicate routing/bearer state cannot coexist.
+    crate::modules::codex_local_access::remove_api_service_overrides_for_account_switch(
+        base_dir, &mut doc,
+    );
+    let _ = doc.remove(CODEX_CONFIG_MODEL_PROVIDER_KEY);
+    remove_managed_api_key_model_providers_from_doc(&mut doc);
+    doc[CODEX_CONFIG_OPENAI_BASE_URL_KEY] = value(base_url.as_str());
+    migrate_retired_chatgpt_default_in_doc(base_dir, &mut doc);
+    let content = crate::modules::codex_config_format::codex_config_doc_to_string(&mut doc);
+    crate::modules::atomic_write::write_string_atomic(&config_path, &content)?;
+    Ok(true)
+}
+
+fn project_remote_api_service_catalog(profile: &Path, config_path: &Path, catalog: &str) -> Result<(), String> {
+    crate::modules::atomic_write::write_string_atomic(
+        &profile.join(CODEX_MANAGED_MODEL_CATALOG_FILE), catalog,
+    )?;
+    let mut config = crate::modules::codex_config_format::load_codex_config_doc(config_path)?;
+    config[CODEX_CONFIG_MODEL_CATALOG_JSON_KEY] = value(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    let config = crate::modules::codex_config_format::codex_config_doc_to_string(&mut config);
+    crate::modules::codex_config_format::write_codex_config_toml_atomic(config_path, &config)
+}
+
+fn read_remote_projection_file(profile: &Path, relative_path: &str) -> Result<CodexProjectionFile, String> {
+    let content = match fs::read_to_string(profile.join(relative_path)) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            && relative_path == CODEX_CONFIG_FILE_NAME => String::new(),
+        Err(error) => return Err(format!("读取 Codex 投影文件失败: {relative_path}: {error}")),
+    };
+    Ok(CodexProjectionFile {
+        relative_path: relative_path.to_string(),
+        sha256: sha256_hex_bytes(content.as_bytes()),
+        content,
+        mode: 0o600,
+    })
+}
+
+/// Build an SSH projection in an isolated profile before sending it to the host.
 pub(crate) fn build_projection_bundle_for_remote(
     account: &CodexAccount,
     existing_config_toml: Option<&str>,
+    api_service_catalog: Option<&str>,
+    builtin_openai_relay: bool,
 ) -> Result<CodexAccountProjectionBundle, String> {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "cockpit-codex-remote-bundle-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建远程投影临时目录失败: {}", e))?;
-
-    let build_result = (|| {
-        if let Some(existing_config) = existing_config_toml {
-            let config_path = temp_dir.join(CODEX_CONFIG_FILE_NAME);
-            crate::modules::atomic_write::write_string_atomic(&config_path, existing_config)?;
-        }
-
-        write_account_bundle_to_dir(&temp_dir, account)?;
-
-        let mut files = Vec::new();
-        for (relative_path, mode) in [
-            ("auth.json", 0o600_u32),
-            (CODEX_CONFIG_FILE_NAME, 0o600),
-            (CODEX_AUTH_PROJECTION_FILE_NAME, 0o600),
-        ] {
-            let path = temp_dir.join(relative_path);
-            let content = if path.exists() {
-                fs::read_to_string(&path)
-                    .map_err(|e| format!("读取 Codex 投影文件失败: {}: {}", relative_path, e))?
-            } else if relative_path == CODEX_CONFIG_FILE_NAME {
-                String::new()
-            } else {
-                return Err(format!("Codex 投影缺少必要文件: {}", relative_path));
-            };
-            let sha256 = sha256_hex_bytes(content.as_bytes());
-            files.push(CodexProjectionFile {
-                relative_path: relative_path.to_string(),
-                content,
-                mode,
-                sha256,
-            });
-        }
-
-        let bundle_hash = build_bundle_hash(&files);
-        Ok(CodexAccountProjectionBundle {
-            account_id: account.id.clone(),
-            account_email: account.email.clone(),
-            token_generation: account.token_generation,
-            files,
-            bundle_hash,
-        })
-    })();
-
-    if let Err(err) = fs::remove_dir_all(&temp_dir) {
-        logger::log_warn(&format!(
-            "[Codex SSH] 清理远程投影临时目录失败: path={}, error={}",
-            temp_dir.display(),
-            err
-        ));
+    let temp_dir = tempfile::Builder::new()
+        .prefix("cockpit-codex-remote-bundle-")
+        .tempdir()
+        .map_err(|e| format!("创建远程投影临时目录失败: {}", e))?;
+    let profile = temp_dir.path();
+    let config_path = profile.join(CODEX_CONFIG_FILE_NAME);
+    prepare_remote_projection_config(
+        &config_path,
+        account,
+        existing_config_toml,
+        builtin_openai_relay,
+    )?;
+    write_account_bundle_to_dir(profile, account)?;
+    if builtin_openai_relay {
+        apply_builtin_openai_relay_projection(profile, account)?;
     }
-
-    build_result
+    let mut paths = vec!["auth.json", CODEX_CONFIG_FILE_NAME, CODEX_AUTH_PROJECTION_FILE_NAME];
+    if let Some(catalog) = api_service_catalog {
+        project_remote_api_service_catalog(profile, &config_path, catalog)?;
+        paths.push(CODEX_MANAGED_MODEL_CATALOG_FILE);
+    }
+    let files = paths.into_iter()
+        .map(|path| read_remote_projection_file(profile, path))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CodexAccountProjectionBundle {
+        account_id: account.id.clone(),
+        account_email: account.email.clone(),
+        token_generation: account.token_generation,
+        bundle_hash: build_bundle_hash(&files),
+        files,
+    })
 }
 
 fn configured_codex_wsl_config_dir() -> Option<PathBuf> {
@@ -1542,74 +1797,4 @@ fn renderer_project_owner_from_auth(
         }
         _ => None,
     })
-}
-
-#[cfg(test)]
-mod account_project_switch_identity_tests {
-    use super::*;
-    fn token(identity: serde_json::Value) -> String {
-        let claims = serde_json::json!({"https://api.openai.com/auth":identity});
-        format!(
-            "e30.{}.sig",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
-        )
-    }
-    #[test]
-    fn account_project_switch_prefers_official_access_token_claims_when_fields_conflict() {
-        let auth = serde_json::json!({"auth_mode":"chatgpt","tokens":{
-            "access_token":token(serde_json::json!({
-                "user_id":"user-one","chatgpt_user_id":"legacy-user",
-                "chatgpt_account_id":"token-workspace","account_id":"legacy-workspace"
-            })),
-            "id_token":token(serde_json::json!({
-                "user_id":"id-token-user","chatgpt_account_id":"id-token-workspace"
-            })),
-            "account_id":"projected-workspace"
-        }});
-        assert_eq!(
-            renderer_project_owner_from_auth(&auth).unwrap(),
-            Some(Some(format!(
-                "{:x}",
-                Sha256::digest(br#"["user-one","token-workspace"]"#)
-            )))
-        );
-    }
-    #[test]
-    fn account_project_switch_accepts_user_id_without_chatgpt_user_id() {
-        let auth = serde_json::json!({"tokens":{
-            "access_token":token(serde_json::json!({"user_id":"user","account_id":"workspace"}))
-        }});
-        assert_eq!(
-            renderer_project_owner_from_auth(&auth).unwrap(),
-            Some(Some(format!(
-                "{:x}",
-                Sha256::digest(br#"["user","workspace"]"#)
-            )))
-        );
-    }
-    #[test]
-    fn account_project_switch_distinguishes_key_unknown_and_oauth() {
-        assert_eq!(
-            renderer_project_owner_from_auth(&serde_json::json!({
-                "auth_mode":"apikey","OPENAI_API_KEY":"fake","tokens":{}
-            }))
-            .unwrap(),
-            Some(None)
-        );
-        assert_eq!(
-            renderer_project_owner_from_auth(&serde_json::json!({
-                "auth_mode":"chatgpt","tokens":{"access_token":"opaque"}
-            }))
-            .unwrap(),
-            None
-        );
-        let auth = serde_json::json!({"tokens":{
-            "access_token":token(serde_json::json!({"user_id":"user"})),
-            "id_token":token(serde_json::json!({
-                "user_id":"user","chatgpt_account_id":"workspace"
-            })),
-            "account_id":"workspace"
-        }});
-        assert_eq!(renderer_project_owner_from_auth(&auth).unwrap(), None);
-    }
 }

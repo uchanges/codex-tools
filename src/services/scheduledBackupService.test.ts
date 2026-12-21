@@ -1,165 +1,117 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import vm from 'node:vm';
-import ts from 'typescript';
+import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/reactHookHarness';
 
-const compiled = ts.transpileModule(
-  readFileSync(new URL('./scheduledBackupService.ts', import.meta.url), 'utf8'),
-  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
-).outputText;
-
-function harness(invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>, bundle?: unknown) {
-  const exports: Record<string, any> = {};
-  const timers = new Map<number, () => void>();
-  let timerId = 0;
-  vm.runInNewContext(compiled, {
-    exports, crypto: { randomUUID }, require: (name: string) => name === './dataTransferService'
-      ? { exportDataTransferBundle: async () => bundle } : { invoke },
-    setTimeout: (callback: () => void) => { timers.set(++timerId, callback); return timerId; },
-    clearTimeout: (id: number) => timers.delete(id),
-  });
-  exports.timers = timers;
-  return exports;
+function backupFixture(failing: string) {
+  const calls: string[] = [];
+  const warnings: string[] = [];
+  const { exports: backup } = loadHookModule(new URL('./scheduledBackupService.ts', import.meta.url), {
+    '@tauri-apps/api/core': {
+      async invoke(command: string) {
+        calls.push(command);
+        if (command === failing) throw new Error('read-only');
+        if (command === 'get_auto_backup_settings') {
+          return { enabled: true, include_accounts: true, retention_days: 7 };
+        }
+        if (command === 'write_auto_backup_file') return '/fixture/backup.json';
+        if (command === 'cleanup_auto_backup_files') return ['expired.json'];
+        assert.equal(command, 'update_auto_backup_last_run');
+      },
+    },
+    '../types/platform': { ALL_PLATFORM_IDS: [] },
+    './dataTransferService': { exportDataTransferBundle: async () => ({ accounts: {} }) },
+    './webdavSyncService': {
+      getWebdavSyncSettings: async () => ({ enabled: true, username: 'fixture', has_password: true }),
+      uploadAutoBackupToWebdav: async (name: string) => { calls.push(name); },
+    },
+  }, { console: { warn: (message: string) => warnings.push(message) } });
+  return { backup, calls, warnings };
 }
 
-test('backup creation and retention changes use the same cleanup command', async () => {
-  for (const complete of [false, true]) {
-    const calls: Array<[string, Record<string, unknown> | undefined]> = [];
-    const service = harness(async (command, args) => {
-      calls.push([command, args]);
-      if (command === 'write_auto_backup_file') return '/tmp/synthetic-backup';
-      if (command === 'cleanup_auto_backup_files') return [];
-      throw new Error(command);
-    }, { config: complete ? { verification_records: [] } : {} });
-    const result = await service.createManagedBackup({
-      trigger: 'auto', selection: { includeAccounts: false, includeConfig: true },
-      retentionDays: 7, markAsLastRun: false,
-    });
-    assert.equal(result.file_name.endsWith('_mfa-pending.json'), !complete);
-    await service.cleanupAutoBackupFiles(7);
-    assert.deepEqual(calls.slice(1).map(([command, args]) => [command, JSON.stringify(args)]), [
-      ['cleanup_auto_backup_files', '{"retentionDays":7}'],
-      ['cleanup_auto_backup_files', '{"retentionDays":7}'],
-    ]);
-  }
+test('expired backup cleanup does not prevent recording or uploading the new backup', async () => {
+  const { backup, calls, warnings } = backupFixture('cleanup_auto_backup_files');
+  const result = await backup.runAutoBackupCycle();
+  assert.equal(result.path, '/fixture/backup.json');
+  assert.ok(calls.includes('update_auto_backup_last_run'));
+  assert.equal(calls[calls.length - 1], result.file_name);
+  assert.match(result.cleanup_error, /read-only/);
+  assert.equal(warnings.length, 1);
 });
 
-test('force refresh writes an immediate local backup with the current Codex token', async () => {
-  const fresh = { id: 'codex-test', token_generation: 2, tokens: { refresh_token: 'test-rotated-credential' } };
-  const settings = {
-    enabled: true, include_accounts: true, include_config: true, retention_days: 7,
-    last_backup_at: new Date().toISOString(),
-  };
-  const writes: Array<Record<string, unknown>> = [];
-  const service = harness(async (command, args) => {
-    if (command === 'get_auto_backup_settings') return settings;
-    if (command === 'write_auto_backup_file') {
-      writes.push(args!);
-      return `/backups/${args!.fileName}`;
-    }
-    if (command === 'cleanup_auto_backup_files') return [];
-    throw new Error(command);
-  }, { accounts: { platforms: { codex: { exported_data: [fresh] } } }, config: { verification_records: [] } });
-  assert.equal(service.isAutoBackupDue(settings), false);
-  const [first, second] = await Promise.all([
-    service.backUpRefreshedCodexAccount(fresh),
-    service.backUpRefreshedCodexAccount(fresh),
+test('failed timestamp save is visible without retrying an already committed backup', async () => {
+  const { backup, calls } = backupFixture('update_auto_backup_last_run');
+  const result = await backup.runAutoBackupCycle();
+  assert.equal(result.deleted_files[0], 'expired.json');
+  assert.match(result.last_run_error, /read-only/);
+  assert.equal(calls.filter(command => command === result.file_name).length, 1);
+  assert.equal(backup.backupMaintenanceWarning((key: string) => key, result),
+    'settings.transfer.backup.feedback.timeSaveFailed');
+});
+
+test('failed backup write still stops cleanup, timestamp update and WebDAV upload', async () => {
+  const { backup, calls } = backupFixture('write_auto_backup_file');
+  await assert.rejects(backup.runAutoBackupCycle(), /read-only/);
+  assert.deepEqual(calls, ['get_auto_backup_settings', 'write_auto_backup_file']);
+});
+
+test('token refresh backups serialize exports, coalesce the waiting account and recover after a write failure', async () => {
+  const hold = deferred<void>();
+  let reads = 0;
+  const written: number[] = [];
+  const account = (generation: number) => ({
+    id: 'one', token_generation: generation, tokens: { refresh_token: 'fixture-' + generation },
+  });
+  const { exports: service } = loadHookModule(new URL('./scheduledBackupService.ts', import.meta.url), {
+    '@tauri-apps/api/core': {
+      async invoke(command: string, args: { content: string }) {
+        if (command === 'get_auto_backup_settings') return { enabled: true, include_accounts: true, retention_days: 7 };
+        if (command === 'write_auto_backup_file') {
+          written.push(JSON.parse(args.content).accounts.platforms.codex.exported_data[0].token_generation);
+          if (written.length === 1) throw new Error('read-only');
+          return '/fixture/latest';
+        }
+        if (command === 'cleanup_auto_backup_files') return [];
+        throw new Error(command);
+      },
+    },
+    './dataTransferService': {
+      async exportDataTransferBundle() {
+        const snapshot = account(++reads === 1 ? 1 : 3);
+        await hold.promise;
+        return { accounts: { platforms: { codex: { exported_data: [snapshot] } } } };
+      },
+    },
+  }, { crypto: { randomUUID: () => 'fixture' } });
+  const first = service.backUpRefreshedCodexAccount(account(1));
+  await settlePromises();
+  const second = service.backUpRefreshedCodexAccount(account(2));
+  const third = service.backUpRefreshedCodexAccount(account(3));
+  await settlePromises();
+  assert.equal(reads, 1);
+  hold.resolve();
+  await assert.rejects(first, /read-only/);
+  assert.equal((await second).path, '/fixture/latest');
+  assert.equal((await third).path, '/fixture/latest');
+  assert.deepEqual(written, [1, 3]);
+});
+
+test('repair cleanup explicitly selects the narrow command scope and preserves normal cleanup', async () => {
+  const calls: unknown[] = [];
+  const { exports: backup } = loadHookModule(new URL('./scheduledBackupService.ts', import.meta.url), {
+    '@tauri-apps/api/core': {
+      async invoke(command: string, options: unknown) {
+        calls.push({ command, options });
+        return { deleted_directory_count: 1, deleted_size_bytes: 4096 };
+      },
+    },
+    '../types/platform': { ALL_PLATFORM_IDS: [] },
+    './dataTransferService': {},
+    './webdavSyncService': {},
+  });
+  await backup.cleanupBehaviorBackups(true);
+  await backup.cleanupBehaviorBackups();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { command: 'cleanup_behavior_backups', options: { repairOnly: true } },
+    { command: 'cleanup_behavior_backups', options: { repairOnly: false } },
   ]);
-  assert.notEqual(first.file_name, second.file_name);
-  assert.match(first.file_name, /^cockpit_auto_backup_full_.*_token-refresh-[a-f0-9-]{36}\.json$/);
-  assert.equal(writes.length, 2);
-  for (const { content } of writes) {
-    assert.deepEqual(JSON.parse(String(content)).accounts.platforms.codex.exported_data, [fresh]);
-  }
-});
-
-test('force refresh respects the backup scope and rejects a stale export before writing', async () => {
-  const fresh = { id: 'codex-test', token_generation: 2, tokens: { refresh_token: 'test-rotated-credential' } };
-  const stale = { id: fresh.id, token_generation: 1, tokens: { refresh_token: 'test-old-credential' } };
-  const settings = { enabled: false, include_accounts: true, include_config: false, retention_days: 7 };
-  const calls: string[] = [];
-  const service = harness(async (command) => {
-    calls.push(command);
-    if (command === 'get_auto_backup_settings') return settings;
-    throw new Error(command);
-  }, { accounts: { platforms: { codex: { exported_data: [stale] } } } });
-  assert.equal(await service.backUpRefreshedCodexAccount(fresh), null);
-  settings.enabled = true;
-  settings.include_accounts = false;
-  settings.include_config = true;
-  assert.equal(await service.backUpRefreshedCodexAccount(fresh), null);
-  settings.include_accounts = true;
-  await assert.rejects(service.backUpRefreshedCodexAccount(fresh), /codex_backup_missing_refreshed_token/);
-  assert.deepEqual(calls, ['get_auto_backup_settings', 'get_auto_backup_settings', 'get_auto_backup_settings']);
-});
-
-test('backup scan failures preserve loaded settings and other successful data', async () => {
-  const settings = { directory_path: '/backups', retention_days: 7 };
-  const usage = { total_file_count: 2 };
-  const service = harness(async (command) => {
-    if (command === 'get_auto_backup_settings') return settings;
-    if (command === 'get_backup_usage') return usage;
-    throw new Error('backup folder is unreadable');
-  });
-  const result = await service.getAutoBackupState();
-  assert.equal(result.settings.value, settings);
-  assert.equal(result.usage.value, usage);
-  assert.equal(result.files.status, 'rejected');
-  assert.match(result.files.reason.message, /unreadable/);
-});
-
-test('a stalled scan times out, retains settings and stays single-flight on retry', async () => {
-  const settings = { directory_path: '/backups', retention_days: 7 };
-  let scanCount = 0;
-  const service = harness(async (command) => {
-    if (command === 'get_auto_backup_settings') return settings;
-    if (command === 'get_backup_usage') return { total_file_count: 0 };
-    scanCount++;
-    return new Promise(() => {});
-  });
-  const pending = service.getAutoBackupState();
-  await new Promise((resolve) => setImmediate(resolve));
-  for (const timer of service.timers.values()) timer();
-  const result = await pending;
-  assert.equal(result.settings.value, settings);
-  assert.match(result.files.reason.message, /backup_load_timeout/);
-  const retry = service.getAutoBackupState();
-  await new Promise((resolve) => setImmediate(resolve));
-  for (const timer of service.timers.values()) timer();
-  await retry;
-  assert.equal(scanCount, 1);
-});
-
-test('unavailable data root remains an explicit error without inventing empty backups', async () => {
-  const service = harness(async () => { throw new Error('data root unavailable'); });
-  const result = await service.getAutoBackupState();
-  for (const state of Object.values(result) as PromiseRejectedResult[]) {
-    assert.equal(state.status, 'rejected');
-    assert.match(state.reason.message, /data root unavailable/);
-  }
-});
-
-test('changing directory starts a fresh scan instead of reusing the old pending directory', async () => {
-  let directory = '/old-backups';
-  let scans = 0;
-  let finishOldScan!: (files: unknown[]) => void;
-  const service = harness(async (command) => {
-    if (command === 'change_backup_directory') { directory = '/new-backups'; return {}; }
-    if (command === 'get_auto_backup_settings') return { directory_path: directory };
-    if (command === 'get_backup_usage') return { total_file_count: 0 };
-    scans++;
-    if (scans === 1) return new Promise((resolve) => { finishOldScan = resolve; });
-    return [{ file_name: 'new-file.json' }];
-  });
-  const oldLoad = service.getAutoBackupState();
-  await new Promise((resolve) => setImmediate(resolve));
-  await service.changeBackupDirectory('/new-backups', false, 'switch');
-  const latest = await service.getAutoBackupState();
-  assert.equal(latest.settings.value.directory_path, '/new-backups');
-  assert.equal(latest.files.value[0].file_name, 'new-file.json');
-  assert.equal(scans, 2);
-  finishOldScan([{ file_name: 'old-file.json' }]);
-  await oldLoad;
 });

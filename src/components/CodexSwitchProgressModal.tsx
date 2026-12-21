@@ -1,3 +1,6 @@
+import { useCodexCountryProgress } from './useCodexCountryProgress';
+import { countryProgressLines } from '../utils/codexCountryProgress';
+import { codexCountryErrorKey, codexCountryErrorValues } from '../utils/codexProxyCountry';
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -9,13 +12,17 @@ import {
   X,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import { useCodexAccountStore } from "../stores/useCodexAccountStore";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
+import type { CodexInstanceModelRouting, InstanceLaunchMode } from "../types/instance";
 import { requestCodexOpenAddAccount } from "../utils/codexAddAccountRequest";
 import { conciseCodexCredentialFailure } from "../utils/codexCredentialProgress";
-import { proxyEnginePrerequisiteKey } from "../utils/codexProxyEnginePrerequisite";
-import { codexLaunchErrorKey } from "../utils/codexLaunchProgress";
+import { presentProxyEnginePrerequisite, proxyEnginePrerequisiteKey } from "../utils/codexProxyEnginePrerequisite";
+import { CodexProxyCountryReset } from "./codex/CodexProxyCountryReset";
+import { openProxyManagement } from "../utils/proxyManagementNavigation";
+import { codexLaunchCanEditProxy, codexLaunchErrorKey } from "../utils/codexLaunchProgress";
 import type { CodexSwitchAuthFailure } from "../utils/codexSwitchAuthFailure";
 import { parseWindowsOperationError } from "../utils/windowsOperationError";
 import "./CodexSwitchProgressModal.css";
@@ -30,13 +37,16 @@ type SwitchStepId =
   | "refreshTokens"
   | "writeCredentials"
   | "syncSettings"
+  | "checkProxyCountry"
   | "startClient";
 type SwitchStepStatus =
   "pending" | "running" | "completed" | "warning" | "skipped" | "error";
 type SwitchStepDetails = Record<string, unknown>;
 
 interface SwitchProgressPayload {
-  type?: "start" | "error" | "complete" | "cancelled";
+  type?: "start" | "error" | "complete" | "cancelled" | "countdown";
+  countdownId?: string;
+  seconds?: number;
   accountId?: string;
   stage?: SwitchStage;
   progress?: number;
@@ -46,6 +56,8 @@ interface SwitchProgressPayload {
   stepStatus?: SwitchStepStatus;
   details?: SwitchStepDetails;
   launchAfterSwitch?: boolean;
+  launchMode?: InstanceLaunchMode;
+  modelRouting?: CodexInstanceModelRouting;
   canRetry?: boolean;
   cancelled?: boolean;
 }
@@ -62,8 +74,12 @@ interface SwitchProgressState {
   status: SwitchStatus;
   steps: SwitchStepState[];
   error?: string;
+  canEditProxy?: boolean;
+  countryPolicyDamaged?: boolean;
   authFailure?: CodexSwitchAuthFailure | null;
   launchAfterSwitch?: boolean;
+  launchMode?: InstanceLaunchMode;
+  modelRouting?: CodexInstanceModelRouting;
   canRetry?: boolean;
   projectStateDeferred?: boolean;
 }
@@ -76,6 +92,7 @@ const STEP_IDS: SwitchStepId[] = [
   "stopRuntime",
   "writeCredentials",
   "syncSettings",
+  "checkProxyCountry",
   "startClient",
 ];
 
@@ -87,7 +104,7 @@ function createProgressState(
     accountId,
     progress: 4,
     status: "running",
-    steps: STEP_IDS.map((id) => ({ id, status: "pending", details: {} })),
+    steps: STEP_IDS.map((id) => ({ id, status: id === "checkProxyCountry" ? "skipped" : "pending", details: {} })),
     launchAfterSwitch,
   };
 }
@@ -109,6 +126,9 @@ function optionalTimestamp(value: unknown): number | null {
 export function CodexSwitchProgressModal() {
   const { t, i18n } = useTranslation();
   const [state, setState] = useState<SwitchProgressState | null>(null);
+  const [failedCountdown, setFailedCountdown] = useState<string | null>(null);
+  const [countdown, setCountdown] = useState<{ id: string; seconds: number } | null>(null);
+  useCodexCountryProgress(setState);
   const [actionBusy, setActionBusy] = useState<"api" | null>(null);
   const [retryBusy, setRetryBusy] = useState<"retry" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -119,12 +139,18 @@ export function CodexSwitchProgressModal() {
     const handleWindowEvent = (event: Event) => {
       const detail = (event as CustomEvent<SwitchProgressPayload>).detail;
       if (!detail?.accountId || typeof detail.accountId !== "string") return;
+      if (detail.type === "countdown") {
+        setCountdown(detail.countdownId && detail.seconds
+          ? { id: detail.countdownId, seconds: detail.seconds } : null);
+        return;
+      }
       const accountId = detail.accountId;
       const isEmptyBackendError =
         detail.type === "error" &&
         !detail.error &&
         detail.authFailure === undefined;
       if (!isEmptyBackendError) {
+        if (detail.type === "error") presentProxyEnginePrerequisite(detail.error);
         setActionBusy(null);
         setActionError(null);
         setRetryBusy(null);
@@ -132,7 +158,11 @@ export function CodexSwitchProgressModal() {
 
       setState((previous) => {
         if (detail.type === "start") {
-          return createProgressState(accountId, detail.launchAfterSwitch);
+          return {
+            ...createProgressState(accountId, detail.launchAfterSwitch),
+            launchMode: detail.launchMode,
+            modelRouting: detail.modelRouting,
+          };
         }
         if (detail.type === "cancelled" || detail.cancelled === true) {
           return null;
@@ -144,14 +174,18 @@ export function CodexSwitchProgressModal() {
         if (detail.type === "error") {
           const prerequisite = proxyEnginePrerequisiteKey(detail.error) || codexLaunchErrorKey(detail.error);
           const errorText =
-            prerequisite ? t(prerequisite) : detail.error || base.error || t("common.failed", "失败");
+            prerequisite ? t(prerequisite, codexCountryErrorValues(detail.error)) : detail.error || base.error || t("common.failed", "失败");
           const authFailure =
             detail.authFailure === undefined
               ? base.authFailure
               : detail.authFailure;
           const isAuthRequired = authFailure != null;
           const steps = base.steps.map((step) => ({ ...step }));
-          let targetIndex = steps.findIndex(
+          const countryFailed = Boolean(codexCountryErrorKey(detail.error)) || steps.some(step => step.id === "checkProxyCountry" && step.status === "error");
+          if (countryFailed) for (const step of steps) {
+            if (step.id !== "checkProxyCountry" && step.status === "running") step.status = "pending";
+          }
+          let targetIndex = countryFailed ? steps.findIndex(step => step.id === "checkProxyCountry") : steps.findIndex(
             (step) => step.status === "running",
           );
           if (targetIndex < 0) {
@@ -177,6 +211,10 @@ export function CodexSwitchProgressModal() {
             steps,
             status: isAuthRequired ? "auth-required" : "error",
             error: errorText,
+            canEditProxy: detail.error ? codexLaunchCanEditProxy(detail.error) : base.canEditProxy,
+            countryPolicyDamaged: detail.error
+              ? codexCountryErrorKey(detail.error) === "codex.proxy.country.policyDamaged"
+              : base.countryPolicyDamaged,
             authFailure,
             canRetry:
               detail.canRetry ??
@@ -269,6 +307,38 @@ export function CodexSwitchProgressModal() {
     [i18n.language, i18n.resolvedLanguage],
   );
 
+  if (countdown) {
+    const defer = async (waitForIdle: boolean) => {
+      const countdownId = countdown.id;
+      const accepted = await invoke<boolean>("codex_defer_active_switch", { countdownId, waitForIdle })
+        .catch(() => false);
+      if (accepted) setCountdown(current => current?.id === countdownId ? null : current);
+      else setFailedCountdown(countdownId);
+    };
+    return (
+      <div className="modal-overlay codex-switch-progress-overlay">
+        <div className="modal codex-switch-progress-modal" role="alertdialog" aria-modal="true"
+          aria-labelledby="codex-active-switch-title">
+          <div className="codex-switch-progress-header">
+            <h2 id="codex-active-switch-title">
+              {t("codex.activeSwitch.countdown", { seconds: countdown.seconds })}
+            </h2>
+          </div>
+          {failedCountdown === countdown.id && (
+            <div className="codex-switch-progress-error" role="alert">{t("codex.activeSwitch.deferFailed")}</div>
+          )}
+          <div className="codex-switch-progress-footer">
+            <button type="button" className="btn btn-secondary" onClick={() => void defer(false)}>
+              {t("common.cancel")}
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => void defer(true)}>
+              {t("codex.activeSwitch.wait")}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (!state) return null;
   // “切号并启动”统一由实例启动弹框展示；本组件仅保留纯切号流程。
   if (state.launchAfterSwitch) return null;
@@ -332,6 +402,8 @@ export function CodexSwitchProgressModal() {
   const stepDetailLines = (step: SwitchStepState): string[] => {
     const { details, status } = step;
     switch (step.id) {
+      case "checkProxyCountry":
+        return status === "skipped" ? [t("codex.proxy.country.notRequired")] : countryProgressLines(details, t);
       case "credentials": {
         if (status === "running") {
           return [t("codex.switchProgress.detail.readingCredentials")];
@@ -442,6 +514,7 @@ export function CodexSwitchProgressModal() {
   };
 
   const activeStep =
+    state.steps.find(step => step.id === "checkProxyCountry" && step.status === "running") ||
     state.steps.find((step) => step.status === "running") ||
     [...state.steps].reverse().find((step) => step.status === "error") ||
     [...state.steps]
@@ -464,8 +537,11 @@ export function CodexSwitchProgressModal() {
     );
     requestCodexOpenAddAccount({
       tab: "oauth",
-      targetAccountId: accountId,
+      targetAccountId: authFailure?.accountId || accountId,
       retrySwitchAfterOAuth: true,
+      retrySwitchAccountId: accountId,
+      retrySwitchLaunchMode: state.launchMode,
+      retrySwitchModelRouting: state.modelRouting,
       retrySwitchLaunchAfterSwitch: state.launchAfterSwitch,
     });
   };
@@ -509,10 +585,12 @@ export function CodexSwitchProgressModal() {
     try {
       await useCodexAccountStore.getState().switchAccount(state.accountId, {
         launchAfterSwitch: state.launchAfterSwitch,
+        launchMode: state.launchMode,
+        modelRouting: state.modelRouting,
       });
     } catch (error) {
       const errorKey = codexLaunchErrorKey(error);
-      setActionError(errorKey ? t(errorKey) : String(error).replace(/^Error:\s*/, ""));
+      setActionError(errorKey ? t(errorKey, codexCountryErrorValues(error)) : String(error).replace(/^Error:\s*/, ""));
     } finally {
       setRetryBusy(null);
     }
@@ -591,7 +669,7 @@ export function CodexSwitchProgressModal() {
               const failureKey = codexLaunchErrorKey(failureValue);
               const failure =
                 step.status === "error"
-                  ? failureKey ? t(failureKey) : conciseCodexCredentialFailure(failureValue)
+                  ? failureKey ? t(failureKey, codexCountryErrorValues(failureValue)) : conciseCodexCredentialFailure(failureValue)
                   : null;
               const renderedDetailLines =
                 failure && !detailLines.some((line) => line.includes(failure))
@@ -668,6 +746,7 @@ export function CodexSwitchProgressModal() {
               {windowsOperationError?.originalReason || state.error}
             </div>
           )}
+          {state.countryPolicyDamaged && state.status === "error" && <CodexProxyCountryReset />}
           {state.projectStateDeferred && (
             <div ref={projectWarningRef} className="codex-switch-progress-error" role="alert">
               {t("codex.sessionManager.repairModal.switchProjectsDeferred")}
@@ -726,6 +805,13 @@ export function CodexSwitchProgressModal() {
                 >
                   {t("common.close", "关闭")}
                 </button>
+                {state.canEditProxy && (
+                  <button type="button" className="btn btn-secondary" disabled={retryBusy !== null}
+                    onClick={() => {
+                      setState(null);
+                      openProxyManagement({ section: "accounts", platform: "codex", accountId: state.accountId });
+                    }}>{t("codex.more.proxyManagement")}</button>
+                )}
                 {state.canRetry !== false && (
                   <button
                     type="button"

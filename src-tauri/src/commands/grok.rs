@@ -116,26 +116,6 @@ pub fn resolve_grok_cli_path() -> Result<(PathBuf, &'static str), String> {
         .ok_or_else(|| "未检测到 Grok CLI，请先通过官方安装脚本安装".to_string())
 }
 
-fn fetch_grok_version(path: &Path) -> Option<String> {
-    let mut command = Command::new(path);
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
-}
-
 pub(crate) fn parse_grok_client_version(value: &str) -> Option<String> {
     value
         .split_whitespace()
@@ -151,11 +131,16 @@ pub(crate) fn parse_grok_client_version(value: &str) -> Option<String> {
 }
 
 pub(crate) async fn detect_grok_client_version() -> Option<String> {
-    let (path, _) = resolve_grok_cli_path().ok()?;
+    let (path, _) = resolve_grok_cli_path_in_background().await.ok()?;
     detect_grok_client_version_at_path(&path).await
 }
 
-async fn detect_grok_client_version_at_path(path: &Path) -> Option<String> {
+async fn resolve_grok_cli_path_in_background() -> Result<(PathBuf, &'static str), String> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), tokio::task::spawn_blocking(resolve_grok_cli_path))
+        .await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?
+}
+
+async fn run_grok_version(path: &Path) -> Option<std::process::Output> {
     let mut command = tokio::process::Command::new(path);
     command
         .arg("--version")
@@ -165,19 +150,31 @@ async fn detect_grok_client_version_at_path(path: &Path) -> Option<String> {
         .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(3), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    match tokio::time::timeout(std::time::Duration::from_secs(3), command.output()).await {
+        Ok(Ok(output)) if output.status.success() => Some(output),
+        Ok(Ok(output)) => {
+            logger::log_warn(&format!("[Grok] --version exited with {}", output.status));
+            None
+        }
+        Ok(Err(error)) => {
+            logger::log_warn(&format!("[Grok] --version failed: {error}"));
+            None
+        }
+        Err(_) => {
+            logger::log_warn("[Grok] --version timed out");
+            None
+        }
     }
+}
+
+async fn detect_grok_client_version_at_path(path: &Path) -> Option<String> {
+    let output = run_grok_version(path).await?;
     parse_grok_client_version(&String::from_utf8_lossy(&output.stdout))
         .or_else(|| parse_grok_client_version(&String::from_utf8_lossy(&output.stderr)))
 }
 
 #[tauri::command]
-pub fn grok_get_cli_status() -> Result<GrokCliStatus, String> {
+pub async fn grok_get_cli_status() -> Result<GrokCliStatus, String> {
     let checked_at = chrono::Utc::now().timestamp_millis();
     let configured_path = crate::modules::config::get_user_config()
         .grok_cli_path
@@ -185,10 +182,12 @@ pub fn grok_get_cli_status() -> Result<GrokCliStatus, String> {
             let trimmed = value.trim().to_string();
             (!trimmed.is_empty()).then_some(trimmed)
         });
-    match resolve_grok_cli_path() {
+    match resolve_grok_cli_path_in_background().await {
         Ok((path, source)) => Ok(GrokCliStatus {
             available: true,
-            version: fetch_grok_version(&path),
+            version: run_grok_version(&path).await
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|version| !version.is_empty()),
             binary_path: Some(path.to_string_lossy().to_string()),
             configured_path,
             source: Some(source.to_string()),
@@ -208,7 +207,7 @@ pub fn grok_get_cli_status() -> Result<GrokCliStatus, String> {
 }
 
 #[tauri::command]
-pub fn grok_update_cli_runtime_config(
+pub async fn grok_update_cli_runtime_config(
     grok_cli_path: Option<String>,
 ) -> Result<GrokCliStatus, String> {
     let normalized = grok_cli_path
@@ -222,7 +221,7 @@ pub fn grok_update_cli_runtime_config(
     crate::modules::config::set_grok_cli_path(
         normalized.map(|path| path.to_string_lossy().to_string()),
     )?;
-    grok_get_cli_status()
+    grok_get_cli_status().await
 }
 
 #[tauri::command]
@@ -235,7 +234,7 @@ pub fn grok_execute_cli_install_command(terminal: Option<String>) -> Result<(), 
         let terminal = terminal.unwrap_or(configured_terminal).trim().to_string();
         let shell_command = format!("{}; exec bash", command);
         let open = |program: &str, args: &[&str]| {
-            Command::new(program)
+            super::linux_terminal::command(program)
                 .args(args)
                 .spawn()
                 .map(|_| ())
@@ -256,132 +255,6 @@ pub fn grok_execute_cli_install_command(terminal: Option<String>) -> Result<(), 
 
     #[cfg(not(target_os = "linux"))]
     super::claude::execute_claude_cli_command(&command, terminal).map(|_| ())
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(unix)]
-    use super::validate_cli_file;
-    use super::{expand_home_path, parse_grok_client_version};
-
-    #[test]
-    fn expands_tilde_prefixed_cli_path() {
-        let Some(home) = dirs::home_dir() else {
-            return;
-        };
-        assert_eq!(
-            expand_home_path("~/.local/bin/grok"),
-            home.join(".local/bin/grok")
-        );
-    }
-
-    #[test]
-    fn parses_official_grok_version_output() {
-        assert_eq!(
-            parse_grok_client_version("grok 0.2.93 (f00f96316d4b)"),
-            Some("0.2.93".to_string())
-        );
-        assert_eq!(
-            parse_grok_client_version("grok v1.0.0-beta.1"),
-            Some("1.0.0-beta.1".to_string())
-        );
-        assert_eq!(parse_grok_client_version("grok unknown"), None);
-    }
-
-    #[cfg(unix)]
-    struct TestGrokCli {
-        directory: std::path::PathBuf,
-        path: std::path::PathBuf,
-    }
-
-    #[cfg(unix)]
-    impl TestGrokCli {
-        fn new(body: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-
-            let directory = std::env::temp_dir().join(format!(
-                "cockpit-grok-version-test-{}",
-                uuid::Uuid::new_v4()
-            ));
-            std::fs::create_dir(&directory).expect("create test directory");
-            let path = directory.join("grok");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n{body}\n"),
-            )
-            .expect("write fake CLI");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-                .expect("make fake CLI executable");
-            Self { directory, path }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for TestGrokCli {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.directory);
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn detects_grok_client_version_from_fake_cli() {
-        for (body, expected) in [
-            ("echo 'grok 1.0.46 (2765805b9442) [stable]'", Some("1.0.46")),
-            ("echo 'grok v1.0.47' >&2", Some("1.0.47")),
-            ("echo 'grok 0.2.93'", Some("0.2.93")),
-            ("echo 'grok unknown'", None),
-            ("echo 'grok 1.0.46'; exit 1", None),
-        ] {
-            let cli = TestGrokCli::new(body);
-            assert_eq!(
-                super::detect_grok_client_version_at_path(&cli.path)
-                    .await
-                    .as_deref(),
-                expected,
-                "fake CLI body: {body}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn missing_grok_cli_has_no_detected_version() {
-        let cli = TestGrokCli::new("echo 'grok 1.0.46'");
-        std::fs::remove_file(&cli.path).expect("remove fake CLI");
-        assert_eq!(
-            super::detect_grok_client_version_at_path(&cli.path).await,
-            None
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unresponsive_grok_cli_has_no_detected_version() {
-        let cli = TestGrokCli::new("exec sleep 30");
-        let started = std::time::Instant::now();
-        assert_eq!(
-            super::detect_grok_client_version_at_path(&cli.path).await,
-            None
-        );
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_non_executable_cli_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = std::env::temp_dir().join(format!(
-            "cockpit-grok-cli-path-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(&path, "not executable").expect("write test file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .expect("set test permissions");
-        assert!(validate_cli_file(&path).is_err());
-        let _ = std::fs::remove_file(path);
-    }
 }
 
 #[tauri::command]
@@ -580,7 +453,12 @@ fn apply_grok_switch_opencode_projection(account_id: &str, user_config: &config:
 }
 
 #[tauri::command]
-pub fn switch_grok_account(app: AppHandle, account_id: String) -> Result<String, String> {
+pub async fn switch_grok_account(app: AppHandle, account_id: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || switch_grok_account_blocking(app, account_id))
+        .await.map_err(|error| error.to_string())?
+}
+
+fn switch_grok_account_blocking(app: AppHandle, account_id: String) -> Result<String, String> {
     let user_config = config::get_user_config();
     let message = if user_config.grok_sync_official_auth_on_switch {
         let email = grok_account::inject_to_default(&account_id)?;

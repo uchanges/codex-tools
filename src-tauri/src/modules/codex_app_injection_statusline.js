@@ -2,7 +2,9 @@
 (() => {
   const root = window.__cockpitCodexInjection || (window.__cockpitCodexInjection = {});
   const ownSelector = '[data-cockpit-quota-footer], [data-cockpit-quota-details], [data-cockpit-quota-style]';
-  if (root.statuslineVersion !== 14) {
+  if (root.statuslineVersion !== 24) {
+    root.activity?.remove();
+    root.activity = null;
     root.observer?.disconnect();
     root.layoutObserver?.disconnect();
     if (root.watchdogTimer) window.clearInterval(root.watchdogTimer);
@@ -26,7 +28,7 @@
     root.nativeSpeedState = null;
     root.visibleModelFooter = null;
     usageDialog.reset(root);
-    root.statuslineVersion = 14;
+    root.statuslineVersion = 24;
   }
   const staleBalanceRoot = window.__cockpitDeepSeekBalance;
   if (staleBalanceRoot) {
@@ -35,6 +37,7 @@
     if (staleBalanceRoot.resizeHandler) window.removeEventListener('resize', staleBalanceRoot.resizeHandler);
     if (staleBalanceRoot.scrollHandler) window.removeEventListener('scroll', staleBalanceRoot.scrollHandler, true);
     if (staleBalanceRoot.focusHandler) window.removeEventListener('focusin', staleBalanceRoot.focusHandler);
+    if (staleBalanceRoot.outsidePointerHandler) window.removeEventListener('pointerdown', staleBalanceRoot.outsidePointerHandler, true);
     badgeLayout.disconnect(staleBalanceRoot);
     delete window.__cockpitDeepSeekBalance;
   }
@@ -82,6 +85,8 @@
   const classifyModel = value => {
     const slug = String(value || '').trim().toLowerCase();
     if (!slug) return null;
+    const platform = usageDialog.platformKind(slug);
+    if (platform) return platform;
     if (slug.includes('deepseek')) return 'deepseek';
     if (slug.includes('grok')) return 'grok';
     if (slug.includes('gpt') || slug.includes('codex') || slug.includes('openai') || /^[0-9]/.test(slug)) return 'codex';
@@ -135,8 +140,9 @@
       }
       // Keep labels, numbers and units distinct without replacing the focused
       // parent button or detaching unchanged metric nodes on every poll.
+      const labelAttr = field.key.startsWith('antigravity-') ? 'data-cockpit-metric-value' : 'data-cockpit-metric-label';
       const content = (field.key === 'speed' ? '<span data-cockpit-metric-icon aria-hidden="true">↗</span>' : '')
-        + (field.label ? '<span data-cockpit-metric-label>' + escapeHtml(field.label) + ' </span>' : '')
+        + (field.label ? '<span ' + labelAttr + '>' + escapeHtml(field.label) + ' </span>' : '')
         + '<span data-cockpit-metric-value>' + escapeHtml(field.value) + '</span>'
         + (field.unit ? '<span data-cockpit-metric-unit> ' + escapeHtml(field.unit) + '</span>' : '');
       if (node.__cockpitMetricContent !== content) {
@@ -145,6 +151,11 @@
       }
       node.setAttribute('title', field.hint);
       node.setAttribute('aria-label', [field.label, field.value, field.unit].filter(Boolean).join(' '));
+      if (field.key === 'context') {
+        node.setAttribute('data-cockpit-context-ring', '');
+        node.setAttribute('aria-label', field.hint);
+        node.style.setProperty('--cockpit-context-fill', field.fill);
+      }
       if (field.usage) node.setAttribute('data-cockpit-session-metric', '');
       else node.removeAttribute('data-cockpit-session-metric');
       if (field.stale) node.setAttribute('data-stale', 'true');
@@ -159,16 +170,6 @@
       const node = root.metricNodes.get(field.key);
       if (host.children[index] !== node) host.insertBefore(node, host.children[index] || null);
     });
-  }
-  function placeDetails(details, host) {
-    const anchor = host.getBoundingClientRect();
-    const width = Math.min(660, Math.max(0, window.innerWidth - 24));
-    details.style.width = width + 'px';
-    details.style.left = Math.max(12, Math.min(anchor.left + (anchor.width - width) / 2, window.innerWidth - width - 12)) + 'px';
-    usageDialog.fit(details);
-    const height = details.getBoundingClientRect().height;
-    // Keep the complete dialog inside the viewport, even when it must overlap the composer.
-    details.style.top = Math.max(12, Math.min(anchor.top - height - 8, window.innerHeight - height - 12)) + 'px';
   }
   function setDetailsOpen(open, trigger, restoreFocus = true) {
     root.quotaDetailsOpen = open;
@@ -185,6 +186,11 @@
     let host = document.querySelector('[data-cockpit-quota-footer]');
     let details = document.querySelector('[data-cockpit-quota-details]');
     const card = usageMetrics.visibleCard(root.card);
+    const nextThreadId = card ? usageMetrics.threadId(card) : '';
+    const home = !nextThreadId && card?.closest('[data-codex-composer-root]')?.getAttribute('data-composer-placement') === 'home';
+    if (root.draftChoice && (nextThreadId || (card && !home) || root.draftChoice.binding !== usageState.__binding?.binding)) {
+      usageDialog.clearDraft(root);
+    }
     const footer = usageMetrics.composerFooter(card);
     const permissions = footer && [...footer.querySelectorAll('[data-composer-navigation-target="permissions"]')].find(node => node.getClientRects().length > 0);
     if (!card || !permissions) {
@@ -211,7 +217,6 @@
     const modelDropdown = openTriggers.includes(modelTrigger)
       ? (menuId ? dropdowns.find(node => node.getAttribute('id') === menuId)
         : openTriggers.length === 1 && dropdowns.length === 1 ? dropdowns[0] : null) : null;
-    const nextThreadId = usageMetrics.threadId(card);
     if (root.threadId !== nextThreadId) {
       root.quotaDetailsOpen = false;
       root.refreshError = null;
@@ -246,20 +251,34 @@
     const readVisibleModel = () => {
       const nodes = [];
       if (modelTrigger) {
-        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerModelLabel_"]'));
-        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerModelGroup_"]'));
-        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerContent_"]'));
+        // The enclosing trigger also contains screen-reader and animated
+        // effort layers. Its textContent can repeat the model several times.
+        const label = modelTrigger.querySelector('[data-model-selection-label]');
+        const id = label?.getAttribute?.('data-model-selection-label')?.trim();
+        if (id && label.getClientRects().length) {
+          if (acpQuota || usageDialog.platformKind(id)) return id;
+          // A bare DeepSeek/GPT ID may still be inside an ACP model group.
+          if (classifyModel(id) && !usageDialog.platformKind(modelTrigger.textContent)) return id;
+        }
+        nodes.push(label);
+        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerModelLabel"]'));
+        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerModelGroup"]'));
+        nodes.push(modelTrigger.querySelector('[class*="ModelPickerTriggerContent"]'));
         nodes.push(modelTrigger);
       }
       if (modelDropdown) {
-        nodes.push(modelDropdown.querySelector('[class*="ViewToggleModelLabel_"]'));
+        nodes.push(modelDropdown.querySelector('[class*="ViewToggleModelLabel"]'));
       }
+      let firstLabel = '';
       for (const node of nodes) {
         if (!node || node.getClientRects().length === 0) continue;
         const text = String(node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (classifyModel(text)) return text;
+        if (acpQuota && text) return text;
+        // Some Codex versions put the provider on the enclosing model group.
+        if (usageDialog.platformKind(text)) return text;
+        if (!firstLabel && classifyModel(text)) firstLabel = text;
       }
-      return '';
+      return firstLabel;
     };
     const visibleModel = readVisibleModel();
     if (visibleModel) {
@@ -296,8 +315,9 @@
     const modelStickyMs = 15000;
     const stickyFresh = Boolean(root.visibleModel) && Date.now() - (root.visibleModelAt || 0) <= modelStickyMs;
     const selectedModel = stickyFresh ? root.visibleModel : (fallbackModel || '');
-    const badgeKind = classifyModel(selectedModel) || hostBadgeKind;
     const data = root.threadId && root.usageState[root.threadId];
+    const platform = acpQuota?.(selectedModel, data);
+    const badgeKind = usageState.__acp?.driver || classifyModel(selectedModel) || hostBadgeKind;
     // Only an exact current-thread request-log measurement may supply speed.
     // Rollout token-count intervals include tool/wait time and are never a fallback.
     const measured = binding?.binding && data?.threadId === root.threadId && data.outputSpeed?.threadId === root.threadId
@@ -309,19 +329,35 @@
     const input = measured?.totalInputTokens, cached = measured?.totalCachedTokens;
     const cacheMeasurement = Number.isSafeInteger(input) && input > 0 && Number.isSafeInteger(cached)
       && cached >= 0 && cached <= input ? {input,cached} : null;
-    const speedValue = rate === null ? missingLabel : speedDecimal.format(rate);
+    const remote = root.usageState?.__remoteService;
+    const antigravityQuota = badgeKind === 'antigravity' && (platform != null || remote?.product !== 'cockpit-tools');
+    const compactMetric = text => antigravityQuota ? text.replace(/\.0(?=%?$)/, '') : text;
+    const speedValue = rate === null ? missingLabel : compactMetric(speedDecimal.format(rate));
     const speedStale = rate !== null && Date.now() - measured.observedAtMs > 120000;
     const speed = speedValue + ' tok/s';
     const averageSpeed = rate === null ? missingLabel : speed;
     const cache = cacheMeasurement === null ? missingLabel : formatCachePercent(cacheMeasurement);
     const averageCache = cache;
     const fields = [];
-    const remote = root.usageState?.__remoteService;
-    if (remote?.product === 'cockpit-tools') {
+    if (platform) {
+      for (const item of platform.fields) {
+        const hint = [platform.direct.account, item.label, item.value, platform.direct.updatedText].filter(Boolean).join(' · ');
+        fields.push(metricField(item.key, item.label, item.value, hint, {
+          tone: quotaTone(item.percent), unknown: item.unknown, stale: usageState.__acp.source?.stale || Boolean(refreshError),
+        }));
+      }
+    } else if (remote?.product === 'cockpit-tools') {
       const amount = remote.budget?.remainingMicrousd;
       const value = Number.isFinite(amount) ? formatMoney(amount / 1000000, 'USD') : usageLabels.remoteUnlimited;
       fields.push(metricField('remote-budget', usageLabels.remoteBudget, value, usageLabels.remoteBudgetHint,
         { unknown: !remote.budget }));
+    } else if (badgeKind === 'workbuddy' || badgeKind === 'antigravity') {
+      // A different platform has not served this turn yet. Use its labelled
+      // pool until a successful scoped response identifies the account.
+      const account = data?.outputSpeed && !measured ? null : measured?.accountQuota;
+      for (const item of usageDialog.poolFields(badgeKind, selectedModel, undefined, antigravityQuota, account)) {
+        fields.push(metricField(item.key, item.label, item.value, item.title, item));
+      }
     } else if (badgeKind === 'deepseek') {
       const line = balanceLines[0];
       const text = balanceLabel + ' ' + (line ? formatMoney(line.totalBalance, line.currency) : missingLabel);
@@ -347,26 +383,43 @@
       }
     }
     // Keep summary numbers compact without rounding cache hit rates upward.
-    const quotaFieldCount = fields.length;
-    const cacheShort = cacheMeasurement === null ? missingLabel : formatCachePercent(cacheMeasurement);
+    const context = platform?.context;
+    if (!antigravityQuota && context?.value != null) {
+      const field = metricField('context', '', context.value, context.tooltip, {
+        usage: true, unknown: context.percent === null,
+      });
+      field.fill = context.percent ?? '';
+      fields.splice(1, 0, field);
+    }
+    let quotaFieldCount = platform || antigravityQuota ? 1 : fields.length;
+    const cacheShort = compactMetric(cache);
     const sampleTime = rate !== null ? new Date(measured.observedAtMs).toLocaleString() : '';
-    fields.push(metricField('speed', '', speedValue, usageLabels.speedHint
+    if (rate !== null) fields.push(metricField('speed', '', speedValue, usageLabels.speedHint
       + (speedStale ? ' ' + usageLabels.recent : '') + (sampleTime ? ' · ' + sampleTime : ''),
       { usage: true, stale: speedStale, unit: 'tok/s', unknown: rate === null }));
-    fields.push(metricField('cache', usageLabels.cacheShort, cacheShort, usageLabels.cacheHint,
+    if (cacheMeasurement !== null) fields.push(metricField('cache', usageLabels.cacheShort, cacheShort, usageLabels.cacheHint,
       { usage: true, stale:speedStale, unknown: cacheMeasurement === null }));
+    const progress = root.hostAvailable && root.threadId && usageState.__acpProgress?.[root.threadId];
+    const activity = footerActivity(progress, labels.acpProgressLabels, usageState.__acp, acpPools);
+    if (activity) {
+      fields.splice(0, fields.length, activity);
+      quotaFieldCount = 1;
+    }
+    host.setAttribute('data-cockpit-activity', activity?.help ? 'help' : activity ? 'true' : 'false');
+    host.setAttribute('aria-label', activity ? activity.hint : usageLabels.title);
     let placement = null;
     // Keep the original measured gap. Yield cache first, then speed, without
     // moving native controls or changing the composer's height.
     for (let count = fields.length; count >= quotaFieldCount; count--) {
       // Keep stable nodes and measure the whole strip, including its shared shell.
       syncMetrics(host, fields, count);
-      placement = badgeLayout.place(root, host, footer, permissions);
+      placement = badgeLayout.place(root, host, footer, permissions, Boolean(activity));
       if (placement) break;
     }
     if (!placement) root.quotaDetailsOpen = false;
     host.setAttribute('aria-expanded', String(Boolean(root.quotaDetailsOpen)));
-    host.onclick = () => setDetailsOpen(!root.quotaDetailsOpen, host);
+    host.onclick = activity?.help ? () => { root.runtimeHelp = nextThreadId; }
+      : () => setDetailsOpen(!root.quotaDetailsOpen, host);
     if (!details) {
       details = document.createElement('section');
       details.setAttribute('id', 'cockpit-quota-details');
@@ -378,18 +431,24 @@
     }
     details.style.display = root.quotaDetailsOpen ? 'flex' : 'none';
     if (root.quotaDetailsOpen) {
-      usageDialog.render(root, details, {badgeKind, speed, averageSpeed, cache, averageCache, formatMoney, shortProductLabel});
+      usageDialog.render(root, details, {
+        badgeKind, selectedModel, speed, averageSpeed, cache, averageCache, formatMoney, shortProductLabel,
+        allowChoice: (home || Boolean(nextThreadId)) && !platform && !usageState.__remoteService && Boolean(binding?.binding),
+        direct: platform?.direct, locale: platform?.locale, showSessionMetrics: !platform || measured != null,
+        contextLabel: platform?.contextLabel, contextDetail: context?.amount,
+        accountBadge: platform && usageDialog.accountBadge(platform.direct.plan, badgeKind),
+      });
       details.querySelector('[data-cockpit-quota-close]').onclick = () => setDetailsOpen(false);
       const refreshButton = details.querySelector('[data-cockpit-quota-refresh]');
       refreshButton.onclick = () => {
         if (root.refreshing || root.hostAvailable === false) return;
         root.refreshError = null;
-        usageDialog.refresh(root);
+        if (!platform) usageDialog.refresh(root);
         root.refreshRequestToken = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
         root.refreshing = true;
         root.render();
       };
-      placeDetails(details, host);
+      usageDialog.place(details, host);
     }
   }
   root.render = render;
@@ -414,30 +473,19 @@
     root.keyHandler = event => {
       if (event.key === 'Escape' && root.quotaDetailsOpen) {
         event.preventDefault();
-        setDetailsOpen(false);
+        if (!usageDialog.dismissPicker(root)) setDetailsOpen(false);
       }
     };
     window.addEventListener('keydown', root.keyHandler);
   }
-  if (!root.outsidePointerHandler) {
-    root.outsidePointerHandler = event => {
-      if (!root.quotaDetailsOpen || !event.target) return;
-      const path = event.composedPath?.() || [];
-      const inside = ['[data-cockpit-quota-details]', '[data-cockpit-quota-footer]'].some(selector => {
-        const node = document.querySelector(selector);
-        return node && (path.includes(node) || node.contains(event.target));
-      });
-      // The user explicitly requested outside dismissal for this usage dialog.
-      // Capture before inner controls re-render; leave the outside action and focus intact.
-      if (!inside) setDetailsOpen(false, null, false);
-    };
-    window.addEventListener('pointerdown', root.outsidePointerHandler, true);
-  }
+  badgeLayout.bindOutsideDismiss(root, () => root.quotaDetailsOpen, () => setDetailsOpen(false, null, false));
   if (!root.observer) {
     root.observer = new MutationObserver(mutations => {
       const relevant = mutations.some(mutation => {
         if (mutation.target.closest?.(ownSelector)) return false;
         if (mutation.type !== 'childList') return true;
+        // A picker can replace just its text node when the model changes.
+        if (mutation.target.closest?.('[data-composer-navigation-target="reasoning"]')) return true;
         const changed = [...mutation.addedNodes, ...mutation.removedNodes];
         return changed.some(node => node.nodeType === 1 && !node.matches?.(ownSelector));
       });
@@ -446,26 +494,7 @@
     root.observer.observe(document.documentElement, {childList:true,subtree:true,characterData:true,attributes:true,
       attributeFilter:['class','style','hidden','aria-hidden','aria-expanded','data-state','data-fast-mode-enabled','data-dictation-view','data-above-composer-conversation-id','data-composer-placement','data-app-action-sidebar-thread-selected','data-app-action-sidebar-thread-id']});
   }
-  const styleText = `
-      [data-cockpit-quota-footer]{appearance:none;-webkit-appearance:none;position:fixed;transform:translate(-50%,-50%);z-index:2;display:flex;align-items:center;justify-content:center;gap:0;width:max-content;height:28px;box-sizing:border-box;font:inherit;font-size:12px;font-weight:500;line-height:17px;color:var(--color-token-text-secondary,#737373);background:var(--color-token-main-surface-primary,#fff);border:1px solid rgba(127,127,127,.12);border-radius:9px;padding:0 6px;margin:0;white-space:nowrap;pointer-events:auto;cursor:pointer;box-shadow:none}
-      [data-cockpit-quota-footer]::before{content:"";width:4px;height:4px;flex:0 0 4px;align-self:center;margin-inline:3px 4px;border-radius:50%;background:#8b7cdf;box-shadow:0 0 0 2px rgba(139,124,223,.10)}
-      [data-cockpit-quota-details] button{appearance:none;-webkit-appearance:none;font:inherit;font-weight:inherit;line-height:inherit;color:inherit;background:transparent;border:0;padding:0;margin:0;cursor:pointer}
-      [data-cockpit-quota-footer] [data-cockpit-quota-metric]{display:inline-flex;align-items:baseline;justify-content:center;gap:4px;box-sizing:border-box;border:0;border-radius:0;padding:0 5px;background:transparent;color:var(--color-token-text-primary,inherit);box-shadow:none;font-variant-numeric:tabular-nums}
-      [data-cockpit-quota-footer] [data-cockpit-metric-label]{font-size:11px;font-weight:400;color:var(--color-token-text-secondary,#737373)}
-      [data-cockpit-quota-footer] [data-cockpit-metric-value]{font-size:12px;font-weight:500}
-      [data-cockpit-quota-footer] [data-cockpit-metric-unit]{font-size:10px;font-weight:400;color:var(--color-token-text-secondary,#737373)}
-      [data-cockpit-quota-footer] [data-cockpit-metric-key="speed"]{border-inline-start:1px solid rgba(127,127,127,.18);margin-inline-start:3px;padding-inline-start:8px}
-      [data-cockpit-quota-footer] [data-cockpit-metric-key="speed"] [data-cockpit-metric-value],[data-cockpit-quota-footer] [data-cockpit-metric-icon]{color:#3f729f;color:color-mix(in srgb,var(--color-token-text-primary,#202123) 30%,#5594c7)}
-      [data-cockpit-quota-footer] [data-cockpit-metric-icon]{display:inline-block;width:10px;font-size:11px;font-weight:500;text-align:center}
-      [data-cockpit-quota-footer] [data-cockpit-quota-tone="high"] [data-cockpit-metric-value]{color:var(--cockpit-quota-high)}
-      [data-cockpit-quota-footer] [data-cockpit-quota-tone="medium"] [data-cockpit-metric-value]{color:var(--cockpit-quota-medium)}
-      [data-cockpit-quota-footer] [data-cockpit-quota-tone="low"] [data-cockpit-metric-value]{color:var(--cockpit-quota-low)}
-      [data-cockpit-quota-footer] [data-cockpit-quota-tone="critical"] [data-cockpit-metric-value]{color:var(--cockpit-quota-critical)}
-      [data-cockpit-quota-footer] [data-cockpit-metric-unknown] [data-cockpit-metric-value],[data-cockpit-quota-footer] [data-cockpit-metric-unknown] [data-cockpit-metric-icon]{color:var(--color-token-text-secondary,#737373);font-weight:400}
-      [data-cockpit-quota-footer]:hover{background:var(--color-token-main-surface-secondary,#fafafa)}
-      [data-cockpit-quota-footer]:disabled{opacity:.5;cursor:default}
-      [data-cockpit-quota-footer]:focus-visible{outline:2px solid var(--color-token-text-primary,currentColor);outline-offset:2px}
-    ` + dialogStyles;
+  const styleText = footerStyles + dialogStyles;
   let style = document.querySelector('[data-cockpit-quota-style]');
   if (!style) {
     style = document.createElement('style');
@@ -480,6 +509,8 @@
   if (!root.watchdogTimer) {
     root.watchdogTimer = window.setInterval(() => {
       const hostAvailable = Date.now() - (root.hostHeartbeatAt || 0) <= hostHeartbeatTimeoutMs;
+      const phase = root.usageState?.__acpProgress?.[root.threadId]?.phase;
+      if (hostAvailable && phase && phase !== 'unavailable') root.scheduleRender();
       if (root.hostAvailable === hostAvailable && (hostAvailable || (!root.refreshing && !root.refreshRequestToken))) return;
       root.hostAvailable = hostAvailable;
       if (!hostAvailable) {
@@ -490,6 +521,8 @@
     }, 1000);
   }
   render();
-  return {refreshRequestToken: pendingRefreshToken, selectedModel: observedModelThisRender, usageSelection:usageSelectionThisRender,
-    threadId: root.threadId || null, dialogRequest: usageDialog.query(root)};
+  const runtimeHelp = Boolean(root.runtimeHelp && root.runtimeHelp === root.threadId);
+  root.runtimeHelp = null;
+  return {runtimeHelp, refreshRequestToken: pendingRefreshToken, selectedModel: observedModelThisRender, usageSelection:usageSelectionThisRender,
+    threadId: root.threadId || null, dialogRequest: acpQuota ? null : usageDialog.query(root)};
 })()

@@ -1,12 +1,14 @@
 import brandMark from '../assets/brand/codex-tools.svg';
 import { APP_NAME } from '../branding';
+import { openProxyManagement } from '../utils/proxyManagementNavigation';
+import { SingleSelectFilterDropdown } from '../components/SingleSelectFilterDropdown';
 import { useEffect, useState } from 'react';
 import { UnlockFireworksOverlay } from '../components/UnlockFireworksOverlay';
 import { SettingsAccountTransferSection } from '../components/SettingsAccountTransferSection';
 import { SettingsWebdavSyncSection } from '../components/SettingsWebdavSyncSection';
-import { SettingsInstanceCleanupSection } from '../components/SettingsInstanceCleanupSection';
+import { SettingsStorageOverviewSection } from '../components/SettingsStorageOverviewSection';
+import { SettingsDesktopCliSection } from '../components/SettingsDesktopCliSection';
 import { AntigravityMenuBarQuotaSelect } from '../components/AntigravityMenuBarQuotaSelect';
-import { CodexProxyDirectHosts } from '../components/codex/CodexProxyDirectHosts';
 import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import './settings/Settings.css';
 import { Github, User, Save, AlertCircle, RefreshCw, MessageSquare, FileText, Download, X } from 'lucide-react';
@@ -24,9 +26,6 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     appVersion,
     defaultPort,
     generateReportToken,
-    globalProxyEnabled,
-    globalProxyNoProxy,
-    globalProxyUrl,
     handleAboutAvatarTap,
     handleCheckUpdate,
     handleCloseMenuBarQuotaModal,
@@ -35,6 +34,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     handleDownloadReleaseVersion,
     handleOpenReleaseHistory,
     handleSaveNetworkConfig,
+    menuBarQuotaDraftLayout,
     menuBarQuotaDraftPlatform,
     menuBarAntigravityAccounts,
     menuBarAntigravityMetricDraft,
@@ -60,9 +60,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     reportRenderedPreviewUrl,
     reportToken,
     setActiveTab,
-    setGlobalProxyEnabled,
-    setGlobalProxyNoProxy,
-    setGlobalProxyUrl,
+    setMenuBarQuotaDraftLayout,
     setMenuBarQuotaDraftPlatform,
     setMenuBarAntigravityMetricDraft,
     setMenuBarQuotaDraftShowPrefix,
@@ -86,6 +84,19 @@ export function SettingsPageView(props: SettingsPageViewProps) {
     <main className="main-content">
       <div className="page-tabs-row settings-page-tabs-row">
         <div className="page-tabs-label">{t('settings.title')}</div>
+        <div className="responsive-settings-navigation-select">
+          <SingleSelectFilterDropdown
+            value={activeTab}
+            options={[
+              { value: 'general', label: t('settings.tabs.general') },
+              { value: 'network', label: t('settings.tabs.network') },
+              { value: 'data', label: t('settings.tabs.data', '数据管理') },
+              { value: 'about', label: t('settings.tabs.about') },
+            ]}
+            ariaLabel={t('settings.title')}
+            onChange={(value) => setActiveTab(value as typeof activeTab)}
+          />
+        </div>
         <div className="page-tabs filter-tabs">
           <button 
             className={`filter-tab ${activeTab === 'general' ? 'active' : ''}`}
@@ -122,7 +133,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
 
         {(dataVisited || activeTab === 'data') && (
           <div hidden={activeTab !== 'data'}>
-            <SettingsInstanceCleanupSection />
+            <SettingsStorageOverviewSection active={activeTab === 'data'} />
             <SettingsAccountTransferSection />
             <SettingsWebdavSyncSection />
           </div>
@@ -156,7 +167,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                     <div className="row-label">
                       <div className="row-title">{t('settings.network.preferredPort')}</div>
                       <div className="row-desc">
-                        {t('settings.network.preferredPortDesc').replace('{port}', String(defaultPort))}
+                        {t('settings.network.preferredPortDesc', { port: defaultPort })}
                       </div>
                     </div>
                     <div className="row-control">
@@ -332,63 +343,15 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               )}
             </div>
 
-            <div className="group-title">{t('settings.network.proxyTitle')}</div>
             <div className="settings-group">
               <div className="settings-row">
-                <div className="row-label">
-                  <div className="row-title">{t('settings.network.proxyEnabled')}</div>
-                  <div className="row-desc">{t('settings.network.proxyEnabledDesc')}</div>
-                </div>
-                <div className="row-control">
-                  <label className="switch">
-                    <input
-                      type="checkbox"
-                      checked={globalProxyEnabled}
-                      onChange={(e) => setGlobalProxyEnabled(e.target.checked)}
-                    />
-                    <span className="slider"></span>
-                  </label>
-                </div>
+                <div className="row-title">{t('settings.network.proxyTitle')}</div>
+                <button type="button" className="btn btn-secondary" onClick={() => openProxyManagement({ section: 'global' })}>
+                  {t('codex.proxy.management')}
+                </button>
               </div>
-
-              {globalProxyEnabled && (
-                <>
-                  <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
-                    <div className="row-label">
-                      <div className="row-title">{t('settings.network.proxyUrl')}</div>
-                      <div className="row-desc">{t('settings.network.proxyUrlDesc')}</div>
-                    </div>
-                    <div className="row-control">
-                      <input
-                        type="text"
-                        className="settings-input"
-                        value={globalProxyUrl}
-                        onChange={(e) => setGlobalProxyUrl(e.target.value)}
-                        placeholder={t('settings.network.proxyUrlPlaceholder')}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
-                    <div className="row-label">
-                      <div className="row-title">{t('settings.network.proxyNoProxy')}</div>
-                      <div className="row-desc">{t('settings.network.proxyNoProxyDesc')}</div>
-                    </div>
-                    <div className="row-control">
-                      <input
-                        type="text"
-                        className="settings-input"
-                        value={globalProxyNoProxy}
-                        onChange={(e) => setGlobalProxyNoProxy(e.target.value)}
-                        placeholder={t('settings.network.proxyNoProxyPlaceholder')}
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-              <div className="settings-row"><CodexProxyDirectHosts /></div>
             </div>
-            
+
             {needsRestart && (
               <div style={{ 
                 display: 'flex', 
@@ -480,6 +443,8 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               </p>
             </div>
 
+            <SettingsDesktopCliSection />
+
             <div className="credits-list">
               <button className="credit-item" onClick={() => openLink('https://github.com/jlcodes99')}>
                 <div className="credit-icon"><User size={24} /></div>
@@ -528,7 +493,7 @@ export function SettingsPageView(props: SettingsPageViewProps) {
               <p className="settings-menu-bar-quota-modal-desc">
                 {t(
                   'settings.general.menuBarQuotaModalDesc',
-                  '以下为菜单栏额度的专属选项：跟随所选平台当前账号。Codex 当前为 API 服务时显示「API + 池剩余%」；API Key 账号显示「API + 剩余额度」；普通账号显示邮箱前缀与剩余%（多条取最低；低红、中橙、高绿）。'
+                  '跟随所选平台当前账号，显示可用窗口期的剩余额度；颜色由最低剩余额度决定。Codex API 服务 / API Key 账号始终显示 API 标签。'
                 )}
               </p>
               <div className="settings-menu-bar-quota-modal-field">
@@ -553,6 +518,57 @@ export function SettingsPageView(props: SettingsPageViewProps) {
                   }
                   ariaLabel={t('settings.general.menuBarQuotaPlatform', '额度账号平台')}
                 />
+              </div>
+              <div className="settings-menu-bar-quota-modal-field">
+                <span className="settings-menu-bar-quota-modal-label">
+                  {t('settings.general.menuBarQuotaLayout', '额度布局')}
+                </span>
+                <p className="settings-menu-bar-quota-modal-field-desc">
+                  {t(
+                    'settings.general.menuBarQuotaLayoutDesc',
+                    '横向单行使用较大字体；紧凑双行同时展示两种窗口期剩余额度，节省菜单栏占用空间，仅有一个窗口期时回落为横向单行。'
+                  )}
+                </p>
+                <SingleSelectDropdown
+                  className="settings-dropdown settings-menu-bar-quota-modal-select"
+                  value={menuBarQuotaDraftLayout}
+                  options={[
+                    { value: 'horizontal', label: t('settings.general.menuBarQuotaLayoutHorizontal', '横向单行') },
+                    { value: 'stacked', label: t('settings.general.menuBarQuotaLayoutStacked', '紧凑双行') },
+                  ]}
+                  onChange={(value) => setMenuBarQuotaDraftLayout(value === 'stacked' ? 'stacked' : 'horizontal')}
+                  ariaLabel={t('settings.general.menuBarQuotaLayout', '额度布局')}
+                />
+                <div className="settings-menu-bar-quota-previews">
+                  {(['horizontal', 'stacked'] as const).map((layout) => (
+                    <label
+                      key={layout}
+                      className={`settings-menu-bar-quota-preview${menuBarQuotaDraftLayout === layout ? ' is-selected' : ''}`}
+                    >
+                      <input
+                        type="radio"
+                        name="menu-bar-quota-layout"
+                        value={layout}
+                        checked={menuBarQuotaDraftLayout === layout}
+                        onChange={() => setMenuBarQuotaDraftLayout(layout)}
+                        aria-label={layout === 'horizontal'
+                          ? t('settings.general.menuBarQuotaLayoutHorizontal', '横向单行')
+                          : t('settings.general.menuBarQuotaLayoutStacked', '紧凑双行')}
+                      />
+                      <div className="settings-menu-bar-quota-preview-bar" aria-hidden="true">
+                        <span className="settings-menu-bar-quota-preview-icon" />
+                        <span className={`settings-menu-bar-quota-preview-values ${layout}`}>
+                          <span className="settings-menu-bar-quota-preview-window"><span>5h</span> <span>36%</span></span>
+                          {layout === 'horizontal' && <span> · </span>}
+                          <span className="settings-menu-bar-quota-preview-window"><span>{t('codex.localAccess.quotaPool.weeklyShort', '周')}</span> <span>64%</span></span>
+                        </span>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+                <p className="settings-menu-bar-quota-modal-field-desc">
+                  {t('settings.general.menuBarQuotaLayoutPreview', '布局示意，额度为示例数据')}
+                </p>
               </div>
               {menuBarQuotaDraftPlatform === 'antigravity' && (
                 <div className="settings-menu-bar-quota-modal-field">

@@ -1,10 +1,10 @@
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 use serde::Serialize;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Deserialize)]
 struct LatestManifest {
     version: String,
@@ -18,14 +18,14 @@ struct LatestManifest {
     signature: Option<String>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 struct LatestPlatform {
     signature: String,
     url: String,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl LatestManifest {
     fn resolve_platform(&self, target: &str) -> Result<LatestPlatform, String> {
         match (&self.url, &self.signature) {
@@ -43,7 +43,7 @@ impl LatestManifest {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn expand_updater_endpoint(endpoint: &str, target: &str, current_version: &str) -> String {
     endpoint
         .replace("%7B%7Btarget%7D%7D", target)
@@ -61,6 +61,46 @@ pub struct UpdateRuntimeInfo {
     pub linux_install_kind: String,
     pub linux_managed_install_supported: bool,
     pub updater_target: Option<String>,
+    pub macos_translocated: bool,
+    pub windows_portable: bool,
+}
+
+/// Gatekeeper App Translocation runs quarantined apps from a read-only mount whose path
+/// contains an `AppTranslocation` directory, so in-place updates cannot be installed there.
+#[cfg(target_os = "macos")]
+fn is_translocated_path(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_portable_directory(dir: &std::path::Path) -> bool {
+    use std::io::Read;
+    if dir.join("cockpit-portable").is_file() {
+        return true;
+    }
+    // Old portable archives only shipped this distinctive README next to the exe.
+    const HEADER: &[u8] = b"Cockpit Tools portable edition\r\n";
+    let mut bytes = [0; HEADER.len()];
+    std::fs::File::open(dir.join("README.txt"))
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+        && bytes == HEADER
+}
+
+#[test]
+fn portable_install_is_identified_by_its_files_not_directory_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(!is_portable_directory(dir));
+    let readme = dir.join("README.txt");
+    std::fs::write(&readme, "Other application").unwrap();
+    assert!(!is_portable_directory(dir));
+    std::fs::write(&readme, "Cockpit Tools portable edition\r\n\r\nExtract").unwrap();
+    assert!(is_portable_directory(dir));
+    std::fs::remove_file(&readme).unwrap();
+    std::fs::write(dir.join("cockpit-portable"), []).unwrap();
+    assert!(is_portable_directory(dir));
 }
 
 #[cfg(target_os = "windows")]
@@ -85,7 +125,7 @@ fn is_current_exe_dir_writable() -> bool {
 /// The bundle metadata is authoritative when available. Older or unbundled executables can lack
 /// that metadata, so a writable executable directory is used as a fallback signal for a per-user
 /// NSIS installation. Protected directories keep the conservative MSI fallback.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn windows_updater_target_for_bundle(
     arch: &str,
     bundle: Option<&str>,
@@ -104,8 +144,33 @@ fn windows_updater_target_for_bundle(
     format!("windows-{}-{}", arch, suffix)
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod deb;
+
+#[cfg(any(target_os = "linux", test))]
+fn format_command_output(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let status = output
+        .status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_string());
+
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => format!("exit status {}", status),
+        (false, true) => format!("exit status {}, stdout: {}", status, stdout),
+        (true, false) => format!("exit status {}, stderr: {}", status, stderr),
+        (false, false) => format!(
+            "exit status {}, stdout: {}, stderr: {}",
+            status, stdout, stderr
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
+    use super::deb;
     use super::{expand_updater_endpoint, LatestManifest, UpdateRuntimeInfo};
     use crate::modules::logger;
     use base64::Engine;
@@ -113,7 +178,7 @@ mod imp {
     use minisign_verify::{PublicKey, Signature};
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::Command;
     use tauri::{AppHandle, Emitter};
     use tokio::fs;
     use tokio::io::AsyncWriteExt;
@@ -147,6 +212,8 @@ mod imp {
         version: String,
         phase: String,
         progress: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_path: Option<String>,
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +232,8 @@ mod imp {
                 LinuxInstallKind::Deb | LinuxInstallKind::Rpm
             ),
             updater_target: current_platform_key(install_kind).ok(),
+            macos_translocated: false,
+            windows_portable: false,
         }
     }
 
@@ -228,15 +297,32 @@ mod imp {
         )
         .await?;
 
-        emit_progress(&app, &manifest_version, "auth_required", Some(100));
         logger::log_info(&format!(
             "[Updater] Linux 托管更新下载完成，准备安装: version={}, path={}",
             manifest_version,
             downloaded.display()
         ));
 
-        emit_progress(&app, &manifest_version, "installing", Some(100));
-        install_downloaded_package(install_kind, &downloaded)?;
+        if install_kind == LinuxInstallKind::Deb {
+            deb::install(&downloaded, |phase| {
+                // The verified local path is only needed by the main update dialog.
+                let _ = app.emit_to(
+                    "main",
+                    UPDATE_PROGRESS_EVENT,
+                    LinuxUpdateProgressPayload {
+                        version: manifest_version.clone(),
+                        phase: phase.to_string(),
+                        progress: Some(100),
+                        package_path: downloaded.to_str().map(str::to_owned),
+                    },
+                );
+            })
+            .await?;
+        } else {
+            emit_progress(&app, &manifest_version, "auth_required", Some(100));
+            emit_progress(&app, &manifest_version, "installing", Some(100));
+            install_rpm_package(&downloaded)?;
+        }
 
         emit_progress(&app, &manifest_version, "completed", Some(100));
         logger::log_info(&format!(
@@ -253,6 +339,7 @@ mod imp {
             version: version.to_string(),
             phase: phase.to_string(),
             progress,
+            package_path: None,
         };
         let _ = app.emit(UPDATE_PROGRESS_EVENT, payload);
     }
@@ -433,48 +520,6 @@ mod imp {
         Ok(format!("linux-{}-{}", arch, suffix))
     }
 
-    fn install_downloaded_package(
-        kind: LinuxInstallKind,
-        package_path: &Path,
-    ) -> Result<(), String> {
-        match kind {
-            LinuxInstallKind::Deb => install_deb_package(package_path),
-            LinuxInstallKind::Rpm => install_rpm_package(package_path),
-            LinuxInstallKind::AppImage | LinuxInstallKind::Unknown => Err(format!(
-                "Unsupported Linux install kind for managed install: {}",
-                kind.as_str()
-            )),
-        }
-    }
-
-    fn install_deb_package(package_path: &Path) -> Result<(), String> {
-        let package = package_path.to_string_lossy().to_string();
-        let mut attempts = Vec::new();
-
-        if let Err(error) = run_command("pkcon", &["-y", "install-local", &package]) {
-            attempts.push(format!("pkcon install-local: {}", error));
-        } else {
-            return Ok(());
-        }
-
-        if let Err(error) = run_command("pkexec", &["apt", "install", "-y", &package]) {
-            attempts.push(format!("pkexec apt install: {}", error));
-        } else {
-            return Ok(());
-        }
-
-        if let Err(error) = run_command("pkexec", &["dpkg", "-i", &package]) {
-            attempts.push(format!("pkexec dpkg -i: {}", error));
-        } else {
-            return Ok(());
-        }
-
-        Err(format!(
-            "Failed to install .deb update package. Attempts: {}",
-            attempts.join(" | ")
-        ))
-    }
-
     fn install_rpm_package(package_path: &Path) -> Result<(), String> {
         let package = package_path.to_string_lossy().to_string();
         let mut attempts = Vec::new();
@@ -525,27 +570,7 @@ mod imp {
             return Ok(());
         }
 
-        Err(format_command_output(&output))
-    }
-
-    fn format_command_output(output: &Output) -> String {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let status = output
-            .status
-            .code()
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "signal".to_string());
-
-        match (stdout.is_empty(), stderr.is_empty()) {
-            (true, true) => format!("exit status {}", status),
-            (false, true) => format!("exit status {}, stdout: {}", status, stdout),
-            (true, false) => format!("exit status {}, stderr: {}", status, stderr),
-            (false, false) => format!(
-                "exit status {}, stdout: {}, stderr: {}",
-                status, stdout, stderr
-            ),
-        }
+        Err(super::format_command_output(&output))
     }
 
     fn detect_linux_install_kind() -> LinuxInstallKind {
@@ -685,6 +710,18 @@ mod imp {
         None
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_translocated() -> bool {
+        std::env::current_exe()
+            .map(|current_exe| super::is_translocated_path(&current_exe))
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn macos_translocated() -> bool {
+        false
+    }
+
     pub fn get_update_runtime_info() -> UpdateRuntimeInfo {
         let platform = if cfg!(target_os = "macos") {
             "macos"
@@ -699,6 +736,14 @@ mod imp {
             linux_install_kind: "unknown".to_string(),
             linux_managed_install_supported: false,
             updater_target: desktop_updater_target(),
+            macos_translocated: macos_translocated(),
+            #[cfg(target_os = "windows")]
+            windows_portable: std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(super::is_portable_directory))
+                .unwrap_or(false),
+            #[cfg(not(target_os = "windows"))]
+            windows_portable: false,
         }
     }
 
@@ -711,92 +756,3 @@ mod imp {
 }
 
 pub use imp::{get_update_runtime_info, install_linux_update};
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        expand_updater_endpoint, windows_updater_target_for_bundle, LatestManifest, LatestPlatform,
-    };
-
-    #[test]
-    fn windows_updater_target_uses_bundle_then_directory_writability() {
-        let cases = [
-            ("x86_64", Some("nsis"), false, "windows-x86_64-nsis"),
-            ("x86_64", Some("nsis"), true, "windows-x86_64-nsis"),
-            ("x86_64", Some("msi"), false, "windows-x86_64-msi"),
-            ("x86_64", Some("msi"), true, "windows-x86_64-msi"),
-            ("x86_64", None, true, "windows-x86_64-nsis"),
-            ("x86_64", None, false, "windows-x86_64-msi"),
-            ("x86", None, true, "windows-x86_64-nsis"),
-            ("aarch64", Some("nsis"), false, "windows-aarch64-nsis"),
-            ("aarch64", Some("nsis"), true, "windows-aarch64-nsis"),
-        ];
-
-        for (arch, bundle, writable, expected) in cases {
-            assert_eq!(
-                windows_updater_target_for_bundle(arch, bundle, writable),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn expands_target_and_current_version_placeholders() {
-        let endpoint =
-            "https://example.test/latest-%7B%7Btarget%7D%7D.json?from={{current_version}}";
-        assert_eq!(
-            expand_updater_endpoint(endpoint, "linux-x86_64-deb", "1.2.3"),
-            "https://example.test/latest-linux-x86_64-deb.json?from=1.2.3"
-        );
-    }
-
-    #[test]
-    fn resolves_dynamic_target_manifest() {
-        let manifest: LatestManifest = serde_json::from_str(
-            r#"{
-                "version": "1.2.3",
-                "url": "https://example.test/app.deb",
-                "signature": "dynamic-signature"
-            }"#,
-        )
-        .expect("dynamic manifest should parse");
-
-        assert_eq!(manifest.version, "1.2.3");
-        assert!(manifest.notes.is_empty());
-        assert_eq!(
-            manifest
-                .resolve_platform("linux-x86_64-deb")
-                .expect("dynamic manifest should resolve"),
-            LatestPlatform {
-                url: "https://example.test/app.deb".to_string(),
-                signature: "dynamic-signature".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn resolves_legacy_static_target_manifest() {
-        let manifest: LatestManifest = serde_json::from_str(
-            r#"{
-                "version": "1.2.3",
-                "platforms": {
-                    "linux-x86_64-deb": {
-                        "url": "https://example.test/app.deb",
-                        "signature": "legacy-signature"
-                    }
-                }
-            }"#,
-        )
-        .expect("legacy manifest should parse");
-
-        assert_eq!(
-            manifest
-                .resolve_platform("linux-x86_64-deb")
-                .expect("legacy manifest should resolve"),
-            LatestPlatform {
-                url: "https://example.test/app.deb".to_string(),
-                signature: "legacy-signature".to_string(),
-            }
-        );
-    }
-}

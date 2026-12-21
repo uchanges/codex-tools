@@ -33,7 +33,49 @@ const CANONICAL_MODELS: CanonicalModel[] = [
   { id: 'gemini-4-hydrogen-low', displayName: 'Gemini 4 Hydrogen (Low)', modelConstant: 'MODEL_PLACEHOLDER_M527', aliases: [] },
   { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini 4 Hydrogen (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M526', aliases: [] },
   { id: 'gemini-4-hydrogen-high', displayName: 'Gemini 4 Hydrogen (High)', modelConstant: 'MODEL_PLACEHOLDER_M525', aliases: [] },
-  { id: 'gemini-4-hydrogen-xhigh', displayName: 'Gemini 4 Hydrogen (XHigh)', modelConstant: 'MODEL_PLACEHOLDER_M528', aliases: [] },
+  {
+    id: 'gemini-4-hydrogen-xhigh',
+    displayName: 'Gemini 4 Hydrogen (XHigh)',
+    modelConstant: 'MODEL_PLACEHOLDER_M528',
+    aliases: [
+      'gemini-4-hydrogen-extra-high',
+      'Gemini 4 Hydrogen (Extra High)',
+      'Gemini 4 Hydrogen Extra High',
+      'MODEL_PLACEHOLDER_M531',
+    ],
+  },
+  { id: 'gemini-4-helium', displayName: 'Gemini Helium', modelConstant: null, aliases: ['gemini-helium', 'Gemini 4 Helium'] },
+  {
+    id: 'gemini-4-helium-low',
+    displayName: 'Gemini Helium (Low)',
+    modelConstant: 'MODEL_PLACEHOLDER_M558',
+    aliases: ['gemini-helium-low', 'Gemini 4 Helium (Low)'],
+  },
+  {
+    id: 'gemini-4-helium-medium',
+    displayName: 'Gemini Helium (Medium)',
+    modelConstant: 'MODEL_PLACEHOLDER_M557',
+    aliases: ['gemini-helium-medium', 'Gemini 4 Helium (Medium)'],
+  },
+  {
+    id: 'gemini-4-helium-high',
+    displayName: 'Gemini Helium (High)',
+    modelConstant: 'MODEL_PLACEHOLDER_M556',
+    aliases: ['gemini-helium-high', 'Gemini 4 Helium (High)'],
+  },
+  {
+    id: 'gemini-4-helium-xhigh',
+    displayName: 'Gemini Helium (XHigh)',
+    modelConstant: 'MODEL_PLACEHOLDER_M559',
+    aliases: [
+      'gemini-helium-xhigh',
+      'gemini-helium-tiered-xhigh',
+      'gemini-4-helium-extra-high',
+      'Gemini 4 Helium (Extra High)',
+      'Gemini 4 Helium (XHigh)',
+      'Gemini Helium (Extra High)',
+    ],
+  },
   { id: 'gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', modelConstant: null, aliases: [] },
   { id: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash (Low)', modelConstant: 'MODEL_PLACEHOLDER_M320', aliases: [] },
   { id: 'gemini-3.8-flash-medium', displayName: 'Gemini 3.8 Flash (Medium)', modelConstant: 'MODEL_PLACEHOLDER_M319', aliases: [] },
@@ -126,12 +168,9 @@ export const getAntigravityModelDisplayName = (value: string): string => {
   return found?.displayName || value;
 };
 
+// agy models is authoritative. Local aliases only supply display metadata.
 export const filterAntigravityModelOptions = (
   models: AntigravityModelOption[],
-  options?: {
-    allowedModelKeys?: Iterable<string>;
-    includeNonRecommended?: boolean;
-  },
 ): AntigravityModelOption[] => {
   if (!Array.isArray(models) || models.length === 0) {
     return [];
@@ -141,13 +180,11 @@ export const filterAntigravityModelOptions = (
   const seen = new Set<string>();
 
   models.forEach((model) => {
-    if (options?.includeNonRecommended === false && model.recommended === false) return;
     const canonical = resolveCanonicalModel({
       id: model.id,
       modelConstant: model.modelConstant,
       displayName: model.displayName,
     });
-    if (!canonical && !(model.recommended === true && model.modelConstant)) return;
     const id = model.id.trim();
     if (!id || seen.has(id)) return;
     seen.add(id);
@@ -155,7 +192,7 @@ export const filterAntigravityModelOptions = (
       id,
       displayName: (model.displayName || '').trim() || canonical?.displayName || id,
       modelConstant: model.modelConstant || canonical?.modelConstant,
-      recommended: true,
+      recommended: model.recommended,
     });
   });
 
@@ -169,20 +206,6 @@ export const getPreferredAntigravityWakeupModelId = (models: AntigravityModelOpt
   || models.find((model) => /flash/i.test(model.displayName || model.id))?.id
   || models[0]?.id
   || '';
-
-export const collectAntigravityQuotaModelKeys = (accounts: Account[]): string[] => {
-  const keys: string[] = [];
-  const seen = new Set<string>();
-  accounts.forEach((account) => {
-    (account.quota?.models || []).forEach((model) => {
-      const key = normalize(model.name);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      keys.push(model.name);
-    });
-  });
-  return keys;
-};
 
 export const buildAntigravityFallbackModelOptions = (_accounts: Account[]): AntigravityModelOption[] =>
   [];
@@ -220,4 +243,42 @@ export const getAntigravityDisplayModelsFromQuota = (quota?: QuotaData): ModelQu
     return [];
   }
   return sortAntigravityQuotaModels(quota.models);
+};
+
+export const isRetiredArgonSummaryGroup = (groupId: string): boolean => {
+  const normalized = groupId.trim().toLowerCase();
+  return normalized === 'argon' || normalized === 'gemini-argon' || normalized === 'gemini-argon-wtu';
+};
+
+export const isRetiredArgonSummaryWindow = (windowId: string): boolean => {
+  const normalized = windowId.trim().toLowerCase();
+  return (
+    normalized === 'argon:weekly'
+    || normalized === 'argon:5h'
+    || normalized === 'gemini-argon-5h'
+    || /^gemini-argon-.*-(weekly|5h)$/.test(normalized)
+  );
+};
+
+export const resolveSummaryWindowPeriod = (rawId: string, period?: string | null): string => {
+  const explicit = (period || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const lower = rawId.trim().toLowerCase();
+  if (lower.endsWith('weekly')) return 'weekly';
+  if (lower.endsWith('5h')) return '5h';
+  return '';
+};
+
+export const canonicalSummaryWindowKey = (rawId: string, period: string): string => {
+  const stripped = period && rawId.toLowerCase().endsWith(period)
+    ? rawId.slice(0, rawId.length - period.length).replace(/[:-]+$/, '')
+    : '';
+  const base = stripped || rawId;
+  const mapped =
+    base === '3p'
+      ? 'claude'
+      : base === 'gemini-carbon-wtu' || base === 'gemini-carbon'
+        ? 'carbon'
+        : base;
+  return period ? `${mapped}:${period}` : rawId;
 };

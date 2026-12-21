@@ -5,6 +5,7 @@
   const root = typeof window === "object" ? window : globalThis;
   const N = "[A-Za-z_$][\\w$]*";
   const fast = "globalThis.__cockpitNativeFast";
+  const blobPolicyBlocked = "blob-scripts-blocked-by-csp";
   const pattern = source => new RegExp(source, "g");
   const escape = value => value.replace(/\$/g, "\\$");
   function speedCandidates(reader, state) {
@@ -60,7 +61,8 @@
   }
 
   function speedQueue(source) {
-    const queued = one(source, pattern(String.raw`async\(\)=>\{if\("local"===(?<manager>${N})\.getHostId\(\)&&await ${N}\.isUsingCopilotInference\(\)\)return!1;let (?<account>${N})=await \k<manager>\.getAccount\(\{priority:"critical"\}\);return (?<native>\k<account>\.account\?\.type==="chatgpt"\|\|\k<account>\.account\?\.type==="amazonBedrock")(?=\}\)\},async writeServiceTier\()`), "speed-saved-request-contract", true);
+    // Current desktop builds pass the thread's model provider after the eligibility callback.
+    const queued = one(source, pattern(String.raw`async\(\)=>\{if\("local"===(?<manager>${N})\.getHostId\(\)&&await ${N}\.isUsingCopilotInference\(\)\)return!1;let (?<account>${N})=await \k<manager>\.getAccount\(\{priority:"critical"\}\);return (?<native>\k<account>\.account\?\.type==="chatgpt"\|\|\k<account>\.account\?\.type==="amazonBedrock")(?=\}(?:,\k<manager>\.getThreadModelProvider\(${N}\))?\)\},async writeServiceTier\()`), "speed-saved-request-contract", true);
     if (!queued) return null;
     const { manager, account, native } = queued.groups;
     source = edit(source, queued, queued[0].replace(native, () => `(${native}||${fast}.allow(${manager}.getHostId(),${account}.account?.type))`));
@@ -79,6 +81,16 @@
       && (state.apiKeyAuthVerified === true || state.apiService === true);
   }
 
+  function allowsBlobScripts(document) {
+    const policies = document.querySelectorAll('meta[http-equiv="Content-Security-Policy" i]');
+    return Array.from(policies).every(meta => {
+      const directives = meta.content.toLowerCase().split(';').map(value => value.trim().split(/\s+/));
+      const find = name => directives.find(([directive]) => directive === name);
+      const script = find('script-src-elem') ?? find('script-src') ?? find('default-src');
+      return !script || script.includes('blob:');
+    });
+  }
+
   async function verifyRequestedDocument() {
     const state = root.__cockpitEnhancements;
     const wantSpeed = state?.nativeFast === true;
@@ -86,7 +98,10 @@
     if (!wantSpeed && !wantPredictions) return { ok: false, reason: "disabled" };
     const entries = [...(root.document?.scripts ?? [])].map(script => script.src)
       .filter(url => /^app:\/\/-\/assets\/\d+\.[a-f0-9]+\.js$/.test(url));
-    if (!entries.length || entries.length > 8) return { ok: false, reason: "unsupported-entry" };
+    // Only the live adapter can handle a split entry without reading all scripts.
+    const live = wantPredictions && state.apiKeyAuthVerified && !state.apiService
+      && root.__cockpitLivePredictions?.runtimeEntry(entries);
+    if (!entries.length || (entries.length > 8 && !live)) return { ok: false, reason: "unsupported-entry" };
     const read = async url => {
       const response = await root.fetch(url, { signal: AbortSignal.timeout(6000) });
       if (!response.ok) throw Error("asset-unavailable");
@@ -95,6 +110,14 @@
       return source;
     };
     try {
+      if (!allowsBlobScripts(root.document)) {
+        if (live && state.nativePredictionPatchState !== "active")
+          return await root.__cockpitLivePredictions.install(entries);
+        if (wantPredictions) return state.nativePredictionPatchState === "active"
+          ? { ok: true } : { ok: false, reason: state.nativePredictionPatchReason || "prediction-preload-required" };
+        return { ok: false, reason: blobPolicyBlocked };
+      }
+      if (entries.length > 8) return { ok: false, reason: "unsupported-entry" };
       const roots = new Map(await Promise.all(entries.map(async url => [url, await read(url)])));
       const html = entries.map(url => '<script src="' + url + '"></script>').join("");
       const rspack = root.__cockpitPredictionRspack;
@@ -142,7 +165,54 @@
       () => `${requested}&&${fast}.includeUltra(${native},${host},${auth},${custom},${team})`));
   }
 
-  function preload(html, read) {
+  function preloadSameOrigin(reader, state, publish, load) {
+    const runtime = root.__cockpitNativePredictions;
+    const owner = state.owner;
+    const current = () => root.__cockpitEnhancements?.owner === owner && wantsPredictions(root.__cockpitEnhancements);
+    const finish = (patchState, reason) => {
+      if (!current()) return;
+      const config = root.__cockpitEnhancements;
+      const features = [config.nativeFast, config.quotaCompat, config.apiKeyAuthVerified, config.apiService]
+        .map(value => value === true ? "1" : "0").join("") + "1";
+      Object.assign(config, {
+        nativePatchState: patchState === "pending" ? "preloading" : patchState,
+        nativePatchMode: "rspack-predictions",
+        nativePatchReason: reason,
+        nativePatchFeatures: features,
+        nativePatchRequestedFeatures: features,
+        nativePredictionPatchState: patchState,
+        nativePredictionPatchReason: reason,
+      });
+    };
+    try {
+      if (!publish) throw Error("prediction-preload-required");
+      const modules = root.__cockpitPredictionRspack.prepareSameOrigin(reader, state.rspackSpeedAssets);
+      // The native imports resolve to the original URLs and reuse their ESM
+      // cache. Warm every route so settings still work after the bounded CDP worker exits.
+      publish(modules);
+      root.__cockpitNativeInstallStarted = true;
+      finish("pending", "prediction-preloading");
+      runtime.setReady(true);
+      Promise.all(modules.map(({ url }) => load(url))).then(imports => {
+        if (!current()) return;
+        if (!imports.every(module => module.__cockpitPredictionChunk === true))
+          throw Error("prediction-chunk-response-missed");
+        finish("active", "rspack-predictions-installed");
+      }).catch(error => {
+        if (!current()) return;
+        root.__cockpitNativeInstallStarted = false;
+        runtime.setReady(false);
+        finish("unsupported", error.message === "prediction-chunk-response-missed" ? error.message : "prediction-module-load-failed");
+      });
+      root.addEventListener("pagehide", () => runtime.runtime.dispose(), { once: true });
+      return { ok: true, reason: "prediction-preloading" };
+    } catch (error) {
+      finish("unsupported", error.message);
+      return { ok: false, reason: error.message };
+    }
+  }
+
+  function preload(html, read, publish, load = url => import(url)) {
     const state = root.__cockpitEnhancements;
     const rspack = root.__cockpitPredictionRspack;
     const reader = rspack.chunkReader(html, read);
@@ -155,9 +225,15 @@
     readChunk.has = reader.has;
     const wantSpeed = state?.nativeFast === true;
     const wantPredictions = wantsPredictions(state);
+    const blobAllowed = allowsBlobScripts(new root.DOMParser().parseFromString(html, 'text/html'));
+    if (!blobAllowed && wantPredictions) {
+      const predictions = preloadSameOrigin(reader, state, publish, load);
+      return { ...predictions, mode: "rspack", predictions };
+    }
     const modules = new Map();
     const prepare = (enabled, build) => {
       if (!enabled) return { ok: false, reason: "disabled" };
+      if (!blobAllowed) return { ok: false, reason: blobPolicyBlocked };
       try {
         const batch = build();
         for (const module of batch) modules.set(module.url, module);

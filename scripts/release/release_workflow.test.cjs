@@ -27,17 +27,21 @@ function shellScripts(job) {
     .map((match) => match[1].replace(/^          /gm, "").replace(/\r/g, ""));
 }
 
-test("release remains draft until all assets, manifests, and checksums are ready", () => {
-  const prepare = jobBody("prepare-release", "build-windows");
+test("first publication is independent of slower builds but finalization waits for every platform", () => {
+  const prepare = jobBody("prepare-release", "publish-first");
+  const first = jobBody("publish-first", "prepare-macos");
   const finalize = jobBody("finalize-legacy-latest", "publish-release");
-  const publish = jobBody("publish-release", "update-homebrew-cask");
-
   assert.match(prepare, /gh release create "\$\{TAG\}" --draft/);
-  assert.doesNotMatch(prepare, /--draft=false/);
-  assert.doesNotMatch(finalize, /--draft=false/);
-  assert.match(publish, /needs:[\s\S]*finalize-legacy-latest/);
-  assert.match(publish, /!cancelled\(\)[\s\S]*needs\.finalize-legacy-latest\.result == 'success'/);
-  assert.match(publish, /gh release edit "\$\{TAG\}" --draft=false --prerelease=false --latest/);
+  assert.match(prepare, /staged_release\.cjs prepare/);
+  assert.match(prepare, /previous-updaters\//);
+  assert.match(first, /needs: prepare-release/);
+  assert.match(first, /staged_release\.cjs publish/);
+  assert.doesNotMatch(first, /needs:.*build-/);
+  for (const name of ["publish-first", "build-windows", "build-macos-aarch64", "build-macos-x86_64",
+    "build-macos-universal", "build-linux", "build-linux-cli"]) {
+    assert.ok(finalize.includes("      - " + name));
+  }
+  assert.doesNotMatch(workflow, /--draft=false/);
 });
 
 test("public updater verification and Homebrew run only after publication", () => {
@@ -59,7 +63,7 @@ test("main packages previews without invoking the signed release path", () => {
   assert.doesNotMatch(preview, /TAURI_SIGNING_PRIVATE_KEY|gh release/);
 });
 
-test("every release upload uses the draft-safe retry helper", () => {
+test("every release upload uses the staged release ID and retry helper", () => {
   assert.doesNotMatch(workflow, /gh release upload/);
   for (const [job, next] of [
     ["build-windows", "build-macos-aarch64"],
@@ -73,6 +77,7 @@ test("every release upload uses the draft-safe retry helper", () => {
     const body = jobBody(job, next);
     assert.match(body, /actions\/checkout@v4/);
     assert.match(body, /actions\/setup-node@v4/);
+    assert.match(body, /STAGED_RELEASE_ID: .*needs.prepare-release.outputs.release_id/);
     assert.match(body, /node scripts\/release\/upload_release_assets\.cjs/);
   }
 });
@@ -224,72 +229,69 @@ test("finalizes from one download, checksums the freshly generated manifest and 
   assert.doesNotMatch(missing.stdout, /UPLOAD/);
 });
 
-function runPublishJob(overrides = {}) {
+test("retrying the final public check verifies legacy and all updater targets without republishing", () => {
   const scripts = shellScripts(jobBody("publish-release", "update-homebrew-cask"));
-  assert.equal(scripts.length, 2, "expected publication and verification shell steps");
-  const result = spawnSync(bash, ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", `
-    gh() {
-      case "$1 $2" in
-        "release view") printf '%s\\n' "$TEST_DRAFT"; return "$TEST_VIEW_STATUS" ;;
-        "release edit") echo "EDIT $*"; return "$TEST_EDIT_STATUS" ;;
-        *) echo "Unexpected gh command: $*" >&2; return 99 ;;
-      esac
-    }
-    node() { echo "VERIFY $*"; return "$TEST_VERIFY_STATUS"; }
-    ${scripts.join("\n")}
+  assert.equal(scripts.length, 1);
+  assert.match(scripts[0], /verify_published_updater_manifests\.cjs/);
+  assert.match(scripts[0], /--legacy/);
+  assert.doesNotMatch(scripts[0], /gh release edit/);
+  for (const target of Object.keys(require("./build_target_latest_json.cjs").TARGET_SPECS)) {
+    assert.ok(scripts[0].includes(target));
+  }
+  const verify = (buildMacos) => spawnSync(bash, ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", `
+    node() { echo "VERIFY $*"; }
+    ${scripts[0]}
   `], {
     encoding: "utf8",
     env: {
       ...process.env,
       VERSION: "1.2.3",
-      GITHUB_REPOSITORY: "example/cockpit-tools",
-      BUILD_MACOS: "true",
-      TEST_DRAFT: "true",
-      TEST_VIEW_STATUS: "0",
-      TEST_EDIT_STATUS: "0",
-      TEST_VERIFY_STATUS: "0",
-      ...overrides,
+      GITHUB_REPOSITORY: "example/codex-tools",
+      BUILD_MACOS: buildMacos,
     },
   });
-  assert.ifError(result.error);
-  return result;
-}
-
-test("failed public verification can be retried without republishing the release", () => {
-  const first = runPublishJob({ TEST_VERIFY_STATUS: "1" });
-  assert.equal(first.status, 1, first.stderr);
-  assert.match(first.stdout, /EDIT release edit v1\.2\.3 --draft=false --prerelease=false --latest/);
-  assert.match(first.stdout, /VERIFY scripts\/release\/verify_published_updater_manifests\.cjs/);
-
-  const retry = runPublishJob({ TEST_DRAFT: "false" });
-  assert.equal(retry.status, 0, retry.stderr);
-  assert.doesNotMatch(retry.stdout, /EDIT /);
-  assert.match(retry.stdout, /VERIFY scripts\/release\/verify_published_updater_manifests\.cjs --version 1\.2\.3 --repo example\/cockpit-tools/);
-  assert.match(retry.stdout, /--legacy/);
+  const withoutMac = verify("false");
+  assert.equal(withoutMac.status, 0, withoutMac.stderr);
+  assert.match(withoutMac.stdout, /--targets windows-x86_64-msi,.*linux-aarch64-rpm/);
+  assert.doesNotMatch(withoutMac.stdout, /darwin/);
+  const withMac = verify("true");
+  assert.equal(withMac.status, 0, withMac.stderr);
+  assert.match(withMac.stdout, /darwin-aarch64-app,darwin-x86_64-app/);
 });
 
-test("verification failure still fails a retry of an already public release", () => {
-  const result = runPublishJob({ TEST_DRAFT: "false", TEST_VERIFY_STATUS: "1" });
-  assert.equal(result.status, 1, result.stderr);
-  assert.doesNotMatch(result.stdout, /EDIT /);
-  assert.match(result.stdout, /VERIFY /);
+test("Linux AppImage builds exclude host-graphics libwayland libraries", () => {
+  const linux = jobBody("build-linux", "build-linux-cli");
+  assert.match(linux, /LINUXDEPLOY_EXCLUDED_LIBRARIES: libwayland-\*/);
+  assert.match(linux, /npx tauri build --ci --config src-tauri\/tauri\.prebuilt-frontend\.conf\.json/);
+
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+  );
+  const cliVersion = packageJson.devDependencies["@tauri-apps/cli"];
+  const [major, minor] = String(cliVersion).replace(/^\^/, "").split(".").map(Number);
+  assert.ok(
+    major > 2 || (major === 2 && minor >= 12),
+    `@tauri-apps/cli ${cliVersion} is too old to honor LINUXDEPLOY_EXCLUDED_LIBRARIES`,
+  );
 });
 
-test("publishes and verifies Windows and Linux manifests without Apple credentials", () => {
-  const result = runPublishJob({ BUILD_MACOS: "false" });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /--targets windows-x86_64-msi,.*linux-aarch64-rpm/);
-  assert.doesNotMatch(result.stdout, /darwin/);
-});
-
-test("release lookup and publication failures stop before public verification", () => {
-  for (const overrides of [
-    { TEST_VIEW_STATUS: "1" },
-    { TEST_EDIT_STATUS: "1" },
-    { TEST_DRAFT: "null" },
+test('local macOS inputs are checked before Apple credentials; normal builds retain the remote path', () => {
+  const prepare = jobBody('prepare-macos', 'prepare-frontend');
+  assert.match(prepare, /mac_draft: .*steps.mac_transfer.outputs.mac_draft/);
+  assert.match(prepare, /id: mac_transfer\s+if: github.event_name == 'push'/);
+  for (const [job, next, arch] of [
+    ['build-macos-aarch64', 'build-macos-x86_64', 'aarch64'],
+    ['build-macos-x86_64', 'build-macos-universal', 'x86_64'],
   ]) {
-    const result = runPublishJob(overrides);
-    assert.equal(result.status, 1, result.stderr);
-    assert.doesNotMatch(result.stdout, /VERIFY /);
+    const body = jobBody(job, next);
+    assert.match(body, /MAC_DRAFT: .*needs.prepare-macos.outputs.mac_draft/);
+    assert.match(body, /if: env.MAC_DRAFT == ''\s+uses: .*macos-release-cache/);
+    const verify = body.indexOf('macos-transfer.cjs receive ' + arch + '-apple-darwin');
+    assert.ok(verify > 0 && verify < body.indexOf('APPLE_CERTIFICATE:'));
+    assert.match(body, /if \[\[ -n "\$MAC_DRAFT" \]\]; then\s+COCKPIT_PREBUILT_MAC_CLI=1 node scripts\/tauri.cjs bundle .*\s+else\s+node scripts\/tauri.cjs build /);
   }
+  assert.doesNotMatch(jobBody('build-windows', 'build-macos-aarch64'), /MAC_DRAFT/);
+  assert.doesNotMatch(jobBody('build-linux', 'finalize-legacy-latest'), /MAC_DRAFT/);
+  assert.match(jobBody('cleanup-macos', 'update-homebrew-cask'), /needs: \[prepare-macos, publish-release\][\s\S]+macos-transfer\.cjs cleanup/);
+  assert.doesNotMatch(jobBody('update-homebrew-cask'), /needs:.*cleanup-macos/);
 });

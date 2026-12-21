@@ -1,24 +1,27 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 /**
  * Enter-to-confirm for secondary confirmation dialogs.
  *
  * Uses a LIFO stack so only the topmost open confirm receives Enter when dialogs nest.
- * Ignores IME composition, modifier combos, textarea/select/contenteditable input.
+ * Ignores IME composition, modifier combos, textarea/select/contenteditable input,
+ * and controls with their own Enter action inside the current confirmation.
  */
 
 type EnterConfirmEntry = {
   id: number;
   run: () => void;
+  dialog?: RefObject<HTMLElement | null>;
+  requireFocusWithinDialog: boolean;
 };
 
 const enterConfirmStack: EnterConfirmEntry[] = [];
 let nextEnterConfirmId = 1;
 let globalListenerAttached = false;
 
-function shouldIgnoreEnterTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
+export function shouldIgnoreEnterTarget(target: EventTarget | null, dialog?: HTMLElement | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
 
   const tag = target.tagName;
   if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
@@ -28,7 +31,11 @@ function shouldIgnoreEnterTarget(target: EventTarget | null): boolean {
     return true;
   }
 
-  return false;
+  if (!dialog) return false;
+  const control = target.closest(
+    'button, a[href], summary, input[type="button"], input[type="submit"], input[type="reset"], [role="button"], [role="link"]',
+  );
+  return control !== null && dialog.contains(control);
 }
 
 function handleGlobalEnterKeyDown(event: KeyboardEvent) {
@@ -36,10 +43,11 @@ function handleGlobalEnterKeyDown(event: KeyboardEvent) {
   if (event.defaultPrevented) return;
   if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.isComposing || event.keyCode === 229) return;
-  if (shouldIgnoreEnterTarget(event.target)) return;
-
   const top = enterConfirmStack[enterConfirmStack.length - 1];
   if (!top) return;
+  const dialog = top.dialog?.current;
+  if (top.requireFocusWithinDialog && !(event.target instanceof Element && dialog?.contains(event.target))) return;
+  if (shouldIgnoreEnterTarget(event.target, dialog)) return;
 
   event.preventDefault();
   event.stopImmediatePropagation();
@@ -61,6 +69,10 @@ function teardownGlobalListenerIfIdle() {
 export type UseEnterConfirmOptions = {
   /** Extra gate; when false the confirm is not registered even if isOpen is true. */
   enabled?: boolean;
+  /** The active dialog whose focused controls can handle Enter themselves. */
+  dialog?: RefObject<HTMLElement | null>;
+  /** Let Enter outside this dialog reach the focused element or a higher dialog. */
+  requireFocusWithinDialog?: boolean;
 };
 
 /**
@@ -74,12 +86,16 @@ export function useEnterConfirm(
   const onConfirmRef = useRef(onConfirm);
   onConfirmRef.current = onConfirm;
   const enabled = options?.enabled !== false;
+  const dialog = options?.dialog;
+  const requireFocusWithinDialog = options?.requireFocusWithinDialog === true;
 
   useEffect(() => {
     if (!isOpen || !enabled) return;
 
     const entry: EnterConfirmEntry = {
       id: nextEnterConfirmId++,
+      dialog,
+      requireFocusWithinDialog,
       run: () => {
         onConfirmRef.current();
       },
@@ -94,5 +110,5 @@ export function useEnterConfirm(
       }
       teardownGlobalListenerIfIdle();
     };
-  }, [isOpen, enabled]);
+  }, [isOpen, enabled, dialog, requireFocusWithinDialog]);
 }

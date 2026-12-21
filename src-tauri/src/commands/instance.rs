@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use std::path::Path;
 
 use crate::models::{DefaultInstanceSettings, InstanceProfileView};
-use crate::modules;
+use crate::modules::{self, process::AntigravityRestartClient};
 
 const DEFAULT_INSTANCE_ID: &str = "__default__";
 
@@ -164,22 +164,6 @@ pub async fn update_instance(
         });
     }
 
-    let wants_bind = bind_account_id
-        .as_ref()
-        .and_then(|next| next.as_ref())
-        .is_some();
-    if wants_bind {
-        let store = modules::instance::load_instance_store()?;
-        if let Some(target) = store.instances.iter().find(|item| item.id == instance_id) {
-            if !is_profile_initialized(&target.user_data_dir) {
-                return Err(
-                    "INSTANCE_NOT_INITIALIZED:请先启动一次实例创建数据后，再进行账号绑定"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
     let instance = modules::instance::update_instance(modules::instance::UpdateInstanceParams {
         working_dir: None,
         instance_id,
@@ -213,16 +197,30 @@ pub(crate) mod initialization;
 
 #[tauri::command]
 pub async fn start_instance(instance_id: String) -> Result<InstanceProfileView, String> {
-    modules::process::ensure_antigravity_launch_path_configured()?;
+    super::system::antigravity_client_version::ide().await?;
+    let shared_switch_permit = std::sync::Arc::new(
+        modules::account::try_begin_antigravity_switch(&modules::account::ANTIGRAVITY_SWITCH_GATE)?
+    );
 
     if instance_id == DEFAULT_INSTANCE_ID {
-        let default_dir = modules::instance::get_default_user_data_dir()?;
+        let default_dir = modules::antigravity_paths::ide_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::instance::load_default_settings()?;
         let default_bind_account_id = resolve_default_account_id(&default_settings);
-        if default_bind_account_id.is_some() && !super::system::antigravity_ide_uses_shared_credentials() {
-            modules::instance::require_ide_switch_database(&default_dir, None)?;
-        }
+        let launch_proxy = match default_bind_account_id.as_deref() {
+            Some(id) => modules::antigravity_proxy::launch_proxy(id).await?,
+            None => modules::antigravity_proxy::LaunchProxy::Follow,
+        };
+        let prepared = match default_bind_account_id.as_deref() {
+            Some(id) => Some(modules::account::prepare_antigravity_switch(id).await?),
+            None => None,
+        };
+        let extra_args = modules::process::antigravity_restart_args(
+            AntigravityRestartClient::Ide,
+            default_dir_str.clone(),
+            modules::process::parse_extra_args(&default_settings.extra_args),
+        )
+        .await;
         if let Some(pid) =
             modules::process::resolve_antigravity_pid(default_settings.last_pid, None)
         {
@@ -235,11 +233,15 @@ pub async fn start_instance(instance_id: String) -> Result<InstanceProfileView, 
             modules::process::AntigravityCloseMode::Restart,
         )?;
         let _ = modules::instance::update_default_pid(None)?;
-        if let Some(ref account_id) = default_bind_account_id {
-            inject_instance_account(default_dir.clone(), account_id).await?;
+        if let Some(account) = prepared {
+            inject_instance_account(default_dir.clone(), account, shared_switch_permit.clone())
+                .await?;
         }
-        let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid = modules::process::start_antigravity_with_args("", &extra_args)?;
+        let pid = modules::process::start_antigravity_with_args_proxy(
+            "",
+            &extra_args,
+            &launch_proxy,
+        )?;
         let _ = modules::instance::update_default_pid(Some(pid))?;
         let running = modules::process::is_pid_running(pid);
         return Ok(InstanceProfileView {
@@ -265,11 +267,20 @@ pub async fn start_instance(instance_id: String) -> Result<InstanceProfileView, 
         .into_iter()
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
-    if instance.bind_account_id.is_some() && !super::system::antigravity_ide_uses_shared_credentials() {
-        let default_dir = modules::instance::get_default_user_data_dir()?;
-        modules::instance::require_ide_switch_database(Path::new(&instance.user_data_dir), Some(&default_dir))?;
-    }
-
+    let launch_proxy = match instance.bind_account_id.as_deref() {
+        Some(id) => modules::antigravity_proxy::launch_proxy(id).await?,
+        None => modules::antigravity_proxy::LaunchProxy::Follow,
+    };
+    let prepared = match instance.bind_account_id.as_deref() {
+        Some(id) => Some(modules::account::prepare_antigravity_switch(id).await?),
+        None => None,
+    };
+    let extra_args = modules::process::antigravity_restart_args(
+        AntigravityRestartClient::Ide,
+        instance.user_data_dir.clone(),
+        modules::process::parse_extra_args(&instance.extra_args),
+    )
+    .await;
     if let Some(pid) =
         modules::process::resolve_antigravity_pid(instance.last_pid, Some(&instance.user_data_dir))
     {
@@ -283,13 +294,20 @@ pub async fn start_instance(instance_id: String) -> Result<InstanceProfileView, 
     )?;
     let _ = modules::instance::update_instance_pid(&instance.id, None)?;
 
-    if let Some(ref account_id) = instance.bind_account_id {
-        inject_instance_account(std::path::PathBuf::from(&instance.user_data_dir), account_id)
-            .await?;
+    if let Some(account) = prepared {
+        inject_instance_account(
+            std::path::PathBuf::from(&instance.user_data_dir),
+            account,
+            shared_switch_permit.clone(),
+        )
+        .await?;
     }
 
-    let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid = modules::process::start_antigravity_with_args(&instance.user_data_dir, &extra_args)?;
+    let pid = modules::process::start_antigravity_with_args_proxy(
+        &instance.user_data_dir,
+        &extra_args,
+        &launch_proxy,
+    )?;
     let updated = modules::instance::update_instance_after_start(&instance.id, pid)?;
     let running = modules::process::is_pid_running(pid);
     let initialized = is_profile_initialized(&updated.user_data_dir);
@@ -302,15 +320,14 @@ pub async fn start_instance(instance_id: String) -> Result<InstanceProfileView, 
 
 async fn inject_instance_account(
     profile_dir: std::path::PathBuf,
-    account_id: &str,
+    account: crate::models::Account,
+    permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(), String> {
-    let account = modules::prepare_account_for_injection(account_id).await?;
     tokio::task::spawn_blocking(move || {
-        if super::system::antigravity_ide_uses_shared_credentials() {
+        let _permit = permit;
+        modules::antigravity_shared_switch::sync_ide_profile(Some(&profile_dir), &account, || {
             modules::antigravity_credential::write_antigravity_system_credential(&account)
-        } else {
-            modules::instance::inject_account_to_profile_with_account(&profile_dir, &account)
-        }
+        })
     })
     .await
     .map_err(|error| error.to_string())?

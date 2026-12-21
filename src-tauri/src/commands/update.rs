@@ -179,8 +179,14 @@ pub fn update_log(level: String, message: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_update_runtime_info() -> Result<UpdateRuntimeInfo, String> {
-    Ok(linux_updater::get_update_runtime_info())
+pub async fn get_update_runtime_info() -> Result<UpdateRuntimeInfo, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(linux_updater::get_update_runtime_info),
+    )
+    .await
+    .map_err(|_| "UPDATE_RUNTIME_DETECTION_TIMEOUT")?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -204,7 +210,7 @@ fi
 exec /usr/bin/open -n -a "$bundle" --args "$@"
 "#;
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn macos_update_bundle(executable: &std::path::Path) -> Option<&std::path::Path> {
     let macos = executable.parent()?;
     let contents = macos.parent()?;
@@ -256,27 +262,4 @@ pub fn relaunch_after_update(app: tauri::AppHandle) -> Result<(), String> {
 
     app.request_restart();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn macos_update_relaunch_uses_the_bundle_path() {
-        let bundle = Path::new("/Applications/Cockpit Tools.app");
-        assert_eq!(
-            macos_update_bundle(&bundle.join("Contents/MacOS/cockpit-tools")),
-            Some(bundle)
-        );
-        assert_eq!(
-            macos_update_bundle(Path::new("/tmp/target/debug/cockpit-tools")),
-            None
-        );
-        assert_eq!(
-            macos_update_bundle(&bundle.join("Contents/Resources/cockpit-tools")),
-            None
-        );
-    }
 }

@@ -18,8 +18,9 @@ import {
   AccountTransferImportResult,
   buildAccountTransferBundle,
   importAllAccountsFromTransferJson,
+  importAccountTransferPlatform,
 } from './accountTransferService';
-import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { ALL_PLATFORM_IDS, isAccountPlatform, isPlatformAvailable, PlatformId } from '../types/platform';
 import * as claudeService from './claudeService';
 import { getGroupSettings, GroupSettings, saveGroupSettings } from './groupService';
 import {
@@ -61,6 +62,7 @@ import {
 } from '../utils/currentAccountRefresh';
 import * as accountService from './accountService';
 import * as codexService from './codexService';
+import * as geminiService from './geminiDesktopService';
 import * as zedService from './zedService';
 import * as githubCopilotService from './githubCopilotService';
 import * as windsurfService from './windsurfService';
@@ -69,8 +71,10 @@ import * as cursorService from './cursorService';
 import * as grokService from './grokService';
 import * as codebuddyService from './codebuddyService';
 import * as codebuddyCnService from './codebuddyCnService';
+import * as qoderCnService from './qoderCnService';
 import * as qoderService from './qoderService';
 import * as zcodeService from './zcodeService';
+import * as t3codeService from './t3codeService';
 import * as traeService from './traeService';
 import * as workbuddyService from './workbuddyService';
 import * as workbuddyAiService from './workbuddyAiService';
@@ -93,6 +97,7 @@ const INSTANCE_PLATFORMS = [
   'codebuddy_cn',
   'qoder',
   'zcode',
+  't3code',
   'trae',
   'workbuddy',
   'minimaxcode',
@@ -306,6 +311,7 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   antigravity: async () => (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
   antigravity_ide: async () =>
     (await accountService.listAccounts()) as unknown as TransferAccountRecord[],
+  gemini_desktop: async () => (await geminiService.listGeminiDesktopAccounts()) as unknown as TransferAccountRecord[],
   codex: async () => (await codexService.listCodexAccounts()) as unknown as TransferAccountRecord[],
   codex_api_service: async () => [],
   claude_manager: listClaudeManagerTransferAccounts,
@@ -320,7 +326,10 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   codebuddy_cn: async () =>
     (await codebuddyCnService.listCodebuddyCnAccounts()) as unknown as TransferAccountRecord[],
   qoder: async () => (await qoderService.listQoderAccounts()) as unknown as TransferAccountRecord[],
+  qoder_cn: async () => (await qoderCnService.listQoderAccounts()) as unknown as TransferAccountRecord[],
   zcode: async () => (await zcodeService.listZcodeAccounts()) as unknown as TransferAccountRecord[],
+  t3code: async () => (await t3codeService.listT3codeAccounts()) as unknown as TransferAccountRecord[],
+  orca: async () => [],
   trae: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   trae_solo: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   trae_cn: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
@@ -329,31 +338,6 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   workbuddy: async () => (await workbuddyService.listWorkbuddyAccounts()) as unknown as TransferAccountRecord[],
   minimaxcode: async () =>
     (await minimaxCodeService.listMinimaxCodeAccounts()) as unknown as TransferAccountRecord[],
-};
-
-const LEGACY_IMPORTERS: Record<PlatformId, ((jsonContent: string) => Promise<unknown[]>) | undefined> = {
-  antigravity: accountService.importFromJson,
-  antigravity_ide: accountService.importFromJson,
-  codex: codexService.importCodexFromJson,
-  codex_api_service: undefined,
-  claude_manager: claudeService.importClaudeFromJson,
-  zed: zedService.importZedFromJson,
-  'github-copilot': githubCopilotService.importGitHubCopilotFromJson,
-  windsurf: windsurfService.importWindsurfFromJson,
-  kiro: kiroService.importKiroFromJson,
-  cursor: cursorService.importCursorFromJson,
-  grok: undefined,
-  codebuddy: codebuddyService.importCodebuddyFromJson,
-  codebuddy_cn: codebuddyCnService.importCodebuddyCnFromJson,
-  qoder: qoderService.importQoderFromJson,
-  zcode: zcodeService.importZcodeFromJson,
-  trae: traeService.importTraeFromJson,
-  trae_solo: traeService.importTraeFromJson,
-  trae_cn: traeService.importTraeFromJson,
-  trae_solo_cn: traeService.importTraeFromJson,
-  workbuddy: workbuddyService.importWorkbuddyFromJson,
-  workbuddy_ai: workbuddyAiService.importFromJson,
-  minimaxcode: minimaxCodeService.importMinimaxCodeFromJson,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -469,6 +453,17 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
     case 'antigravity':
       ref.email = normalizeString(account.email) ?? undefined;
       break;
+    case 'gemini_desktop':
+      ref.accountId = account.id;
+      if (typeof account.gaia_id === 'string' && account.gaia_id) ref.userId = account.gaia_id;
+      if (typeof account.email === 'string' && account.email) ref.email = account.email;
+      if (typeof account.source_antigravity_account_id === 'string' && account.source_antigravity_account_id) {
+        ref.uid = account.source_antigravity_account_id;
+      }
+      if (account.has_local_snapshot && typeof account.user_alias === 'string' && account.user_alias) {
+        ref.authId = account.user_alias;
+      }
+      break;
     case 'codex':
       ref.email = normalizeString(account.email) ?? undefined;
       ref.userId = normalizeString(account.user_id) ?? undefined;
@@ -504,6 +499,7 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
         normalizeString(account.user_id) ?? normalizeString(account.principal_id) ?? undefined;
       break;
     case 'qoder':
+    case 'qoder_cn':
     case 'trae':
     case 'trae_solo':
     case 'trae_cn':
@@ -512,6 +508,7 @@ function buildAccountRef(platform: PlatformId, account: TransferAccountRecord): 
       ref.userId = normalizeString(account.user_id) ?? undefined;
       break;
     case 'zcode':
+    case 't3code':
       ref.email = normalizeString(account.email) ?? undefined;
       ref.userId = normalizeString(account.user_id) ?? undefined;
       ref.loginProvider = normalizeString(account.provider) ?? undefined;
@@ -553,6 +550,15 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
     case 'antigravity':
       addStringScore(ref.email, account.email, 10);
       break;
+    case 'gemini_desktop':
+      if (ref.userId && account.gaia_id) return ref.userId === account.gaia_id ? 32 : 0;
+      if (ref.uid && account.source_antigravity_account_id) {
+        return ref.uid === account.source_antigravity_account_id ? 24 : 0;
+      }
+      if (ref.accountId === account.id) return 20;
+      if (ref.authId && account.has_local_snapshot && ref.authId === account.user_alias) return 16;
+      addStringScore(ref.email, account.email, 10);
+      break;
     case 'codex':
       addStringScore(ref.accountId, account.account_id, 24);
       addStringScore(ref.userId, account.user_id, 20);
@@ -586,6 +592,7 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
       addStringScore(ref.email, account.email, 10);
       break;
     case 'qoder':
+    case 'qoder_cn':
     case 'trae':
     case 'trae_solo':
     case 'trae_cn':
@@ -594,6 +601,7 @@ function scoreAccountRef(ref: DataTransferAccountRef, account: TransferAccountRe
       addStringScore(ref.email, account.email, 10);
       break;
     case 'zcode':
+    case 't3code':
       if (ref.loginProvider && !stringEquals(ref.loginProvider, account.provider)) return 0;
       if (ref.userId && !stringEquals(ref.userId, account.user_id)) return 0;
       if (ref.email && !stringEquals(ref.email, account.email)) return 0;
@@ -1062,7 +1070,7 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
     (async () => {
       const entries: Array<[string, ExportedAccountGroup[]]> = [];
       for (const platform of ALL_PLATFORM_IDS) {
-        if (platform === 'antigravity' || platform === 'antigravity_ide' || platform === 'codex' || platform === 'codex_api_service') {
+        if (platform === 'antigravity' || platform === 'antigravity_ide' || platform === 'codex' || !isAccountPlatform(platform)) {
           continue;
         }
         const groups = await getPlatformGroups(platform);
@@ -1238,6 +1246,7 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
 
   if (bundle.platform_account_groups) {
     for (const [platform, exportedGroups] of Object.entries(bundle.platform_account_groups)) {
+      if (platform === 'gemini_desktop' && !isPlatformAvailable(platform)) continue;
       if (!Array.isArray(exportedGroups)) continue;
       const restored = exportedGroups.map((group) => {
         const resolved = resolveAccountRefsToIds(group.accountRefs, registry);
@@ -1341,35 +1350,24 @@ async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<Dat
   };
 }
 
-function synthesizeAccountImportResult(
-  platform: PlatformId,
-  importedCount: number,
-): AccountTransferImportResult {
-  return {
-    imported_count: importedCount,
-    platform_success_count: importedCount > 0 ? 1 : 0,
-    platform_failed_count: importedCount > 0 ? 0 : 1,
-    platform_skipped_count: 0,
-    details: [
-      {
-        platform,
-        imported_count: importedCount,
-        skipped: false,
-      },
-    ],
-  };
-}
-
 function detectLegacyPlatform(value: unknown): PlatformId | null {
   const sample = firstLegacySample(value);
   if (!sample) return null;
 
   const id = normalizeString(sample.id);
+  if (id?.startsWith('claude_')) return 'claude_manager';
   if (id?.startsWith('codebuddy_cn_')) return 'codebuddy_cn';
   if (id?.startsWith('workbuddy_ai_')) return 'workbuddy_ai';
   if (id?.startsWith('workbuddy_')) return 'workbuddy';
   if (id?.startsWith('minimax_code_')) return 'minimaxcode';
   if (id?.startsWith('codebuddy_')) return 'codebuddy';
+  if (
+    id?.startsWith('t3code_') ||
+    'clerk_client_jwt' in sample ||
+    'clerk_session_token' in sample
+  ) {
+    return 't3code';
+  }
   if (
     id?.startsWith('zcode_') ||
     'zcode_jwt_token' in sample ||
@@ -1403,7 +1401,9 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
     return 'trae';
   }
   if ('auth_user_info_raw' in sample || 'auth_credit_usage_raw' in sample || 'credits_usage_percent' in sample) {
-    return 'qoder';
+    // CN 会话的 login_source 是 "qoder_cn"（旧版本写过 "qodercn"），否则两个平台的账号在下发时会撞在一起。
+    const loginSource = (sample.auth_user_info_raw as Record<string, unknown> | undefined)?.login_source;
+    return loginSource === 'qoder_cn' || loginSource === 'qodercn' ? 'qoder_cn' : 'qoder';
   }
   if ('zcode_jwt_token' in sample || ('quota_raw' in sample && 'provider' in sample)) {
     return 'zcode';
@@ -1438,13 +1438,15 @@ async function importLegacyAccountJson(
   platform: PlatformId,
   jsonContent: string,
 ): Promise<AccountTransferImportResult> {
-  const importer = LEGACY_IMPORTERS[platform];
-  if (!importer) {
-    throw new Error('unsupported_legacy_account_json');
-  }
-  const imported = await importer(jsonContent);
-  const importedCount = Array.isArray(imported) ? imported.length : 0;
-  return synthesizeAccountImportResult(platform, importedCount);
+  const detail = await importAccountTransferPlatform(platform, jsonContent);
+  const complete = detail.imported_count > 0 && !detail.error;
+  return {
+    imported_count: detail.imported_count,
+    platform_success_count: complete ? 1 : 0,
+    platform_failed_count: complete ? 0 : 1,
+    platform_skipped_count: 0,
+    details: [detail],
+  };
 }
 
 export function getDataTransferFileNameBase(selection: DataTransferSelection): string {
@@ -1457,7 +1459,10 @@ export function getDataTransferFileNameBase(selection: DataTransferSelection): s
   return 'cockpit_config_backup';
 }
 
-export async function exportDataTransferBundle(selection: DataTransferSelection): Promise<DataTransferBundle> {
+export async function exportDataTransferBundle(
+  selection: DataTransferSelection,
+  purpose: 'transfer' | 'backup' = 'transfer',
+): Promise<DataTransferBundle> {
   ensureSelection(selection);
   const bundle: DataTransferBundle = {
     schema: DATA_TRANSFER_SCHEMA,
@@ -1470,7 +1475,7 @@ export async function exportDataTransferBundle(selection: DataTransferSelection)
   };
 
   if (selection.includeAccounts) {
-    bundle.accounts = await buildAccountTransferBundle();
+    bundle.accounts = await buildAccountTransferBundle(purpose);
   }
 
   if (selection.includeConfig) {

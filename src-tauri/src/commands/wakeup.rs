@@ -2,6 +2,11 @@ use crate::modules;
 use tauri::AppHandle;
 
 #[tauri::command]
+pub fn wakeup_get_default_transport_mode() -> modules::wakeup::WakeupTransportMode {
+    modules::wakeup::resolve_wakeup_transport_mode(None)
+}
+
+#[tauri::command]
 pub async fn wakeup_ensure_runtime_ready(
     transport_mode: Option<modules::wakeup::WakeupTransportMode>,
 ) -> Result<Option<String>, String> {
@@ -99,6 +104,11 @@ pub async fn wakeup_run_enabled_tasks(
     let source = trigger_source.unwrap_or_else(|| "startup".to_string());
     let started = modules::wakeup_scheduler::run_enabled_tasks_now(&app, &source).await;
     Ok(started as u32)
+}
+
+#[tauri::command]
+pub fn wakeup_take_failure_alerts() -> Vec<modules::wakeup_failure_alerts::WakeupFailureAlert> {
+    modules::wakeup_failure_alerts::take_pending()
 }
 
 #[tauri::command]

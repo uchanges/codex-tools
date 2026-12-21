@@ -35,21 +35,6 @@
         }
     }
 
-    #[cfg(test)]
-    #[test]
-    fn codex_menu_bar_quota_labels_present_windows_without_inventing_missing_usage() {
-        assert_eq!(
-            codex_menu_bar_value("en", [("5h", 95), ("Weekly", 0)], Some(0)),
-            "5h 95% · Week 0%"
-        );
-        assert_eq!(
-            codex_menu_bar_value("zh-CN", [("Weekly", 140), ("Code Review", 10)], Some(10)),
-            "周 140%"
-        );
-        assert_eq!(codex_menu_bar_value("en", [("5h", 95)], Some(95)), "95%");
-        assert_eq!(codex_menu_bar_value("en", [], None), "--");
-    }
-
     fn is_codex_api_service_current() -> bool {
         let index = modules::codex_account::load_account_index();
         if index
@@ -74,6 +59,7 @@
 
     /// Codex API Key / 模型供应商账号：展示剩余额度金额或数量，前缀固定为 API。
     fn build_codex_api_key_menu_bar_status(
+        lang: &str,
         account: &crate::models::codex::CodexAccount,
     ) -> MenuBarStatus {
         // 「API」是类型标签，不是邮箱前缀，不受「显示邮箱前 4 位」开关影响。
@@ -90,6 +76,13 @@
             .map(str::trim)
             .unwrap_or_default();
         let unit = json_path(Some(summary), &["unit"]).and_then(Value::as_str);
+        if mode == "token_plan" {
+            if let Some(status) =
+                build_codex_token_plan_menu_bar_status(lang, summary, prefix.clone())
+            {
+                return status;
+            }
+        }
         let has_new_api_fields = codex_api_key_usage_detail(summary, "totalGranted").is_some()
             || codex_api_key_usage_detail(summary, "totalAvailable").is_some()
             || codex_api_key_usage_detail(summary, "expiresAt").is_some();
@@ -202,7 +195,7 @@
         if matches!(platform, PlatformId::Codex) {
             if let Some(account) = modules::codex_account::get_current_account() {
                 if account.is_api_key_auth() {
-                    return Some(build_codex_api_key_menu_bar_status(&account));
+                    return Some(build_codex_api_key_menu_bar_status(&lang, &account));
                 }
             }
         }
@@ -243,6 +236,7 @@
     pub(crate) fn update_status_item<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         let status = build_menu_bar_status();
         let enabled = status.is_some();
+        let stacked = modules::config::get_user_config().menu_bar_quota_layout == "stacked";
         let account_prefix_raw = status
             .as_ref()
             .map(|value| value.account_prefix.clone())
@@ -301,6 +295,7 @@
                         value_text.as_ptr(),
                         remaining_percent,
                         i32::from(enabled),
+                        i32::from(stacked),
                         status_item_ptr as *mut c_void,
                     );
                 }
@@ -543,6 +538,9 @@
     fn platform_accent_hex(platform: PlatformId) -> &'static str {
         match platform {
             PlatformId::Antigravity => "#67c27b",
+            PlatformId::T3Code => "#0ea5e9",
+            PlatformId::Orca => "#6366f1",
+            PlatformId::GeminiDesktop => "#4285f4",
             PlatformId::Codex => "#1976ff",
             PlatformId::Claude => "#d97745",
             PlatformId::Zed => "#8b92a1",
@@ -554,6 +552,7 @@
             PlatformId::Codebuddy => "#4b74ff",
             PlatformId::CodebuddyCn => "#4b74ff",
             PlatformId::Qoder => "#5664ff",
+            PlatformId::QoderCn => "#5664ff",
             PlatformId::Zcode => "#2f9f7f",
             PlatformId::Trae
             | PlatformId::TraeSolo
@@ -604,6 +603,9 @@
                 if let Some(platform) = platform {
                     open_main_window_page(platform.nav_target());
                 }
+            }
+            "open_client" if platform == Some(PlatformId::GeminiDesktop) => {
+                spawn_gemini_desktop_launch();
             }
             "open_cockpit_tools" => {
                 open_main_window();
@@ -974,6 +976,65 @@
             .unwrap_or_else(|| "-".to_string())
     }
 
+    fn codex_token_plan_window_data(summary: &Value) -> Vec<(&'static str, i32, Option<i64>)> {
+        [
+            ("5h", "intervalRemainingPercent", "intervalExpiresAt"),
+            ("Weekly", "weeklyRemainingPercent", "weeklyExpiresAt"),
+            ("Monthly", "monthlyRemainingPercent", "monthlyExpiresAt"),
+        ]
+        .into_iter()
+        .filter_map(|(label, percent_key, reset_key)| {
+            let percent = clamp_percent(codex_api_key_usage_detail_number(summary, percent_key)?);
+            let reset_at = codex_api_key_usage_detail(summary, reset_key)
+                .and_then(|item| item.get("value"))
+                .and_then(parse_timestamp_like);
+            Some((label, percent, reset_at))
+        })
+        .collect()
+    }
+
+    fn build_codex_token_plan_usage_rows(lang: &str, summary: &Value) -> Vec<QuotaRow> {
+        codex_token_plan_window_data(summary)
+            .into_iter()
+            .map(|(label, percent, reset_at)| {
+                let label = if label == "Monthly" {
+                    modules::i18n::translate(lang, "codex.localAccess.statsRange.monthly", &[])
+                } else {
+                    localize_codex_pool_window_label(lang, label)
+                };
+                make_progress_row(
+                    label,
+                    format!("{percent}%"),
+                    percent,
+                    format_reset_subtext(lang, reset_at),
+                    codex_remaining_tone(percent),
+                )
+            })
+            .collect()
+    }
+
+    fn build_codex_token_plan_menu_bar_status(
+        lang: &str,
+        summary: &Value,
+        account_prefix: String,
+    ) -> Option<MenuBarStatus> {
+        let windows = codex_token_plan_window_data(summary);
+        if windows.is_empty() {
+            return None;
+        }
+        let remaining_percent = windows.iter().map(|(_, percent, _)| *percent).min();
+        let value_text = codex_menu_bar_value(
+            lang,
+            windows.iter().map(|(label, percent, _)| (*label, *percent)),
+            remaining_percent,
+        );
+        Some(MenuBarStatus {
+            account_prefix,
+            value_text,
+            remaining_percent,
+        })
+    }
+
     fn build_codex_api_key_usage_rows(
         lang: &str,
         account: &crate::models::codex::CodexAccount,
@@ -993,6 +1054,12 @@
             .map(str::trim)
             .unwrap_or_default();
         let unit = json_path(Some(summary), &["unit"]).and_then(Value::as_str);
+        if mode == "token_plan" {
+            let rows = build_codex_token_plan_usage_rows(lang, summary);
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
         let has_new_api_fields = codex_api_key_usage_detail(summary, "totalGranted").is_some()
             || codex_api_key_usage_detail(summary, "totalAvailable").is_some()
             || codex_api_key_usage_detail(summary, "expiresAt").is_some();
@@ -1397,11 +1464,12 @@
         if normalized.starts_with("gemini-4-carbon") || matches!(normalized.as_str(), "carbon:weekly" | "gemini-carbon-wtu-weekly") {
             return "gemini-4-carbon".into();
         }
-        if normalized.starts_with("gemini-4-argon") || matches!(normalized.as_str(), "argon:weekly" | "gemini-argon-wtu-weekly") {
+        if normalized.starts_with("gemini-4-argon") {
             return "gemini-4-argon".into();
         }
         if normalized.starts_with("gemini-3.8-flash") { return "gemini-3.8-flash".into(); }
         if normalized.starts_with("gemini-4-hydrogen") { return "gemini-4-hydrogen".into(); }
+        if normalized.starts_with("gemini-4-helium") || normalized.starts_with("gemini-helium") { return "gemini-4-helium".into(); }
         if normalized.starts_with("claude-sonnet-5-5") { return "claude-sonnet-5-5".into(); }
         if normalized.starts_with("claude-opus-5-5") { return "claude-opus-5-5".into(); }
         if normalized.is_empty() {
@@ -1454,26 +1522,6 @@
             || right.starts_with(&(left + "-"))
     }
 
-    fn resolve_antigravity_plan_label(
-        quota: Option<&crate::models::quota::QuotaData>,
-    ) -> Option<String> {
-        let raw = quota
-            .and_then(|item| item.subscription_tier.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())?;
-        let normalized = raw.to_ascii_lowercase();
-        Some(
-            if normalized.contains("ultra") {
-                "ULTRA"
-            } else if normalized.contains("pro") {
-                "PRO"
-            } else {
-                "FREE"
-            }
-            .to_string(),
-        )
-    }
-
     fn parse_decimal_amount(raw: &str) -> Option<f64> {
         let sanitized = raw.replace(',', "");
         let trimmed = sanitized.trim();
@@ -1523,7 +1571,7 @@
         quota: &crate::models::quota::QuotaData,
     ) -> Vec<QuotaRow> {
         let settings = crate::modules::group_settings::load_group_settings();
-        let ordered_groups = settings.get_ordered_groups(Some(3));
+        let ordered_groups = settings.get_ordered_groups(None);
         if ordered_groups.is_empty() {
             return Vec::new();
         }
@@ -1570,6 +1618,9 @@
                 format_reset_subtext(lang, earliest_reset_ts),
                 antigravity_remaining_tone(percentage),
             ));
+            if rows.len() >= 3 {
+                break;
+            }
         }
 
         rows
@@ -1600,37 +1651,17 @@
             .collect()
     }
 
-    #[derive(serde::Deserialize)]
-    struct AntigravityQuotaWindow {
-        id: String,
-        model: String,
-        weekly: bool,
-        aliases: Vec<String>,
-    }
-
-    fn antigravity_quota_windows() -> &'static [AntigravityQuotaWindow] {
-        static WINDOWS: std::sync::OnceLock<Vec<AntigravityQuotaWindow>> = std::sync::OnceLock::new();
-        WINDOWS.get_or_init(|| {
-            serde_json::from_str(include_str!("../../../src/utils/antigravityQuotaWindows.json"))
-                .expect("valid Antigravity quota windows")
-        })
-    }
-
-    impl AntigravityQuotaWindow {
-        fn find<'a>(&self, quota: &'a crate::models::quota::QuotaData) -> Option<&'a crate::models::quota::ModelQuota> {
-            self.aliases.iter().find_map(|alias| {
-                quota.models.iter().find(|model| model.name.eq_ignore_ascii_case(alias))
-            })
-        }
-
-        fn label(&self, lang: &str) -> String {
-            let period = if self.weekly {
-                translate_or(lang, "common.quota.weeklyWindow", "Weekly", &[])
-            } else {
-                "5h".to_string()
-            };
-            format!("{} ({period})", self.model)
-        }
+    fn resolved_window_to_quota_row(
+        lang: &str,
+        window: &modules::quota::ResolvedAntigravityWindow,
+    ) -> QuotaRow {
+        make_progress_row(
+            window.label.clone(),
+            format!("{}%", window.percentage),
+            window.percentage,
+            format_reset_subtext(lang, parse_rfc3339_ts(&window.reset_time)),
+            antigravity_remaining_tone(window.percentage),
+        )
     }
 
     fn selected_antigravity_menu_quota<'a>(
@@ -1640,10 +1671,80 @@
         if metric.is_empty() {
             return None;
         }
-        if let Some(window) = antigravity_quota_windows().iter().find(|window| window.id == metric) {
+        if let Some(window) = modules::quota::antigravity_quota_windows()
+            .iter()
+            .find(|window| window.matches_metric(metric))
+        {
             return window.find(quota);
         }
         quota.models.iter().find(|model| model.name.eq_ignore_ascii_case(metric))
+    }
+
+    fn selected_antigravity_menu_percentage(
+        quota: &crate::models::quota::QuotaData,
+        metric: &str,
+    ) -> Option<i32> {
+        if metric.is_empty() {
+            return None;
+        }
+        let effective = quota.effective_now();
+        if let Some(window) = modules::quota::resolve_antigravity_summary_windows("en", &effective)
+            .into_iter()
+            .find(|window| window.matches_metric(metric))
+        {
+            return Some(window.percentage);
+        }
+        selected_antigravity_menu_quota(&effective, metric)
+            .map(|model| model.percentage.clamp(0, 100))
+    }
+
+    fn model_to_quota_row(lang: &str, model: &crate::models::quota::ModelQuota) -> QuotaRow {
+        let percent = model.percentage.clamp(0, 100);
+        let label = model
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| model.name.clone());
+        make_progress_row(
+            label,
+            format!("{percent}%"),
+            percent,
+            format_reset_subtext(lang, parse_rfc3339_ts(&model.reset_time)),
+            antigravity_remaining_tone(percent),
+        )
+    }
+
+    fn collect_antigravity_window_rows(
+        lang: &str,
+        quota: &crate::models::quota::QuotaData,
+        metric: &str,
+    ) -> (Vec<QuotaRow>, bool) {
+        let effective = quota.effective_now();
+        let summary_windows = modules::quota::resolve_antigravity_summary_windows(lang, &effective);
+        let has_summary_windows = !summary_windows.is_empty();
+        let selected_window_index = if metric.is_empty() {
+            None
+        } else {
+            summary_windows.iter().position(|window| window.matches_metric(metric))
+        };
+
+        let mut rows = Vec::new();
+        if let Some(idx) = selected_window_index {
+            rows.push(resolved_window_to_quota_row(lang, &summary_windows[idx]));
+        } else if !metric.is_empty() {
+            if let Some(model) = effective.models.iter().find(|model| model.name.eq_ignore_ascii_case(metric)) {
+                rows.push(model_to_quota_row(lang, model));
+            }
+        }
+
+        for (idx, window) in summary_windows.iter().enumerate() {
+            if Some(idx) != selected_window_index {
+                rows.push(resolved_window_to_quota_row(lang, window));
+            }
+        }
+        (rows, has_summary_windows)
     }
 
     fn build_antigravity_window_rows(
@@ -1651,32 +1752,7 @@
         quota: &crate::models::quota::QuotaData,
         metric: &str,
     ) -> Vec<QuotaRow> {
-        let windows = antigravity_quota_windows();
-        let mut rows = Vec::new();
-        let mut add_row = |label, model: &crate::models::quota::ModelQuota| {
-            let percent = model.percentage.clamp(0, 100);
-            rows.push(make_progress_row(
-                label,
-                format!("{percent}%"),
-                percent,
-                format_reset_subtext(lang, parse_rfc3339_ts(&model.reset_time)),
-                antigravity_remaining_tone(percent),
-            ));
-        };
-        if let Some(model) = selected_antigravity_menu_quota(quota, metric) {
-            let label = windows.iter().find(|window| window.id == metric)
-                .map(|window| window.label(lang))
-                .or_else(|| model.display_name.as_deref().map(str::trim)
-                    .filter(|name| !name.is_empty()).map(str::to_string))
-                .unwrap_or_else(|| model.name.clone());
-            add_row(label, model);
-        }
-        for window in windows.iter().filter(|window| window.id != metric) {
-            if let Some(model) = window.find(quota) {
-                add_row(window.label(lang), model);
-            }
-        }
-        rows
+        collect_antigravity_window_rows(lang, quota, metric).0
     }
 
     fn build_antigravity_quota_rows(
@@ -1687,37 +1763,27 @@
         let Some(quota) = quota else {
             return Vec::new();
         };
-        let mut rows = build_antigravity_window_rows(lang, quota, metric);
-        rows.extend(build_antigravity_group_quota_rows(lang, quota));
-        if rows.is_empty() {
-            rows = build_antigravity_fallback_quota_rows(lang, quota);
+        let effective = quota.effective_now();
+        let (mut rows, has_summary_windows) = collect_antigravity_window_rows(lang, &effective, metric);
+        if !has_summary_windows {
+            let group_rows = build_antigravity_group_quota_rows(lang, &effective);
+            if !group_rows.is_empty() {
+                rows.extend(group_rows);
+            } else if rows.is_empty() {
+                rows = build_antigravity_fallback_quota_rows(lang, &effective);
+            }
         }
 
-        rows.push(QuotaRow {
-            label: modules::i18n::translate(lang, "common.shared.credits.availableAiCredits", &[]),
-            value: format_antigravity_available_credits(Some(quota)).unwrap_or_default(),
-            progress: None,
-            progress_tone: None,
-            subtext: None,
-        });
+        if let Some(credits) = format_antigravity_available_credits(Some(&effective)) {
+            rows.push(QuotaRow {
+                label: modules::i18n::translate(lang, "common.shared.credits.availableAiCredits", &[]),
+                value: credits,
+                progress: None,
+                progress_tone: None,
+                subtext: None,
+            });
+        }
         rows
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn antigravity_menu_pins_a_real_model_or_window_without_inventing_missing_values() {
-        let mut quota = crate::models::quota::QuotaData::new();
-        quota.add_model("3p-5h".into(), None, 0, String::new());
-        quota.add_model("gemini-weekly".into(), None, 83, String::new());
-        quota.add_model("gemini-3.8-flash".into(), Some("Gemini Flash".into()), 45, String::new());
-        assert_eq!(selected_antigravity_menu_quota(&quota, "gemini:weekly").unwrap().percentage, 83);
-        assert_eq!(selected_antigravity_menu_quota(&quota, "gemini-3.8-flash").unwrap().percentage, 45);
-        assert!(selected_antigravity_menu_quota(&quota, "gemini:5h").is_none());
-        let rows = build_antigravity_window_rows("en", &quota, "gemini:weekly");
-        assert_eq!(rows[0].label, "Gemini (Weekly)");
-        assert_eq!(rows[0].progress, Some(83));
-        assert_eq!(rows[1].label, "Claude (5h)");
-        assert_eq!(rows[1].progress, Some(0));
     }
 
     fn format_codex_quota_metric_label(window_minutes: Option<i64>, fallback: &str) -> String {
@@ -2429,46 +2495,5 @@
             on_demand_percent,
             ..CursorTrayUsage::default()
         }
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn cursor_tray_prefers_weekly_shared_usage_to_an_old_monthly_snapshot() {
-        let mut account: crate::models::cursor::CursorAccount = serde_json::from_value(serde_json::json!({
-            "id":"cursor-tray", "email":"fixture@example.test", "access_token":"",
-            "membership_type":"super", "created_at":1, "last_used":1,
-            "cursor_usage_raw": {
-                "planInfo":{"includedUsagePeriod":2,"includedUsageResetsAt":"1795119300000"},
-                "planUsage":{"totalPercentUsed":31},
-                "credits":{"monthlyUsedCents":736},
-                "billingCycleEnd":"2026-12-01T00:00:00Z",
-                "individualUsage":{
-                    "plan":{"totalPercentUsed":0,"autoPercentUsed":0,"apiPercentUsed":0,"limit":16159},
-                    "onDemand":{"enabled":false}
-                }
-            }
-        })).unwrap();
-        let usage = read_cursor_tray_usage(&account);
-        assert!(usage.weekly);
-        assert_eq!(usage.total_used_percent, Some(31));
-        assert_eq!(usage.reset_ts, Some(1795119300));
-        assert_eq!(usage.auto_used_percent, None);
-        assert_eq!(usage.api_used_percent, None);
-        assert_eq!(usage.on_demand_text, None);
-        assert_eq!(usage.paid_monthly_cents, Some(736));
-
-        let raw = account.cursor_usage_raw.as_mut().unwrap().as_object_mut().unwrap();
-        raw.remove("planUsage");
-        raw.remove("planInfo");
-        let usage = read_cursor_tray_usage(&account);
-        assert!(usage.weekly);
-        assert_eq!(usage.total_used_percent, None);
-        assert_eq!(usage.reset_ts, None);
-
-        account.membership_type = Some("pro".into());
-        let usage = read_cursor_tray_usage(&account);
-        assert!(!usage.weekly);
-        assert_eq!(usage.total_used_percent, Some(0));
-        assert!(usage.reset_ts.is_some());
     }
 

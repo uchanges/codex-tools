@@ -1,3 +1,4 @@
+import { containsWithScrollbar } from '../../utils/scrollbarContainment';
 import {
   ChevronDown,
   GripVertical,
@@ -34,6 +35,7 @@ import {
 import { getCodexBaseCatalogSource, getCodexModelReasoningEfforts } from "../../services/codexService";
 import { CODEX_REASONING_EFFORT_ORDER, sortCodexReasoningEfforts, withSupportedReasoningEfforts } from "../../utils/codexModelConfig";
 import { dropdownLayer, dropdownPlacement, type DropdownPlacement } from "../../utils/dropdownPlacement";
+import { renderPlatformIcon } from "../../utils/platformMeta";
 import { useEscCloseTopmost } from "../../hooks/useEscClose";
 import { SingleSelectDropdown } from "../SingleSelectDropdown";
 import { CodexModelConfigTransferModal } from "./CodexModelConfigTransferModal";
@@ -44,6 +46,19 @@ export interface CodexExperimentalModelSource {
   label: string;
   kind: "subscription" | "api" | "missing";
   managed?: boolean;
+  platform?: "antigravity" | "workbuddy" | "codex";
+}
+
+function ModelSourceBadge({ source, className }: {
+  source: CodexExperimentalModelSource;
+  className: string;
+}) {
+  return (
+    <span className={className} data-kind={source.kind} title={source.label}>
+      {source.platform && renderPlatformIcon(source.platform, 14)}
+      <span className="codex-experimental-model-source-label">{source.label}</span>
+    </span>
+  );
 }
 
 export interface CodexAvailableChannel {
@@ -77,7 +92,14 @@ interface CodexExperimentalModelEditorProps {
   onModelAdded?: (addedModelId: string, discoveredRouteId?: string) => void;
 }
 
-const MODEL_ID_PATTERN = /^[A-Za-z0-9._:/-]+$/;
+const INVALID_MODEL_ID_CHARACTER = /[^A-Za-z0-9._:/@+-]/;
+function isValidModelId(modelId: string): boolean {
+  return modelId.length > 0
+    && modelId.length <= 128
+    && !INVALID_MODEL_ID_CHARACTER.test(modelId)
+    && !modelId.split("/").some((segment) => segment === "." || segment === "..");
+}
+
 const channelModelId = (namespace: string, model: string) => namespace ? `${namespace}/${model.trim()}` : model.trim();
 const CONTEXT_PRESETS = {
   preset_516k: { context_window: 516000, auto_compact_token_limit: 464400 },
@@ -295,8 +317,8 @@ export function validateCodexExperimentalModels(
   }
   const seen = new Set<string>();
   for (const model of models) {
-    const modelId = model.model_id.trim();
-    if (!modelId || modelId.length > 128 || !MODEL_ID_PATTERN.test(modelId)) {
+    const modelId = model.model_id;
+    if (!isValidModelId(modelId)) {
       return translate(
         "codex.experimentalModelCatalog.models.validation.modelId",
         "模型 ID 只能包含字母、数字、点、横线、下划线、斜杠和冒号。",
@@ -491,7 +513,7 @@ export function CodexExperimentalModelEditor({
     if (!addMenuOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (addMenuRef.current && !addMenuRef.current.contains(target)) {
+      if (addMenuRef.current && !containsWithScrollbar(addMenuRef.current, target)) {
         setAddMenuOpen(false);
       }
     };
@@ -503,7 +525,7 @@ export function CodexExperimentalModelEditor({
     if (!pickerOpen) return;
     const updateMenuPosition = (event?: Event) => {
       const target = event?.target;
-      if (event?.type === "scroll" && target instanceof Node && pickerMenuRef.current?.contains(target)) return;
+      if (event?.type === "scroll" && target instanceof Node && containsWithScrollbar(pickerMenuRef.current, target)) return;
       const trigger = pickerTriggerRef.current;
       if (!trigger) return;
       const layers: string[] = [];
@@ -518,7 +540,7 @@ export function CodexExperimentalModelEditor({
     };
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (pickerTriggerRef.current?.contains(target) || pickerMenuRef.current?.contains(target)) return;
+      if (containsWithScrollbar(pickerTriggerRef.current, target) || containsWithScrollbar(pickerMenuRef.current, target)) return;
       closePicker(false);
     };
     updateMenuPosition();
@@ -710,10 +732,10 @@ export function CodexExperimentalModelEditor({
       if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
     });
     return models.map((model) => {
-      const modelId = model.model_id.trim();
+      const modelId = model.model_id;
       return {
         modelId:
-          !modelId || modelId.length > 128 || !MODEL_ID_PATTERN.test(modelId)
+          !isValidModelId(modelId)
             ? t(
                 "codex.experimentalModelCatalog.models.validation.modelId",
                 "模型 ID 只能包含字母、数字、点、横线、下划线、斜杠和冒号。",
@@ -1115,7 +1137,7 @@ export function CodexExperimentalModelEditor({
                             ...current,
                             [channel.id]: {
                               source,
-                              models: Array.from(new Map(ids.filter((id) => MODEL_ID_PATTERN.test(id) && channelModelId(channel.namespace, id).length <= 128)
+                              models: Array.from(new Map(ids.filter((id) => isValidModelId(id) && isValidModelId(channelModelId(channel.namespace, id)))
                                 .map((id) => [id.toLowerCase(), id])).values()),
                             },
                           }))}
@@ -1285,19 +1307,10 @@ export function CodexExperimentalModelEditor({
                   <span className="codex-experimental-model-editor__field-label">
                     {t("codex.experimentalModelCatalog.models.source")}
                   </span>
-                  {source ? (
-                    <span
-                      className="codex-experimental-model-editor__source-badge"
-                      data-kind={source.kind}
-                      title={source.label}
-                    >
-                      {source.label}
-                    </span>
-                  ) : (
-                    <span className="codex-experimental-model-editor__source-badge" data-kind="subscription">
-                      {t("accounts.columns.subscription")}
-                    </span>
-                  )}
+                  {source && <ModelSourceBadge
+                    className="codex-experimental-model-editor__source-badge"
+                    source={source}
+                  />}
                 </div>
               )}
               <div
@@ -1700,14 +1713,8 @@ export function CodexExperimentalModelEditor({
                 <span className="codex-experimental-model-summary__name">
                   {model.display_name || model.model_id}
                 </span>
-                {showModelSource && (
-                  <span
-                    className="codex-experimental-model-summary__source"
-                    data-kind={source?.kind ?? "subscription"}
-                    title={source?.label ?? t("accounts.columns.subscription")}
-                  >
-                    {source?.label ?? t("accounts.columns.subscription")}
-                  </span>
+                {source && (
+                  <ModelSourceBadge className="codex-experimental-model-summary__source" source={source} />
                 )}
                 <span className="codex-experimental-model-summary__reasoning">
                   {model.reasoning_efforts?.length

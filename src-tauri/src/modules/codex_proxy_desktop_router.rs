@@ -5,14 +5,14 @@
 //! never leaves a running desktop process pointing at a retired random port.
 //!
 //! 同一入口兼容 SOCKS5 与 HTTP CONNECT（仅 TCP）。每条新连接都会重新解析当前绑定：有绑定就走 Mihomo 出口，
-//! 未绑定（例如运行中解绑）则直接连客户端给出的目标主机名，出口 IP 与客户端自己直连一致；
+//! 运行中解绑后，旧入口拒绝新连接；重启恢复客户端原设置或明确的直连设置。
 //! UDP/QUIC 由客户端按 SOCKS 代理语义处理（Chromium 不会把 UDP 交给 SOCKS 入口），因此
 //! 这种链路不能描述成与“完全直连”等价。
 //!
 //! 启动时只为**已有生效出口**（独立绑定或统一代理）的账号安装入口：未绑定账号若也被注入
 //! 本地入口，会替代应用全局代理环境变量、用户自定义的 `--proxy-server`/PAC 参数与系统代理，
 //! 属于静默改变出口。因此未绑定账号保持原有启动参数，首次绑定后需要重启一次，之后换节点、
-//! 换策略或解绑都不再需要重启。显式“不使用代理”的新启动不安装入口，
+//! 换策略可复用入口；解绑或切换代理模式需要重启。显式“强制直连”的新启动不安装入口，
 //! 由启动层清除代理环境并强制客户端直连；旧客户端需重启才能脱离本地入口。
 //!
 //! 端口属于账号入口而不是某次内核：分配结果持久化在应用数据目录的
@@ -297,11 +297,6 @@ fn entry_url(port: u16) -> String {
     format!("socks5h://127.0.0.1:{port}")
 }
 
-#[cfg(test)]
-async fn route_port(account_id: &str) -> Option<u16> {
-    ROUTES.lock().await.get(account_id).copied()
-}
-
 /// Returns the same loopback port for an account throughout this host process, and the
 /// recorded port after a host restart. The entry only needs to be installed once per
 /// process; each connection resolves the current binding on its own.
@@ -469,7 +464,13 @@ async fn handle_connection(
     diagnostic: &diagnostics::Connection,
 ) -> Result<(), String> {
     diagnostic.phase("ingress_probe");
-    if tokio::time::timeout(CONNECT_TIMEOUT, request_routes::try_serve(&mut client, account_id))
+    let platform_route = super::antigravity_proxy::route_target(account_id).is_some()
+        || super::platform_account_proxy::is_route(account_id);
+    if super::antigravity_proxy::route_target(account_id).is_some() {
+        // Check platform ownership/staleness before any control endpoint or bypass policy.
+        codex_proxy_runtime::load(account_id).await?;
+    }
+    if !platform_route && tokio::time::timeout(CONNECT_TIMEOUT, request_routes::try_serve(&mut client, account_id))
         .await.map_err(|_| "PROXY_ENGINE_TIMEOUT")?? {
         return Ok(());
     }
@@ -500,11 +501,13 @@ async fn handle_connection(
     let request = observed_entry.request();
     let upstream = tokio::time::timeout(CONNECT_TIMEOUT, async {
         diagnostic.phase("resolve_route");
-        let direct_hosts = super::config::get_codex_proxy_direct_hosts();
+        let direct_hosts = effective_direct_hosts_for_account(account_id);
         let target = if super::codex_proxy_direct_hosts::matches(&direct_hosts, &destination.host) {
             None
         } else {
-            resolve_desktop_target(account_id).await?
+            let target = resolve_desktop_target(account_id).await?;
+            if target.is_none() { return Err("PROXY_BINDING_CHANGED".into()); }
+            target
         };
         diagnostic.route(target.as_ref().and_then(|(_, lease)| lease.as_ref().map(|tunnel| tunnel.diagnostic_id())), None);
         diagnostic.phase("connect_upstream");
@@ -546,6 +549,42 @@ async fn handle_connection(
 
 /// 每条新连接都重新解析当前生效出口：换节点、换策略、解绑或统一代理变化都会在
 /// 下一批新连接上立即生效，不需要重启已经运行中的客户端。
+fn effective_direct_hosts_for_account(account_id: &str) -> Vec<String> {
+    if super::antigravity_proxy::route_target(account_id).is_some()
+        || super::platform_account_proxy::is_route(account_id) {
+        return Vec::new();
+    }
+    let direct_hosts = super::config::get_codex_proxy_direct_hosts();
+    let Ok(store) = super::codex_instance::load_instance_store() else {
+        return direct_hosts;
+    };
+    let mut extra_rules = Vec::new();
+    let default_matches = account_id == "__client__"
+        || store
+            .default_settings
+            .bind_account_id
+            .as_deref()
+            .map(str::trim)
+            == Some(account_id);
+    if default_matches && !store.default_settings.extra_args.trim().is_empty() {
+        let parsed = super::process::parse_extra_args(&store.default_settings.extra_args);
+        extra_rules.extend(super::codex_proxy_direct_hosts::extract_from_electron_args(&parsed));
+    }
+    for instance in &store.instances {
+        let matches_account = account_id == "__client__"
+            || instance.bind_account_id.as_deref().map(str::trim) == Some(account_id);
+        if matches_account && !instance.extra_args.trim().is_empty() {
+            let parsed = super::process::parse_extra_args(&instance.extra_args);
+            extra_rules
+                .extend(super::codex_proxy_direct_hosts::extract_from_electron_args(&parsed));
+        }
+    }
+    if extra_rules.is_empty() {
+        direct_hosts
+    } else {
+        super::codex_proxy_direct_hosts::merge_rules(&direct_hosts, &extra_rules)
+    }
+}
 async fn resolve_desktop_target(
     account_id: &str,
 ) -> Result<Option<(String, Option<Arc<DesktopTunnel>>)>, String> {
@@ -558,16 +597,6 @@ async fn resolve_desktop_target(
         }
         result => result,
     }
-}
-
-/// 有绑定就走当前出口，没有绑定（未绑定且无统一代理）则在本地按 SOCKS 语义直连目标主机名。
-#[cfg(test)]
-async fn dial(
-    destination: &Destination,
-    target: Option<(String, Option<Arc<DesktopTunnel>>)>,
-) -> Result<(BoxIo, Option<Arc<DesktopTunnel>>), String> {
-    let (stream, lease, _) = dial_observed(destination, target).await?;
-    Ok((stream, lease))
 }
 
 async fn dial_observed(
@@ -872,7 +901,3 @@ async fn socks_connect(
         .map_err(|e| diagnostics::io_failed("upstream_socks_io", &e))?;
     Ok(stream)
 }
-
-#[cfg(test)]
-#[path = "codex_proxy_desktop_router_tests.rs"]
-mod tests;

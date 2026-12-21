@@ -157,12 +157,28 @@ fn load_schedule_preferences() -> Result<(Option<&'static str>, i32), String> {
     ))
 }
 
+pub(super) async fn recheck_live_quota<T, F>(
+    enabled: bool,
+    check: impl FnOnce() -> F,
+) -> Result<bool, String>
+where
+    F: std::future::Future<Output = Result<Option<T>, String>>,
+{
+    if !enabled {
+        return Ok(false);
+    }
+    check().await.map(|switched| switched.is_some())
+}
+
 pub(crate) async fn run(app: AppHandle) {
     let mut tick = tokio::time::interval(SETTINGS_POLL_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut schedule = Schedule::default();
     loop {
         tick.tick().await;
+        if !modules::process_memory::background_work_allowed() {
+            continue;
+        }
         let full_minutes = modules::config::get_user_config().auto_refresh_minutes;
         if full_minutes <= 0 {
             schedule = Schedule::default();
@@ -196,7 +212,19 @@ pub(crate) async fn run(app: AppHandle) {
                     .map(|_| true)
             }
             RefreshJob::Current => {
-                refresh_current_quota_for_target(app.clone(), runtime_target).await
+                let current =
+                    refresh_current_quota_for_target(app.clone(), runtime_target, true).await;
+                #[cfg(target_os = "windows")]
+                let current = {
+                    let named = super::super::antigravity_legacy_instance::refresh_running_named_quotas().await;
+                    if let Err(error) = &named {
+                        modules::logger::log_warn(&format!(
+                            "[Antigravity AutoRefresh] 刷新副实例额度失败: {error}"
+                        ));
+                    }
+                    current.map(|changed| changed || named.unwrap_or(false))
+                };
+                current
             }
         };
         schedule.finish(Instant::now(), &job);
@@ -208,20 +236,38 @@ pub(crate) async fn run(app: AppHandle) {
             )),
         }
         // A failed refresh may still update the account's status or error details.
-        let _ = app.emit(
-            "accounts:changed",
-            serde_json::json!({
-                "platformId": "antigravity",
-                "reason": "automatic-quota-refresh"
-            }),
-        );
+        emit_accounts_changed(&app);
     }
+}
+
+pub(crate) fn emit_accounts_changed(app: &AppHandle) {
+    let _ = app.emit(
+        "accounts:changed",
+        serde_json::json!({
+            "platformId": "antigravity",
+            "reason": "automatic-quota-refresh"
+        }),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn native_antigravity_refresh_rechecks_live_quota_with_no_duplicate_fetch() {
+        let result = recheck_live_quota::<(), _>(false, || async { panic!("disabled") }).await;
+        assert_eq!(result, Ok(false));
+        let mut available = false;
+        for expected in [false, true] {
+            let result = recheck_live_quota(true, || async { Ok(available.then_some(())) }).await;
+            assert_eq!(result, Ok(expected));
+            available = true;
+        }
+        let failed = recheck_live_quota::<(), _>(true, || async { Err("switch failed".into()) }).await;
+        assert_eq!(failed.unwrap_err(), "switch failed");
+    }
 
     #[test]
     fn native_antigravity_refresh_keeps_both_jobs_due_without_window_events() {

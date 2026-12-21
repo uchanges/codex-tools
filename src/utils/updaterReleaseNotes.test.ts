@@ -24,4 +24,8 @@ test('update links accept fork releases and fall back to the fork for foreign UR
     download_url: releases + '-mirror/download/v1.4.3/install.exe',
   }), releases + '/tag/v1.4.3');
   assert.equal(resolveUpdaterDownloadUrl(''), releases + '/latest');
+  assert.equal(
+    resolveUpdaterDownloadUrl('v1.6.5', undefined, true),
+    releases + '/download/v1.6.5/Cockpit.Tools_1.6.5_x64-portable.zip',
+  );
 });

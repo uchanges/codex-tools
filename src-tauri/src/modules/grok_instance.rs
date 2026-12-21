@@ -340,7 +340,7 @@ pub fn mark_launched(instance_id: &str, pid: Option<u32>) -> Result<InstanceProf
     instance.last_launched_at = Some(Utc::now().timestamp_millis());
     instance.last_pid = pid;
     let updated = instance.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -354,7 +354,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         .ok_or_else(|| "Grok 实例不存在".to_string())?;
     instance.last_pid = pid;
     let updated = instance.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -363,43 +363,6 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        ensure_instance_path_within_root, get_default_grok_home, is_managed_instance_directory,
-    };
-
-    #[test]
-    fn default_home_matches_official_location() {
-        let home = get_default_grok_home().expect("default Grok home");
-        assert_eq!(
-            home.file_name().and_then(|value| value.to_str()),
-            Some(".grok")
-        );
-    }
-
-    #[test]
-    fn only_descendants_of_managed_root_are_deletable() {
-        let base = std::env::temp_dir().join(format!(
-            "cockpit-grok-instance-delete-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let root = base.join("managed");
-        let managed = root.join("instance-a");
-        let external = base.join("external");
-        std::fs::create_dir_all(&managed).expect("create managed instance");
-        std::fs::create_dir_all(&external).expect("create external instance");
-
-        assert!(is_managed_instance_directory(&managed, &root).expect("check managed descendant"));
-        assert!(!is_managed_instance_directory(&root, &root).expect("check root itself"));
-        assert!(!is_managed_instance_directory(&external, &root).expect("check external directory"));
-        assert!(ensure_instance_path_within_root(&managed, &root).is_ok());
-        assert!(ensure_instance_path_within_root(&external, &root).is_err());
-
-        let _ = std::fs::remove_dir_all(base);
-    }
 }

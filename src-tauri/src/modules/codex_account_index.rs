@@ -81,31 +81,60 @@ fn account_summary_matches_account(summary: &CodexAccountSummary, account: &Code
 fn sync_loaded_accounts_to_index_cache(
     index: &mut CodexAccountIndex,
     accounts: &[CodexAccount],
-) -> bool {
+    save: impl FnOnce(&CodexAccountIndex) -> Result<(), String>,
+) {
     let mut changed = false;
     if index.detail_schema_version < CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION {
         index.detail_schema_version = CODEX_ACCOUNT_DETAIL_SCHEMA_VERSION;
         changed = true;
     }
 
+    let mut positions: HashMap<_, _> = index.accounts.iter().enumerate()
+        .map(|(position, summary)| (summary.id.clone(), position))
+        .collect();
     for account in accounts {
-        let next_summary = account_summary_from_account(account);
-        if let Some(summary) = index
-            .accounts
-            .iter_mut()
-            .find(|summary| summary.id == account.id)
-        {
+        if let Some(&position) = positions.get(&account.id) {
+            let summary = &mut index.accounts[position];
             if !account_summary_matches_account(summary, account) {
-                *summary = next_summary;
+                *summary = account_summary_from_account(account);
                 changed = true;
             }
         } else {
-            index.accounts.push(next_summary);
+            positions.insert(account.id.clone(), index.accounts.len());
+            index.accounts.push(account_summary_from_account(account));
             changed = true;
         }
     }
 
-    changed
+    if changed {
+        if let Err(error) = save(index) {
+            logger::log_warn(&format!("[Codex Account] 同步账号详情摘要到索引缓存失败: {error}"));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_account_read_cache_contention_does_not_hide_accounts() {
+    let mut index = CodexAccountIndex::new();
+    let account = CodexAccount::new("a".into(), "a@example.invalid".into(), CodexTokens {
+        id_token: String::new(), access_token: String::new(), refresh_token: None,
+    });
+    let mut summary = account_summary_from_account(&account);
+    summary.last_used -= 1;
+    index.accounts.push(summary);
+    let mut missing = account_summary_from_account(&account);
+    missing.id = "b".into();
+    index.accounts.push(missing);
+    let mut attempted = false;
+    sync_loaded_accounts_to_index_cache(&mut index, std::slice::from_ref(&account), |updated| {
+        attempted = true;
+        assert_eq!(updated.accounts[0].last_used, account.last_used);
+        assert_eq!(updated.accounts[1].id, "b");
+        Err("index revision changed".into())
+    });
+    assert!(attempted);
+    sync_loaded_accounts_to_index_cache(&mut index, &[account], |_| panic!("unchanged index"));
 }
 
 fn apply_index_summary_to_account_detail(
@@ -297,9 +326,6 @@ fn reconcile_account_index_with_details_if_needed(
 
 fn codex_index_store() -> Result<CodexIndexStore, String> {
     let data_dir = account::get_data_dir()?;
-    #[cfg(test)]
-    let old_dir = data_dir.join("legacy-codex-data");
-    #[cfg(not(test))]
     let old_dir = get_old_codex_data_dir();
     Ok(CodexIndexStore::new(data_dir).with_old_root(old_dir))
 }
@@ -318,6 +344,26 @@ pub(crate) fn read_saved_account_index() -> Result<Option<CodexAccountIndex>, St
         CodexIndexRead::Missing => Ok(None),
         CodexIndexRead::InvalidLegacy(error) => Err(error),
     }
+}
+
+pub(super) fn matching_saved_account_summaries(
+    matcher: crate::modules::antigravity_account_index_store::AccountSummaryMatch<'_>,
+    schedule_email_index: impl FnOnce(PathBuf),
+) -> Result<Vec<crate::modules::antigravity_account_index_store::StoredSummary>, String> {
+    codex_index_store()?.matching_summaries(matcher, schedule_email_index)
+}
+
+pub(super) fn read_account_from_saved_summary(
+    summary: crate::modules::antigravity_account_index_store::StoredSummary,
+) -> Option<CodexAccount> {
+    load_indexed_account_detail(&CodexAccountSummary {
+        id: summary.id,
+        email: summary.email,
+        created_at: summary.created_at,
+        last_used: summary.last_used,
+        plan_type: summary.plan_type,
+        subscription_active_until: summary.subscription_active_until,
+    })
 }
 
 /// 读取账号索引
@@ -834,11 +880,15 @@ pub(crate) fn load_accounts_for_routing(
     let tombstones_dir = data_dir.join(CODEX_ACCOUNT_TOMBSTONES_DIR);
     let mut decoder = crate::modules::secure_account_storage::AccountFileBatchDecoder::default();
     account_ids.iter().filter_map(move |id| {
-        load_account_from_dirs(id, None, &accounts_dir, &tombstones_dir, |path, content| {
-            decoder.deserialize(path, content)
-        })
-        .ok()
-        .flatten()
+        let filename = format!("{id}.json");
+        let mut account = routing_cache::read(
+            &accounts_dir.join(&filename), &tombstones_dir.join(&filename),
+            || load_account_from_dirs(id, None, &accounts_dir, &tombstones_dir, |path, content| {
+                decoder.deserialize(path, content)
+            }).ok().flatten(),
+        )?;
+        hide_stale_workbuddy_model_catalog(&mut account);
+        Some(account)
     })
 }
 
@@ -878,6 +928,17 @@ fn load_account_after_index_repair(account_id: &str) -> Option<CodexAccount> {
 }
 
 fn load_account_with_summary(
+    account_id: &str,
+    summary: Option<&CodexAccountSummary>,
+) -> Result<Option<CodexAccount>, String> {
+    let mut account = load_account_with_unprojected_catalog(account_id, summary)?;
+    if let Some(account) = &mut account {
+        hide_stale_workbuddy_model_catalog(account);
+    }
+    Ok(account)
+}
+
+fn load_account_with_unprojected_catalog(
     account_id: &str,
     summary: Option<&CodexAccountSummary>,
 ) -> Result<Option<CodexAccount>, String> {
@@ -1032,6 +1093,7 @@ pub(crate) fn save_account_preserving_egress_proxy(
     }
     merged.egress_proxy_url = current.egress_proxy_url;
     merged.egress_proxy_disabled = current.egress_proxy_disabled;
+    merged.egress_proxy_client_defaults = current.egress_proxy_client_defaults;
     save_account_with_tombstone_guard(&merged)?;
     sync_token_subscription_index(current.subscription_active_until.as_deref(), &merged);
     Ok(merged)
@@ -1075,6 +1137,7 @@ fn save_account_unchecked(account: &CodexAccount) -> Result<(), String> {
     let path = get_accounts_dir().join(format!("{}.json", &account.id));
     crate::modules::secure_account_storage::write_account_preserving_switch_time(&path, "codex",
         &crate::modules::codex_account_proxy::storage_value(account)?)?;
+    routing_cache::invalidate(&path);
     Ok(())
 }
 
@@ -1119,6 +1182,7 @@ fn delete_account_file_unlocked(account_id: &str) -> Result<(), String> {
         crate::modules::atomic_write::remove_file_locked(&path)
             .map_err(|e| format!("删除文件失败: {}", e))?;
     }
+    routing_cache::invalidate(&path);
     crate::modules::codex_proxy_runtime::release_deleted_account(account_id);
     crate::modules::codex_proxy_runtime::release_deleted_account(&crate::modules::codex_client_proxy::route_id(account_id));
     Ok(())
@@ -1268,14 +1332,7 @@ pub fn list_accounts() -> Vec<CodexAccount> {
         .iter()
         .filter_map(load_indexed_account_detail)
         .collect();
-    if sync_loaded_accounts_to_index_cache(&mut index, &accounts) {
-        if let Err(error) = save_account_index(&index) {
-            logger::log_warn(&format!(
-                "[Codex Account] 同步账号详情摘要到索引缓存失败: error={}",
-                error
-            ));
-        }
-    }
+    sync_loaded_accounts_to_index_cache(&mut index, &accounts, save_account_index);
     accounts
 }
 
@@ -1326,9 +1383,7 @@ pub fn list_accounts_checked() -> Result<Vec<CodexAccount>, String> {
         ));
     }
 
-    if sync_loaded_accounts_to_index_cache(&mut index, &accounts) {
-        save_account_index(&index)?;
-    }
+    sync_loaded_accounts_to_index_cache(&mut index, &accounts, save_account_index);
 
     Ok(accounts)
 }

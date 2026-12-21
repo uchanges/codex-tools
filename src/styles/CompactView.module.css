@@ -53,6 +53,7 @@
 
 .legendItem {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   font-size: 12px;
@@ -95,6 +96,9 @@
 
 .legendName {
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Grid Layout */
@@ -135,6 +139,10 @@
 }
 
 .antigravityCredits {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--text-secondary);
   font-size: 11px;
 }
@@ -143,11 +151,14 @@
   max-height: none;
 }
 
+.antigravityCard .quota {
+  max-width: 100%;
+}
+
 .quotaGroupName {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-weight: 500;
-  max-width: 9em;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -160,10 +171,6 @@
 .antigravityCard {
   flex-wrap: wrap;
   row-gap: 4px;
-}
-
-.antigravityCardTime {
-  flex-basis: 100%;
 }
 
 .cardCurrent {

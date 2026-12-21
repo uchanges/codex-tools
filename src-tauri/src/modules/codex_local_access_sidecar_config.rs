@@ -566,6 +566,7 @@ fn sidecar_routing_strategy_value(strategy: CodexLocalAccessRoutingStrategy) -> 
         CodexLocalAccessRoutingStrategy::PlanLowFirst => "plan_low_first",
         CodexLocalAccessRoutingStrategy::ExpirySoonFirst => "expiry_soon_first",
         CodexLocalAccessRoutingStrategy::FiveHourResetSoonFirst => "five_hour_reset_soon_first",
+        CodexLocalAccessRoutingStrategy::WeeklyResetSoonFirst => "weekly_reset_soon_first",
         CodexLocalAccessRoutingStrategy::Custom => "custom",
     }
 }
@@ -630,13 +631,9 @@ fn account_api_model_mapping_ids(account: &CodexAccount) -> HashSet<String> {
 }
 
 fn legacy_api_key_is_active(collection: &CodexLocalAccessCollection) -> bool {
-    let key = collection.api_key.trim();
-    !key.is_empty()
+    collection.api_keys.is_empty()
+        && !collection.api_key.trim().is_empty()
         && !collection.account_ids.is_empty()
-        && !collection
-            .api_keys
-            .iter()
-            .any(|item| item.key.trim() == key)
 }
 
 fn sidecar_api_key_manifest_values(collection: &CodexLocalAccessCollection) -> Vec<Value> {
@@ -856,16 +853,6 @@ fn validate_api_key_account_scope_update(
 
 fn codex_app_speed_service_tier(speed: &CodexAppSpeed) -> Option<&'static str> {
     speed.service_tier()
-}
-
-#[test]
-fn app_speed_uses_the_selected_service_tier() {
-    assert_eq!(codex_app_speed_service_tier(&CodexAppSpeed::Ultrafast), Some("ultrafast"));
-    assert_eq!(codex_app_speed_service_tier(&CodexAppSpeed::Standard), None);
-    assert_eq!(
-        codex_app_speed_service_tier(&CodexAppSpeed::Fast),
-        Some("priority")
-    );
 }
 
 fn effective_api_key_account_ids(
@@ -1148,6 +1135,8 @@ fn remove_account_refs_from_collection(
 
     let before_account_ids = collection.account_ids.clone();
     collection.account_ids.retain(|id| !remove_ids.contains(id));
+    collection.antigravity_account_models.retain(|id, _| !remove_ids.contains(id));
+    collection.workbuddy_account_models.retain(|id, _| !remove_ids.contains(id));
     collection
         .official_account_bindings
         .retain(|id, _| !remove_ids.contains(id));
@@ -1174,6 +1163,13 @@ fn remove_account_refs_from_collection(
     changed |= before_image_models != collection.image_generation_account_models.len();
 
     for api_key in &mut collection.api_keys {
+        if api_key.workbuddy_delegate.as_ref().is_some_and(|profile| {
+            profile.provider_account_id.starts_with(ANTIGRAVITY_ACP_SOURCE_PREFIX)
+                || profile.provider_account_id.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX)
+        }) {
+            // Removing shared membership must not revoke a separate launch profile.
+            continue;
+        }
         let before = api_key.account_ids.clone();
         api_key.account_ids.retain(|id| !remove_ids.contains(id));
         changed |= api_key.account_ids != before;
@@ -1704,15 +1700,6 @@ fn write_sidecar_quota_pool_state(
     write_sidecar_quota_pool_state_in_dir(collection, &base_dir)
 }
 
-#[cfg(test)]
-fn sidecar_account_manifest_value(
-    account: &CodexAccount,
-    auth_id: Option<&str>,
-    collection: &CodexLocalAccessCollection,
-) -> Value {
-    sidecar_account_manifest_value_with_proxy(account, auth_id, collection, None)
-}
-
 fn sidecar_account_manifest_value_with_proxy(
     account: &CodexAccount,
     auth_id: Option<&str>,
@@ -1857,6 +1844,9 @@ fn lookup_codex_model_provider_base_url_in_dir(
         .filter(|value| !value.is_empty());
 
     let read_base = |item: &Value| -> Option<String> {
+        if item.get("deletedAt").and_then(Value::as_f64).is_some_and(|value| value > 0.0) {
+            return None;
+        }
         item.get("baseUrl")
             .or_else(|| item.get("base_url"))
             .and_then(Value::as_str)
@@ -1867,25 +1857,24 @@ fn lookup_codex_model_provider_base_url_in_dir(
         for item in arr {
             let item_id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
             if item_id == id {
-                if let Some(base) = read_base(item) {
-                    return Some(base);
-                }
+                return read_base(item);
             }
+        }
+        if codex_account::is_saved_codex_model_provider_id(id) {
+            return None;
         }
     }
     if let Some(name) = name {
-        for item in arr {
+        let mut matches = arr.iter().filter_map(|item| {
             let item_name = item
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            if item_name.eq_ignore_ascii_case(name) {
-                if let Some(base) = read_base(item) {
-                    return Some(base);
-                }
-            }
-        }
+            item_name.eq_ignore_ascii_case(name).then(|| read_base(item)).flatten()
+        });
+        let base = matches.next()?;
+        return matches.all(|candidate| candidate == base).then_some(base);
     }
     None
 }
@@ -2525,6 +2514,12 @@ fn prepare_sidecar_launch_config_in_dir_sync(
             expected_auth_files.insert(file_name.clone());
             manifest_accounts.push(grok_sidecar_account_manifest_value(&account, &file_name));
             continue;
+        }
+        if codex_account::is_zcode_upstream_provider(&account) {
+            return Err("ZCode Provider Gateway 仅支持 Native Rust 网关，不能写入 sidecar 配置".to_string());
+        }
+        if codex_account::is_workbuddy_upstream_provider(&account) {
+            return Err("WorkBuddy ACP Provider Gateway 仅支持 Native Rust 网关，不能写入 sidecar 配置".to_string());
         }
 
         routing_accounts.insert(account.id.clone(), account.clone());

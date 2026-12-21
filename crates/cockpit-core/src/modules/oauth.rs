@@ -7,9 +7,18 @@ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_OAUTH_CLIENT_KEY: &str = "antigravity_enterprise";
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
-// Match Antigravity-Manager's native OAuth UA and known-stable fallback.
-// Do not run version probes or remote discovery on the authorization path.
-const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
+pub const FLEXIBLE_API_SCOPE: &str = "https://www.googleapis.com/auth/flexible-api";
+pub const UNIFIED_OAUTH_CLIENT_KEY: &str = "antigravity_unified";
+#[path = "../../../../src-tauri/src/modules/oauth_agent.rs"]
+mod oauth_agent;
+
+fn cached_desktop_version() -> Option<String> {
+    None
+}
+
+fn detect_desktop_version() -> Option<String> {
+    super::client_version::detect_client_version("Antigravity", None)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TokenResponse {
@@ -21,6 +30,10 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    /// 授权返回的 scope。桌面端据此判断是否缺 aicode scope 需要重新授权；
+    /// 这里只解析，让两个 crate 共用的 `oauth_tests.rs` 能同时编译。
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
 }
@@ -57,9 +70,30 @@ fn normalize_oauth_client_key(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
+pub fn scope_has_flexible_api(scope: Option<&str>) -> bool {
+    scope.is_some_and(|raw| {
+        raw.split_whitespace()
+            .any(|item| item.eq_ignore_ascii_case(FLEXIBLE_API_SCOPE))
+    })
+}
+
+pub fn is_unified_oauth_metadata(
+    oauth_client_key: Option<&str>,
+    granted_scopes: Option<&str>,
+    _id_token: Option<&str>,
+) -> bool {
+    oauth_client_key
+        .map(normalize_oauth_client_key)
+        .is_some_and(|key| key == UNIFIED_OAUTH_CLIENT_KEY)
+        || scope_has_flexible_api(granted_scopes)
+}
+
 fn resolve_oauth_client_key(preferred: Option<&str>) -> Result<String, String> {
     match preferred.map(normalize_oauth_client_key) {
         Some(key) if key == DEFAULT_OAUTH_CLIENT_KEY => Ok(key),
+        Some(key) if key == UNIFIED_OAUTH_CLIENT_KEY => Err(
+            "统一授权 OAuth Token 需通过 agy 刷新，不支持旧版 client_secret 通道".to_string(),
+        ),
         Some(key) if key.is_empty() => Ok(DEFAULT_OAUTH_CLIENT_KEY.to_string()),
         Some(key) => Err(format!(
             "未知 OAuth client: {}，当前版本仅支持 {}",
@@ -79,6 +113,7 @@ fn oauth_client_config(
 /// 生成 OAuth 授权 URL
 pub fn get_auth_url(redirect_uri: &str, state: Option<&str>) -> String {
     let (client_id, _, _) = oauth_client_config(None).expect("默认 OAuth client 配置无效");
+    let _ = oauth_agent::user_agent();
     let scopes = vec![
         "openid",
         "https://www.googleapis.com/auth/cloud-platform",
@@ -125,7 +160,7 @@ pub async fn exchange_code(code: &str, redirect_uri: &str) -> Result<TokenRespon
 
     let response = client
         .post(TOKEN_URL)
-        .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
+        .header(reqwest::header::USER_AGENT, oauth_agent::user_agent())
         .form(&params)
         .send()
         .await
@@ -194,38 +229,54 @@ async fn refresh_access_token_at(
     for attempt in 0..2 {
         let response = client
             .post(token_url)
-            .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
+            .header(reqwest::header::USER_AGENT, oauth_agent::user_agent())
             .form(&params)
             .send()
             .await
-            .map_err(|e| format!("刷新请求失败: {}", e))?;
+            .map_err(|e| format_refresh_transport_error("刷新请求失败", e))?;
 
         if response.status().is_success() {
             let mut token_data = response
                 .json::<TokenResponse>()
                 .await
-                .map_err(|e| format!("刷新数据解析失败: {}", e))?;
+                .map_err(|e| format_refresh_transport_error("刷新数据解析失败", e))?;
             token_data.oauth_client_key = Some(client_key);
             return Ok(token_data);
         }
 
+        let status = response.status();
         let error_text = response.text().await.unwrap_or_default();
-        let invalid_grant = serde_json::from_str::<serde_json::Value>(&error_text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(|e| e.as_str())
-                    .map(str::to_owned)
-            })
-            .as_deref()
-            == Some("invalid_grant");
+        let error_payload = serde_json::from_str::<serde_json::Value>(&error_text).ok();
+        let error_code = error_payload
+            .as_ref()
+            .and_then(|value| value.get("error")?.as_str())
+            .filter(|code| {
+                !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_')
+            });
+        let invalid_grant = error_code == Some("invalid_grant");
         if attempt == 0 && invalid_grant {
             crate::modules::logger::log_warn("OAuth invalid_grant，短暂退避后再次确认");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         }
-        return Err(format!("刷新失败: {}", error_text));
+        let mut error = format!(
+            "刷新失败: status={}, error_code={}, body_len={}",
+            status,
+            error_code.unwrap_or("-"),
+            error_text.len()
+        );
+        if invalid_grant {
+            if let Some(description) = error_payload
+                .as_ref()
+                .and_then(|value| value.get("error_description")?.as_str())
+            {
+                error.push_str(&format!(", error_description={}", description));
+            }
+        }
+        return Err(error);
     }
     unreachable!("OAuth refresh attempts are bounded")
 }
@@ -263,13 +314,68 @@ pub async fn ensure_fresh_token(
     }
 
     crate::modules::logger::log_info("Token 即将过期，正在刷新...");
-    let response = refresh_access_token_with_client(
+    match refresh_access_token_with_client(
         &current_token.refresh_token,
         current_token.oauth_client_key.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(response) => Ok(build_refreshed_token(current_token, response)),
+        Err(error)
+            if can_reuse_access_token(current_token, &error, chrono::Utc::now().timestamp()) =>
+        {
+            crate::modules::logger::log_warn(
+                "[OAuth] 提前续期暂时失败，继续使用仍有效的 access_token",
+            );
+            Ok(current_token.clone())
+        }
+        Err(error) => Err(error),
+    }
+}
 
-    Ok(build_refreshed_token(current_token, response))
+fn can_reuse_access_token(token: &crate::models::TokenData, error: &str, now: i64) -> bool {
+    !token.access_token.trim().is_empty()
+        && token.expiry_timestamp > now + 30
+        && (is_transient_refresh_transport_error(error)
+            || (is_transient_http_error(error)
+                && ![
+                    "invalid_grant",
+                    "invalid_client",
+                    "invalid_token",
+                    "access_denied",
+                ]
+                .iter()
+                .any(|code| error.contains(code))))
+}
+
+const REFRESH_TRANSPORT_ERROR_PREFIX: &str = "[transient_transport]";
+
+pub(crate) fn format_refresh_transport_error(context: &str, error: reqwest::Error) -> String {
+    if error.is_timeout() || error.is_connect() || error.is_body() || error.is_request() {
+        format!("{}: {} {}", context, REFRESH_TRANSPORT_ERROR_PREFIX, error)
+    } else {
+        format!("{}: {}", context, error)
+    }
+}
+
+pub(crate) fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+pub(crate) fn is_transient_http_error(error: &str) -> bool {
+    error.match_indices("status=").any(|(index, prefix)| {
+        error[index + prefix.len()..]
+            .split(|ch: char| !ch.is_ascii_digit())
+            .next()
+            .and_then(|code| code.parse().ok())
+            .is_some_and(is_transient_http_status)
+    })
+}
+
+pub(crate) fn is_transient_refresh_transport_error(error: &str) -> bool {
+    error
+        .split_once(": ")
+        .is_some_and(|(_, error)| error.starts_with(REFRESH_TRANSPORT_ERROR_PREFIX))
 }
 
 fn build_refreshed_token(
@@ -298,7 +404,3 @@ fn build_refreshed_token(
 fn token_needs_refresh(expiry_timestamp: i64, now: i64) -> bool {
     expiry_timestamp <= now + TOKEN_REFRESH_SKEW_SECONDS
 }
-
-#[cfg(test)]
-#[path = "../../../../src-tauri/src/modules/oauth_tests.rs"]
-mod tests;

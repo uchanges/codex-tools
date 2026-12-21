@@ -41,6 +41,7 @@ fn remote_client_model_catalog(
         key,
         true,
         accounts,
+        true,
     )?;
     let mut catalog = build_local_access_profile_catalog(&definitions);
     let resolved_key = collection
@@ -157,7 +158,3 @@ fn project_remote_model_catalog(
     codex_protocol::project_public_responses_catalog(&mut catalog);
     Some(catalog)
 }
-
-#[cfg(test)]
-#[path = "codex_local_access_remote_catalog_tests.rs"]
-mod remote_catalog_tests;

@@ -64,6 +64,11 @@ function listFilesRecursive(rootDir) {
 
 function collectPortableFiles({ releaseDir, executablePath }) {
   const files = [{ sourcePath: executablePath, archivePath: path.basename(executablePath) }];
+  const cli = path.join(releaseDir, 'cockpit-cli.exe');
+  if (!fs.statSync(cli, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Bundled CLI not found in ${releaseDir}`);
+  }
+  files.push({ sourcePath: cli, archivePath: 'cockpit-cli-bundled.exe' });
 
   // Tauri places externalBin and bundle resources in this directory. Keep the
   // directory name because the runtime resolves it relative to the executable.
@@ -201,10 +206,15 @@ function buildWindowsPortableArchive({ releaseDir, outputDir, version, executabl
     archivePath: path.join(archiveRoot, file.archivePath),
   }));
   entries.push({
+    archivePath: path.join(archiveRoot, 'cockpit-portable'),
+    content: Buffer.alloc(0),
+  });
+  entries.push({
     archivePath: path.join(archiveRoot, 'README.txt'),
     content: Buffer.from(
       'Cockpit Tools portable edition\r\n\r\n' +
       `Extract this folder and run ${path.basename(executablePath)}.\r\n` +
+        'To update, download the new portable ZIP and extract all files together.\r\n' +
         'Windows 10/11 with Microsoft Edge WebView2 Runtime is required.\r\n' +
         '账号和配置仍按当前 Windows 用户目录保存，不会随 ZIP 文件夹自动迁移。\r\n',
       'utf8',

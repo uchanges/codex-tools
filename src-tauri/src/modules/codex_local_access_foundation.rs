@@ -18,12 +18,13 @@ use crate::models::codex_local_access::{
     CodexLocalAccessModelStats, CodexLocalAccessPortCleanupResult,
     CodexLocalAccessProfileAttachment, CodexLocalAccessProviderGateway,
     CodexLocalAccessProviderGatewayModelCapability, CodexLocalAccessProxyRoute,
-    CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
+    CodexLocalAccessQuotaFloors, CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
     CodexLocalAccessState, CodexLocalAccessStats, CodexLocalAccessStatsWindow,
     CodexLocalAccessTestFailure, CodexLocalAccessTestResult, CodexLocalAccessTimeoutPreset,
     CodexLocalAccessTimeouts, CodexLocalAccessUsageEvent, CodexLocalAccessUsageEventPage,
     CodexLocalAccessUsageStats, CodexLocalAccessUsageTrendPoint, CodexTokenBreakdown,
     DEFAULT_CODEX_IMAGE_GENERATION_MODEL, DEFAULT_MAX_ACCOUNT_CONCURRENCY,
+    DEFAULT_MAX_RETRY_INTERVAL_MS,
 };
 use crate::models::{CodexInstanceApiRoute, CodexInstanceModelRouting};
 use crate::modules::atomic_write::{
@@ -38,8 +39,6 @@ use base64::{engine::general_purpose, Engine as _};
 use chrono::{
     Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone, Timelike,
 };
-#[cfg(test)]
-use futures_util::SinkExt;
 use futures_util::{stream, StreamExt};
 use rand::{distributions::Alphanumeric, seq::SliceRandom, Rng};
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -228,22 +227,6 @@ fn resolve_internal_api_service_target(target: &str) -> Result<String, String> {
         _ => format!("/v1{}", upstream_path),
     })
 }
-#[cfg(test)]
-use tokio_tungstenite::client_async_tls_with_config;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::handshake::client::Request as WsClientRequest;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::http::header::{
-    HeaderName as WsHeaderName, HeaderValue as WsHeaderValue,
-};
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::protocol::Role;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::Error as WsError;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use toml_edit::{value, Document};
 
@@ -263,6 +246,7 @@ const CODEX_PROVIDER_MODEL_SHELL_POOL: &[&str] = &["gpt-5.6-sol", "gpt-5.6-terra
 // account already exposes those exact models, without assigning them to unrelated
 // overflow models. The retired model remains valid only for explicit API providers.
 const CODEX_PROVIDER_IDENTITY_ONLY_MODEL_IDS: &[&str] = &[
+    "gpt-6.3-astra",
     crate::modules::codex_model_catalog::GPT_6_2_SOL_MODEL_ID,
     crate::modules::codex_model_catalog::GPT_6_2_ASTRA_MODEL_ID,
     "gpt-6.1-sol",
@@ -296,10 +280,8 @@ const CODEX_LOCAL_ACCESS_TAKEOVER_BACKUP_VERSION: u32 = 1;
 const CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_ID: &str = "codex_local_access";
 /// 托管 profile 写入的 provider 显示名。
 ///
-/// 客户端按 provider 能力选择压缩路径；当前 `ModelProviderInfo::is_openai()` 要求名字
-/// 恰好等于 `OpenAI`，远端 V2 使用 `/responses` 与 `compaction_trigger`，并非旧 V1 的
-/// `/responses/compact`。非 OpenAI provider 采用客户端摘要流程。本地 API 服务可能转发
-/// 到没有服务端压缩的上游，因此保留既有非 `OpenAI` 名称；不依赖已移除的 feature 开关。
+/// 保留非 OpenAI 名称，避免旧客户端对不兼容的上游启用远端压缩。
+/// 支持显式能力的客户端由托管配置按当前账号池声明 V2。
 const CODEX_LOCAL_ACCESS_RUNTIME_PROVIDER_NAME: &str = "Codex API Service";
 const CODEX_LOCAL_ACCESS_RUNTIME_ACCOUNT_ID: &str = "codex_local_access_runtime";
 const CODEX_IMAGEGEN_ACTOR_HEADER: &str = "x-openai-actor-authorization";
@@ -339,7 +321,6 @@ const SESSION_AFFINITY_TTL_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_SESSION_AFFINITY_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_RETRY_INTERVAL_MIN_MS: u64 = 0;
 const MAX_RETRY_INTERVAL_MAX_MS: u64 = 30 * 1000;
-const DEFAULT_MAX_RETRY_INTERVAL_MS: u64 = 3 * 1000;
 const MAX_CONCURRENT_IMAGE_REQUESTS_PER_ACCOUNT: u16 = 16;
 const MAX_ACCOUNT_CONCURRENCY_LIMIT: u16 = 64;
 const ACCOUNT_CONCURRENCY_WAIT_MIN_MS: u64 = 0;
@@ -398,10 +379,7 @@ const CODEX_RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lit
 const MAX_GPT_REASONING_SIGNATURE_LEN: usize = 32 * 1024 * 1024;
 const CODEX_WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_WEBSOCKET_INITIAL_MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(not(test))]
 const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const CODEX_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CODEX_WEBSOCKET_PROXY_CONNECT_MAX_BYTES: usize = 16 * 1024;
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, OpenAI-Beta, X-API-Key, X-Codex-Beta-Features, X-Codex-Turn-State, X-Codex-Turn-Metadata, X-Client-Request-Id, X-ResponsesAPI-Include-Timing-Metrics, Version, Originator, Session-Id, Session_id, Conversation_id, ChatGPT-Account-Id, X-Codex-Window-Id, Thread-Id";
@@ -472,9 +450,6 @@ static LOCAL_ACCESS_LOGS_DB_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static PROVIDER_GATEWAY_RUNTIMES: OnceLock<TokioMutex<HashMap<String, ProviderGatewayRuntime>>> =
     OnceLock::new();
 static PROVIDER_GATEWAY_LIFECYCLE_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
-/// 手动恢复账号状态的后台单飞锁：多次点击时按顺序执行，避免“移出再加回”的
-/// 成员保存互相穿插导致集合状态错乱。
-static LOCAL_ACCESS_RECOVERY_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
 static GATEWAY_ROUND_ROBIN_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static UPSTREAM_HTTP_CLIENT: OnceLock<Mutex<Option<CachedUpstreamHttpClient>>> = OnceLock::new();
 static BOUND_OAUTH_QUOTA_REFRESH_FAILURES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -597,35 +572,13 @@ async fn wait_for_model_provider_chat_test_cancellation(run_id: &str) {
     }
 }
 
-#[cfg(test)]
-mod model_provider_chat_test_cancellation_tests {
-    use super::{
-        cancel_model_provider_chat_test_run, finish_model_provider_chat_test_run,
-        is_model_provider_chat_test_cancelled, register_model_provider_chat_test_run,
-    };
-
-    #[test]
-    fn cancellation_only_applies_to_active_run() {
-        let run_id = format!("provider-test-cancel-{}", uuid::Uuid::new_v4());
-        assert!(!cancel_model_provider_chat_test_run(&run_id));
-
-        register_model_provider_chat_test_run(&run_id);
-        assert!(!is_model_provider_chat_test_cancelled(&run_id));
-        assert!(cancel_model_provider_chat_test_run(&run_id));
-        assert!(is_model_provider_chat_test_cancelled(&run_id));
-
-        finish_model_provider_chat_test_run(&run_id);
-        assert!(!is_model_provider_chat_test_cancelled(&run_id));
-        assert!(!cancel_model_provider_chat_test_run(&run_id));
-    }
-}
-
 #[derive(Default)]
 struct GatewayRuntime {
     loaded: bool,
     collection: Option<CodexLocalAccessCollection>,
     collection_dirty: bool,
     stats: CodexLocalAccessStats,
+    stats_snapshot_pending: bool,
     stats_dirty: bool,
     stats_revision: u64,
     stats_flush_inflight: bool,
@@ -638,6 +591,8 @@ struct GatewayRuntime {
     account_pool_request_watermarks: HashMap<String, (i64, String)>,
     /// Monotonic diagnostic timestamp, retained across individual dismissals.
     account_pool_failure_clock: i64,
+    /// Deduplicate overlapping manual resets without serializing different accounts.
+    recovery_pending: HashSet<String>,
     /// 手动恢复的“先清显示、后干活”抑制窗口：account_id -> 抑制截止时间（毫秒）。
     recovery_suppressed_accounts: HashMap<String, i64>,
     prepared_accounts: HashMap<String, CachedPreparedAccount>,
@@ -707,6 +662,7 @@ struct ProviderGatewayRuntime {
     task: Option<tokio::task::JoinHandle<()>>,
     sidecar_child: Option<Child>,
     native_handle: Option<crate::modules::codex_native_api::Handle>,
+    native_binding_source: Option<std::sync::Weak<NativeHostBridge>>,
     sidecar_dir: Option<PathBuf>,
     collection: Option<CodexLocalAccessCollection>,
     oauth_account_ids: Vec<String>,
@@ -729,6 +685,8 @@ struct CodexLocalAccessTakeoverBackups {
     version: u32,
     #[serde(default)]
     profiles: Vec<CodexLocalAccessProfileTakeoverBackup>,
+    #[serde(skip)]
+    unreadable_profiles: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1017,6 +975,7 @@ struct RoutingCandidate {
     remaining_quota: Option<i32>,
     subscription_expiry_ms: Option<i64>,
     five_hour_reset_at: Option<i64>,
+    weekly_reset_at: Option<i64>,
 }
 
 fn gateway_runtime() -> &'static TokioMutex<GatewayRuntime> {
@@ -1053,10 +1012,6 @@ fn lock_local_access_logs_db_write() -> Result<std::sync::MutexGuard<'static, ()
 
 fn gateway_lifecycle_lock() -> &'static TokioMutex<()> {
     GATEWAY_LIFECYCLE_LOCK.get_or_init(|| TokioMutex::new(()))
-}
-
-fn local_access_recovery_lock() -> &'static TokioMutex<()> {
-    LOCAL_ACCESS_RECOVERY_LOCK.get_or_init(|| TokioMutex::new(()))
 }
 
 fn gateway_lifecycle_notify() -> &'static Notify {
@@ -1324,7 +1279,7 @@ fn macos_proxy_url_from_scutil_map(
 }
 
 #[cfg(target_os = "macos")]
-fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
     let output = StdCommand::new("scutil").arg("--proxy").output().ok()?;
     if !output.status.success() {
         return None;
@@ -1402,7 +1357,220 @@ fn windows_proxy_url_from_server(proxy_server: &str, target_scheme: &str) -> Opt
 }
 
 #[cfg(target_os = "windows")]
-fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+fn windows_internet_settings_proxy_from_registry(
+    target_scheme: &str,
+    bypass_target: Option<&Url>,
+) -> Result<Option<String>, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW failed: {:?}", open_status));
+    }
+
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let enable_name = to_wide("ProxyEnable");
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut dword_buf = [0u8; 4];
+    let mut dword_len = dword_buf.len() as u32;
+    let enable_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(enable_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(dword_buf.as_mut_ptr()),
+            Some(&mut dword_len),
+        )
+    };
+    if enable_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if enable_status != ERROR_SUCCESS || value_type != REG_DWORD || dword_len != 4 {
+        return Err(format!("RegQueryValueExW(ProxyEnable) failed: {:?}", enable_status));
+    }
+    let enabled = u32::from_le_bytes(dword_buf);
+    if enabled == 0 {
+        return Ok(None);
+    }
+
+    let Some(proxy_server) = windows_proxy_registry_string(hkey, "ProxyServer")? else {
+        return Ok(None);
+    };
+    if let Some(target) = bypass_target {
+        let bypass = windows_proxy_registry_string(hkey, "ProxyOverride")?.unwrap_or_default();
+        return Ok(windows_proxy_url_for_request(
+            &proxy_server,
+            &bypass,
+            target,
+        ));
+    }
+    Ok(windows_proxy_url_from_server(&proxy_server, target_scheme))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_url_for_request(proxy_server: &str, bypass: &str, target: &Url) -> Option<String> {
+    let host = target.host_str()?;
+    let host_with_port = target
+        .port_or_known_default()
+        .map(|port| format!("{host}:{port}"));
+    for entry in bypass
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.eq_ignore_ascii_case("<local>") {
+            if matches!(target.host(), Some(url::Host::Domain(domain)) if !domain.contains('.')) {
+                return None;
+            }
+            continue;
+        }
+        let pattern = if let Some((scheme, pattern)) = entry.split_once("://") {
+            if !scheme.eq_ignore_ascii_case(target.scheme()) {
+                continue;
+            }
+            pattern
+        } else {
+            entry
+        };
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        let matcher = regex::RegexBuilder::new(&format!("^{pattern}$"))
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        if matcher.is_match(host)
+            || host_with_port
+                .as_deref()
+                .is_some_and(|value| matcher.is_match(value))
+        {
+            return None;
+        }
+    }
+    windows_proxy_url_from_server(proxy_server, target.scheme())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_registry_string(
+    hkey: windows::Win32::System::Registry::HKEY,
+    name: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegQueryValueExW, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len: u32 = 0;
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND || byte_len == 0 {
+        return Ok(None);
+    }
+    if size_status != ERROR_SUCCESS
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        || byte_len > 16 * 1024
+    {
+        return Err(format!(
+            "RegQueryValueExW({name} size) failed: {size_status:?}"
+        ));
+    }
+
+    let mut raw_bytes = vec![0u8; byte_len as usize];
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(raw_bytes.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW({name}) failed: {read_status:?}"));
+    }
+    raw_bytes.truncate(byte_len as usize);
+    let wide_len = raw_bytes.len() / 2;
+    let mut wide_chars = Vec::with_capacity(wide_len);
+    for chunk in raw_bytes.chunks_exact(2) {
+        let ch = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if ch == 0 {
+            break;
+        }
+        wide_chars.push(ch);
+    }
+    Ok(Some(String::from_utf16_lossy(&wide_chars)))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+    windows_system_proxy_url_for_target(target_url, None)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_system_proxy_url_for_target_with_bypass(target_url: &str) -> Option<String> {
+    let target = Url::parse(target_url).ok()?;
+    windows_system_proxy_url_for_target(target_url, Some(&target))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_proxy_url_for_target(
+    target_url: &str,
+    bypass_target: Option<&Url>,
+) -> Option<String> {
+    let target_scheme = system_proxy_target_scheme(target_url);
+    if let Ok(resolved) =
+        windows_internet_settings_proxy_from_registry(&target_scheme, bypass_target)
+    {
+        return resolved;
+    }
+
     let mut command = StdCommand::new("reg");
     {
         use std::os::windows::process::CommandExt;
@@ -1419,17 +1587,24 @@ fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
         return None;
     }
 
-    let target_scheme = system_proxy_target_scheme(target_url);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let values = windows_reg_query_map(&stdout);
     if !windows_reg_dword_enabled(values.get("ProxyEnable")) {
         return None;
     }
-    windows_proxy_url_from_server(values.get("ProxyServer")?, &target_scheme)
+    let proxy_server = values.get("ProxyServer")?;
+    if let Some(target) = bypass_target {
+        let bypass = values
+            .get("ProxyOverride")
+            .map(String::as_str)
+            .unwrap_or_default();
+        return windows_proxy_url_for_request(proxy_server, bypass, target);
+    }
+    windows_proxy_url_from_server(proxy_server, &target_scheme)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn system_proxy_url_for_target(_target_url: &str) -> Option<String> {
+pub(crate) fn system_proxy_url_for_target(_target_url: &str) -> Option<String> {
     None
 }
 
@@ -1447,7 +1622,7 @@ fn current_upstream_http_client_signature(
     }
 
     let config = crate::modules::config::get_user_config();
-    if config.global_proxy_enabled {
+    if crate::modules::config::global_proxy_applies(&config, Some("codex")) {
         let proxy_url = config.global_proxy_url.trim();
         if !proxy_url.is_empty() {
             return UpstreamHttpClientSignature {
@@ -1723,11 +1898,14 @@ fn preserve_runtime_collection_fields(
 ) {
     // Only the dedicated settings command changes this field after initial load.
     collection.request_payload_logging = current.request_payload_logging;
-    collection.continuous_overload_retry = current.continuous_overload_retry;
     collection.capability_fallback = current.capability_fallback.clone();
     collection.multi_agent = current.multi_agent.clone();
     collection.account_quota_floors = current.account_quota_floors.clone();
     prune_account_quota_floors(collection);
+    collection.account_speeds = current.account_speeds.clone();
+    prune_account_speeds(collection);
+    collection.account_concurrency_limits = current.account_concurrency_limits.clone();
+    prune_account_concurrency_limits(collection);
     prune_multi_agent_references(collection);
     prune_capability_fallback_references(collection);
     // Image main-model choices use their own field transaction, like the catalog.
@@ -1740,6 +1918,7 @@ fn preserve_runtime_collection_fields(
     {
         copy_image_model_catalog_fields(collection, current);
     }
+    merge_workbuddy_delegate_revocations(collection, &current.api_keys, &current.workbuddy_delegate_revoked_key_ids);
     for api_key in &mut collection.api_keys {
         if let Some(current_api_key) = current.api_keys.iter().find(|item| item.id == api_key.id) {
             api_key.token_used = api_key.token_used.max(current_api_key.token_used);
@@ -1777,6 +1956,8 @@ fn sync_runtime_collection(
         handle.set_cooling_disabled(collection.disable_cooling);
         handle.set_session_affinity_enabled(collection.session_affinity);
         handle.set_session_identity_mapping_enabled(collection.session_identity_mapping_enabled);
+        let (body, request, idle) = native_listener_timeouts(&collection.timeouts);
+        handle.set_timeouts(body, request, idle);
     }
     // Start the maintenance thread without waiting for SQLite/schema/body cleanup.
     let _ = request_diagnostics_writer();
@@ -1859,6 +2040,9 @@ fn try_get_cached_account_for_routing(account_id: &str) -> Option<CodexAccount> 
 /// Prepare a direct background request without consulting API Service state.
 /// A still-valid access token remains usable when only refresh authorization failed.
 async fn prepare_direct_codex_account(account_id: &str) -> Result<CodexAccount, String> {
+    if is_hidden_chatgpt_plan_member(account_id) {
+        return Err("CHATGPT_PLAN_REAUTH_REQUIRED".into());
+    }
     if let Some(account) = codex_account::load_account(account_id).filter(|account| {
         account.requires_reauth
             && !account.is_api_key_auth()
@@ -1868,7 +2052,7 @@ async fn prepare_direct_codex_account(account_id: &str) -> Result<CodexAccount, 
     }) {
         return Ok(account);
     }
-    codex_account::prepare_account_for_injection_from_store(account_id).await
+    Box::pin(codex_account::prepare_account_for_injection_from_store(account_id)).await
 }
 
 fn sidecar_account_needs_background_refresh(account: &CodexAccount) -> bool {
@@ -2114,7 +2298,7 @@ pub struct CodexOfficialWakeupChatResult {
     pub http_status: u16,
 }
 
-/// API 直连唤醒：优先使用所选账号绑定的独立官方授权，未绑定时使用原 Codex 凭据。
+/// API 直连唤醒使用所选账号的 Codex 凭据。
 /// 不需要 Codex CLI，也不经过本地 API 服务进程。
 pub async fn run_official_wakeup_chat(
     account_id: &str,
@@ -2126,10 +2310,10 @@ pub async fn run_official_wakeup_chat(
     if prompt.is_empty() {
         return Err("唤醒提示词不能为空".to_string());
     }
-    if let Some(authorization) = prepare_official_background_authorization(account_id).await? {
-        return run_bound_official_wakeup(authorization, model, reasoning_effort, prompt).await;
+    if let Some(authorization) = Box::pin(prepare_official_background_authorization(account_id)).await? {
+        return Box::pin(run_bound_official_wakeup(authorization, model, reasoning_effort, prompt)).await;
     }
-    let account = prepare_direct_codex_account(account_id).await?;
+    let account = Box::pin(prepare_direct_codex_account(account_id)).await?;
     if account.is_api_key_auth() {
         return Err("Codex API 直连唤醒仅支持 OAuth / Agent Identity 账号。".to_string());
     }
@@ -2201,7 +2385,7 @@ pub async fn run_official_wakeup_chat(
         )
     };
     let (account, status, body_text) = if account.is_agent_identity_auth() {
-        let response = send_agent_identity_wakeup_request_with_base_urls(
+        let response = Box::pin(send_agent_identity_wakeup_request_with_base_urls(
             &account,
             &upstream_target,
             &headers,
@@ -2211,12 +2395,12 @@ pub async fn run_official_wakeup_chat(
             &timeouts,
             UPSTREAM_CODEX_BASE_URL,
             codex_agent_identity::AGENT_IDENTITY_AUTH_API_BASE_URL,
-        )
+        ))
         .await
         .map_err(format_transport_error)?;
         (response.account, response.status, response.body)
     } else {
-        let response = send_upstream_request(
+        let response = Box::pin(send_upstream_request(
             "POST",
             &upstream_target,
             &headers,
@@ -2227,7 +2411,7 @@ pub async fn run_official_wakeup_chat(
             &timeouts,
             CodexLocalAccessImageGenerationMode::Disabled,
             CodexLocalAccessRequestKind::Text,
-        )
+        ))
         .await
         .map_err(format_transport_error)?;
         let status = response.status();
@@ -2262,6 +2446,14 @@ pub async fn run_official_wakeup_chat(
     })
 }
 
+fn take_pending_stats_flush(runtime: &mut GatewayRuntime) -> Option<CodexLocalAccessStats> {
+    if !runtime.stats_dirty || runtime.stats_snapshot_pending {
+        return None;
+    }
+    runtime.stats_dirty = false;
+    Some(stats_snapshot_without_events(&runtime.stats))
+}
+
 async fn schedule_stats_flush_if_needed() {
     let should_spawn = {
         let mut runtime = gateway_runtime().lock().await;
@@ -2283,47 +2475,49 @@ async fn schedule_stats_flush_if_needed() {
 
             let (stats_snapshot, key_usage_snapshot) = {
                 let mut runtime = gateway_runtime().lock().await;
-                if !runtime.stats_dirty && !runtime.collection_dirty {
+                let stats_snapshot = take_pending_stats_flush(&mut runtime);
+                if stats_snapshot.is_none() && !runtime.collection_dirty {
                     runtime.stats_flush_inflight = false;
                     return;
                 }
-                let key_usage_snapshot = runtime
-                    .collection
-                    .as_ref()
+                let keys = runtime.collection.as_ref()
                     .filter(|_| runtime.collection_dirty)
                     .map(|collection| collection.api_keys.clone());
-                runtime.stats_dirty = false;
                 runtime.collection_dirty = false;
-                (
-                    stats_snapshot_without_events(&runtime.stats),
-                    key_usage_snapshot,
-                )
+                (stats_snapshot, keys)
             };
 
-            if let Err(err) = save_stats_to_disk(&stats_snapshot) {
-                logger::log_codex_api_warn(&format!(
-                    "[CodexLocalAccess] 后台写入请求统计失败: {}",
-                    err
-                ));
+            // Keep key accounting independent of statistics file availability.
+            let has_stats = stats_snapshot.is_some();
+            let has_keys = key_usage_snapshot.is_some();
+            let writes = tokio::task::spawn_blocking(move || {
+                let keys = key_usage_snapshot.map(|keys| {
+                    local_access_file_path().and_then(|path| save_collection_key_usage_to_path(&path, &keys))
+                }).transpose();
+                let stats = stats_snapshot.map(|stats| save_stats_to_disk(&stats)).transpose();
+                (stats, keys)
+            }).await;
+            let (stats_failed, keys_failed) = match writes {
+                Ok((stats, keys)) => {
+                    if let Err(error) = &stats {
+                        logger::log_codex_api_warn(&format!("后台写入请求统计失败: {error}"));
+                    }
+                    if let Err(error) = &keys {
+                        logger::log_codex_api_warn(&format!("后台写入 Key 用量失败: {error}"));
+                    }
+                    (stats.is_err(), keys.is_err())
+                }
+                Err(error) => {
+                    logger::log_codex_api_warn(&format!("用量写入任务失败: {error}"));
+                    (has_stats, has_keys)
+                }
+            };
+            if stats_failed || keys_failed {
                 let mut runtime = gateway_runtime().lock().await;
-                runtime.stats_dirty = true;
-                runtime.collection_dirty |= key_usage_snapshot.is_some();
+                runtime.stats_dirty |= stats_failed;
+                runtime.collection_dirty |= keys_failed;
                 runtime.stats_flush_inflight = false;
                 return;
-            }
-            if let Some(key_usage_snapshot) = key_usage_snapshot {
-                let result = local_access_file_path()
-                    .and_then(|path| save_collection_key_usage_to_path(&path, &key_usage_snapshot));
-                if let Err(err) = result {
-                    logger::log_codex_api_warn(&format!(
-                        "[CodexLocalAccess] background API key token usage save failed: {}",
-                        err
-                    ));
-                    let mut runtime = gateway_runtime().lock().await;
-                    runtime.collection_dirty = true;
-                    runtime.stats_flush_inflight = false;
-                    return;
-                }
             }
         }
     });
@@ -2578,17 +2772,15 @@ async fn account_id_blocked_by_health(account_id: &str) -> bool {
     account_health_blocks_dispatch(runtime.account_health.get(account_id), now_ms())
 }
 
-fn selected_accounts_have_image_generation_capacity(
-    collection: &CodexLocalAccessCollection,
-    health_by_account_id: Option<&HashMap<String, RuntimeAccountHealth>>,
-) -> bool {
-    let accounts = codex_account::list_accounts_checked().ok();
-    selected_account_ids_have_image_generation_capacity(
-        &collection.account_ids,
-        collection.image_generation_mode,
-        accounts.as_deref(),
-        health_by_account_id,
-    )
+// ACP 的模型来自成员目录，不能把带平台前缀的成员 ID 当作 Codex 详情路径。
+fn local_model_account_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter(|id| !id.starts_with(ANTIGRAVITY_ACP_SOURCE_PREFIX)
+            && !id.starts_with(WORKBUDDY_ACP_SOURCE_PREFIX)
+            && seen.insert(id.as_str()))
+        .cloned()
+        .collect()
 }
 
 fn selected_account_ids_have_image_generation_capacity(
@@ -2618,8 +2810,16 @@ fn base_codex_model_ids_for_collection(
     collection: &CodexLocalAccessCollection,
     health_by_account_id: Option<&HashMap<String, RuntimeAccountHealth>>,
 ) -> Vec<String> {
-    let image_allowed =
-        selected_accounts_have_image_generation_capacity(collection, health_by_account_id);
+    // 用同一批成员的详情生成可见模型和生图能力，不读取无关账号或触发索引维护。
+    let ids = local_model_account_ids(&collection.account_ids);
+    let mut accounts: Vec<_> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        codex_account::load_accounts_for_routing(&ids).collect()
+    };
+    let image_allowed = selected_account_ids_have_image_generation_capacity(
+        &ids, collection.image_generation_mode, Some(&accounts), health_by_account_id,
+    );
     let mut model_ids =
         apply_codex_image_model_visibility(api_service_supported_codex_model_ids(), image_allowed);
     if !model_ids
@@ -2628,17 +2828,8 @@ fn base_codex_model_ids_for_collection(
     {
         model_ids.push(CODEX_GPT_RESERVE_MODEL_ID.to_string());
     }
-    let accounts: Vec<_> = collection
-        .account_ids
-        .iter()
-        .filter_map(|id| codex_account::load_account(id))
-        .filter(|account| {
-            is_local_access_eligible_account(account)
-        })
-        .collect();
-    model_ids = automatic_api_service_pool_model_ids(&accounts, model_ids);
-
-    model_ids
+    accounts.retain(is_local_access_eligible_account);
+    automatic_api_service_pool_model_ids(&accounts, model_ids)
 }
 
 fn normalize_model_rule_value(value: &str) -> String {

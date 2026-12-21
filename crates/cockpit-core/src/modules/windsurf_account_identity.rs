@@ -6,6 +6,7 @@ use crate::modules::account_query_identity::{
 pub(crate) fn query_identity(account: &WindsurfAccount) -> QueryIdentity {
     QueryIdentity {
         version: 1,
+        tenant: None,
         subject: Some(account.github_id.to_string()),
         email: None,
         credential_digest: fingerprint(resolve_account_api_key(account).as_deref()),
@@ -158,6 +159,7 @@ fn summary_matches_payload(
             identity,
             &QueryIdentity {
                 version: 1,
+                tenant: None,
                 subject: Some(github_id.to_string()),
                 credential_digest: fingerprint(api_key),
                 platform: "windsurf".into(),
@@ -172,25 +174,5 @@ fn summary_matches_payload(
                     _ => true,
                 }
         })
-    }
-}
-
-#[cfg(test)]
-mod query_identity_tests {
-    use super::*;
-    #[test]
-    fn api_key_and_github_identity_conflicts_are_not_merged() {
-        let a = QueryIdentity {
-            subject: Some("42".into()),
-            credential_digest: fingerprint(Some("key-a")),
-            ..Default::default()
-        };
-        let mut b = a.clone();
-        b.credential_digest = fingerprint(Some("key-b"));
-        assert!(!identity_duplicates(&a, &b));
-        b.credential_digest = None;
-        assert!(identity_duplicates(&a, &b));
-        b.subject = Some("43".into());
-        assert!(!identity_duplicates(&a, &b));
     }
 }

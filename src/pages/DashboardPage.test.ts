@@ -3,44 +3,37 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import postcss from 'postcss';
 
-const stylesheet = postcss.parse(
-  readFileSync(new URL('./DashboardPage.css', import.meta.url), 'utf8'),
-);
+const source = readFileSync(new URL('./DashboardPage.tsx', import.meta.url), 'utf8');
+const sheet = postcss.parse(readFileSync(new URL('./DashboardPage.css', import.meta.url), 'utf8'));
 
-function declarations(selector: string): Record<string, string> {
+function styles(selector: string, media?: string) {
   const values: Record<string, string> = {};
-  stylesheet.walkRules(selector, (rule) => {
-    rule.walkDecls((declaration) => {
-      values[declaration.prop] = declaration.value;
-    });
+  sheet.walkRules((rule) => {
+    if (!rule.selectors.includes(selector)) return;
+    const query = rule.parent?.type === 'atrule' ? rule.parent.params : undefined;
+    if (query !== media) return;
+    rule.walkDecls(({ prop, value }) => { values[prop] = value; });
   });
   return values;
 }
 
-test('stacked quota tracks keep a non-shrinking visible height in a column', () => {
-  assert.equal(declarations('.mini-quota-row-stacked')['flex-direction'], 'column');
-  const track = {
-    ...declarations('.mini-progress-track'),
-    ...declarations('.mini-quota-row-stacked > .mini-progress-track'),
-  };
-  // A flex: 1 child in an auto-height column can collapse despite height: 3px.
-  assert.equal(track.flex, 'none');
-  assert.equal(track.height, '3px');
-  assert.equal(track['min-height'], '3px');
-  assert.equal(track.width, '100%');
+test('collapsed dashboard headers do not stretch to the height of an expanded neighbor or a placeholder', () => {
+  const row = '.cards-split-row';
+  assert.equal(styles(row)['grid-template-columns'], 'repeat(2, minmax(0, 1fr))');
+  assert.equal(styles(row, '(max-width: 1120px)')['grid-template-columns'], 'minmax(0, 1fr)');
+  const collapsed = styles(`${row}:has(> .main-card-collapsed)`);
+  assert.equal(collapsed['grid-template-columns'], 'minmax(0, 1fr)');
+  assert.equal(collapsed['min-height'], '0');
+  assert.equal(styles('.main-card-collapsed > .split-content').display, 'none');
+  assert.equal(styles('.main-card-collapsed > .card-footer-action').display, 'none');
+  assert.doesNotMatch(source, /main-card-placeholder/);
 });
 
-test('horizontal quota tracks retain their flexible width', () => {
-  const track = declarations('.mini-progress-track');
-  assert.equal(track.flex, '1');
-  assert.equal(track.height, '3px');
-  assert.equal(track.width, undefined);
-});
-
-test('track visibility does not impose a minimum fill on zero or missing quota', () => {
-  const fill = declarations('.mini-progress-bar');
-  assert.equal(fill.height, '100%');
-  assert.equal(fill.width, undefined);
-  assert.equal(fill['min-width'], undefined);
-  assert.equal(declarations('.mini-progress-track').overflow, 'hidden');
+test('platform count tooltips name the destination of navigation without offering an account switch', () => {
+  const start = source.indexOf('workspace-summary-platforms');
+  const end = source.indexOf('</section>', start);
+  const stats = source.slice(start, end);
+  assert.match(stats, /onClick=\{\(\) => navigateToPlatform\(platformId\)\}/);
+  assert.match(stats, /title=\{groupTooltip \|\| label\}/);
+  assert.doesNotMatch(stats, /dashboard\.switchTo/);
 });

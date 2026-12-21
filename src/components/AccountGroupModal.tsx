@@ -22,18 +22,12 @@ import {
 } from '../services/platformGroupService';
 import { invalidateCache as invalidateLegacyCache } from '../services/accountGroupService';
 import { listAccounts } from '../services/accountService';
-import { getAntigravityTierBadge } from '../utils/account';
+import { getPlatformPlanBadge, isPlanPlatform } from '../presentation/platformPlanBadge';
 import { CodexAccountPlanBadge } from './codex/CodexAccountPlanBadge';
 import type { CodexAccount } from '../types/codex';
-import {
-  buildClaudeAccountPresentation, buildCodebuddyAccountPresentation, buildCursorAccountPresentation,
-  buildGitHubCopilotAccountPresentation, buildKiroAccountPresentation, buildTraeAccountPresentation,
-  buildWindsurfAccountPresentation, buildWorkbuddyAccountPresentation, buildZcodeAccountPresentation,
-} from '../presentation/platformAccountPresentation';
-import { getQoderPlanBadge, resolveQoderPlanBadgeClass, type QoderAccount } from '../types/qoder';
-import { getGrokPlanBadge, getGrokPlanBadgeClass, type GrokAccount } from '../types/grok';
-import { getZedPlanBadge, getZedPlanTone, type ZedAccount } from '../types/zed';
-import { getMinimaxCodePlanBadge, type MinimaxCodeAccount } from '../types/minimaxCode';
+import type { GeminiDesktopAccount } from '../types/geminiDesktop';
+import { getGeminiAccountIdentity } from '../presentation/geminiAccountPresentation';
+import '../pages/GeminiDesktopPage.css';
 import { SingleSelectDropdown } from './SingleSelectDropdown';
 import {
   moveAccountsBetweenCodexGroups,
@@ -359,7 +353,10 @@ export const AccountGroupModal = ({
               disabled={busy || loading || loadFailed}
               value={newName}
               onChange={(e) => { setNewName(e.target.value); clearErrors(); }}
-              onKeyDown={(e) => { if (e.key === 'Enter') handleCreate(); }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                if (e.key === 'Enter') handleCreate();
+              }}
               placeholder={t('accounts.groups.newPlaceholder')}
               maxLength={30}
             />
@@ -428,6 +425,7 @@ export const AccountGroupModal = ({
                           value={renameValue}
                           onChange={(e) => { setRenameValue(e.target.value); clearErrors(); }}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                             if (e.key === 'Enter') handleRename(group.id);
                             if (e.key === 'Escape') { e.stopPropagation(); clearErrors(); setRenamingId(null); }
                           }}
@@ -545,7 +543,7 @@ export const AccountGroupModal = ({
                           <button className="group-action-btn" disabled={busy} title={t('common.confirm')} onClick={() => handleQuotaCustomApply(group)}>✓</button>
                           <button className="group-action-btn" disabled={busy} title={t('common.cancel')} onClick={() => { clearErrors(); setQuotaCustomModeId(null); }}>✗</button>
                         </div>
-                      ) : <SingleSelectDropdown className="group-quota-dropdown" menuClassName="group-quota-dropdown-menu"
+                      ) : <SingleSelectDropdown variant="compact" className="group-quota-dropdown" menuClassName="group-quota-dropdown-menu"
                         value={quotaValue} options={quotaOptions} disabled={busy || loading || loadFailed || deleteConfirmId === group.id}
                         ariaLabel={t('accounts.groups.quotaRefresh')} menuWidth={168} menuMaxHeight={260}
                         onChange={(value) => handleQuotaSelectChange(group, value)} />}
@@ -602,24 +600,6 @@ export interface UniversalGroupAccountPickerModalProps {
   onConfirm: (payload: { accountIds: string[] }) => Promise<void> | void;
 }
 
-const groupAccountPresentations = {
-  claude_manager: buildClaudeAccountPresentation,
-  github_copilot: buildGitHubCopilotAccountPresentation,
-  windsurf: buildWindsurfAccountPresentation,
-  cursor: buildCursorAccountPresentation,
-  kiro: buildKiroAccountPresentation,
-  trae: buildTraeAccountPresentation,
-  trae_cn: buildTraeAccountPresentation,
-  trae_solo: buildTraeAccountPresentation,
-  trae_solo_cn: buildTraeAccountPresentation,
-  codebuddy: buildCodebuddyAccountPresentation,
-  codebuddy_cn: buildCodebuddyAccountPresentation,
-  workbuddy: buildWorkbuddyAccountPresentation,
-  workbuddy_ai: (...[account, t]: Parameters<typeof buildWorkbuddyAccountPresentation>) =>
-    buildWorkbuddyAccountPresentation(account, t, false, true),
-  zcode: buildZcodeAccountPresentation,
-};
-
 export function UniversalGroupAccountPickerModal({
   isOpen,
   targetGroup,
@@ -631,7 +611,8 @@ export function UniversalGroupAccountPickerModal({
 }: UniversalGroupAccountPickerModalProps) {
   const { t } = useTranslation();
   useEscClose(isOpen, onClose);
-  const preservePlanText = ['cursor', 'windsurf', 'qoder', 'grok'].includes(platform) || platform.startsWith('trae');
+  const planPlatform = platform === 'github_copilot' ? 'github-copilot' : normalizePlatform(platform);
+  const preservePlanText = ['cursor', 'windsurf', 'qoder', 'qoder_cn', 'grok'].includes(platform) || platform.startsWith('trae');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
@@ -659,16 +640,15 @@ export function UniversalGroupAccountPickerModal({
   const visibleAccounts = useMemo(() => {
     if (!targetGroup) return [];
     const queryText = query.trim().toLowerCase();
-    let next = [...accounts].sort((a, b) => {
-      const aName = (a.email || a.name || a.id || '').toLowerCase();
-      const bName = (b.email || b.name || b.id || '').toLowerCase();
-      return aName.localeCompare(bName);
-    });
+    const getIdentity = (account: typeof accounts[number]) => platform === 'gemini_desktop'
+      ? getGeminiAccountIdentity(account as GeminiDesktopAccount) || account.id
+      : account.email || account.name || account.id;
+    const next = [...accounts].sort((a, b) => getIdentity(a).toLowerCase().localeCompare(getIdentity(b).toLowerCase()));
 
     if (!queryText) return next;
 
     return next.filter((account) => {
-      const email = (account.email || '').toLowerCase();
+      const email = getIdentity(account).toLowerCase();
       const name = (account.name || account.displayName || account.username || '').toLowerCase();
       const groupNames = (groupsByAccountId.get(account.id) || [])
         .map((g) => g.name.toLowerCase())
@@ -680,7 +660,7 @@ export function UniversalGroupAccountPickerModal({
         groupNames.includes(queryText)
       );
     });
-  }, [accounts, groupsByAccountId, query, targetGroup]);
+  }, [accounts, groupsByAccountId, platform, query, targetGroup]);
 
   const selectedVisibleCount = useMemo(
     () =>
@@ -812,26 +792,12 @@ export function UniversalGroupAccountPickerModal({
                   displayName = name || account.id || '';
                 }
 
-                const rawPlan = [account.plan_type, account.subscription_tier, account.plan]
-                  .find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
-                const present = groupAccountPresentations[platform as keyof typeof groupAccountPresentations];
-                const presentation = present?.(account as never, t);
-                const badge = platform === 'antigravity' ? getAntigravityTierBadge(account.quota)
-                  : presentation ? { label: presentation.planLabel, className: presentation.planClass }
-                  : { label: rawPlan ?? t('common.unknown'), className: rawPlan ? 'plan-badge-default' : 'unknown' };
-                if (platform === 'qoder') {
-                  badge.label = getQoderPlanBadge(account as QoderAccount);
-                  badge.className = resolveQoderPlanBadgeClass(badge.label);
-                } else if (platform === 'grok') {
-                  badge.label = getGrokPlanBadge(account as GrokAccount) || t('common.none');
-                  badge.className = getGrokPlanBadgeClass(badge.label, account as GrokAccount);
-                } else if (platform === 'minimaxcode') {
-                  badge.label = getMinimaxCodePlanBadge(account as MinimaxCodeAccount) || t('common.unknown');
-                  badge.className = 'free';
-                } else if (platform === 'zed') {
-                  badge.label = getZedPlanBadge(account as ZedAccount);
-                  badge.className = getZedPlanTone((account as ZedAccount).plan_raw);
+                if (planPlatform === 'gemini_desktop') {
+                  displayName = getGeminiAccountIdentity(account as GeminiDesktopAccount) || t('common.unknown');
                 }
+                const badge = planPlatform !== 'codex' && isPlanPlatform(planPlatform)
+                  ? getPlatformPlanBadge(planPlatform, account as Parameters<typeof getPlatformPlanBadge>[1], t)
+                  : undefined;
 
                 return (
                   <label
@@ -849,9 +815,12 @@ export function UniversalGroupAccountPickerModal({
                         {displayName}
                       </span>
                       <div className="group-account-meta">
-                        {platform === 'codex' ? <CodexAccountPlanBadge account={account as CodexAccount} /> : (
-                          <span className={`tier-badge ${badge.className} ${platform === 'antigravity' ? 'group-account-tier-badge' : 'account-picker-plan'}${preservePlanText ? ' raw-value' : ''}`}>
-                            {badge.label}
+                        {planPlatform === 'codex' ? <CodexAccountPlanBadge account={account as CodexAccount} /> : (
+                          <span
+                            className={`tier-badge ${badge?.className ?? 'unknown'} ${planPlatform === 'antigravity' ? 'group-account-tier-badge' : 'account-picker-plan'}${preservePlanText ? ' raw-value' : ''}`}
+                            title={badge?.title || badge?.label || t('common.unknown')}
+                          >
+                            {badge?.label || t('common.unknown')}
                           </span>
                         )}
                         {isUngrouped ? (
@@ -1034,7 +1003,10 @@ export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, on
               disabled={busy || loading || loadFailed}
               value={newName}
               onChange={(e) => { setNewName(e.target.value); clearErrors(); }}
-              onKeyDown={(e) => { if (e.key === 'Enter') handleCreateAndAdd(); }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                if (e.key === 'Enter') handleCreateAndAdd();
+              }}
               placeholder={t('accounts.groups.createAndAdd')}
               maxLength={30}
             />

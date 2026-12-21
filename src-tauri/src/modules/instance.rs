@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::models::{Account, DefaultInstanceSettings, InstanceProfile, InstanceStore};
 use crate::modules;
+use crate::modules::antigravity_paths::profile_state_db;
 use crate::modules::instance_store;
 
 pub use crate::modules::instance_store::{CreateInstanceParams, UpdateInstanceParams};
@@ -77,6 +78,25 @@ pub fn update_default_settings(
     Ok(updated)
 }
 
+/// Update `default_settings.bind_account_id` only if follow-local is still disabled
+/// and another account is currently bound (checked atomically under `INSTANCE_STORE_LOCK`).
+pub(crate) fn update_default_bind_if_other(account_id: &str) -> Result<bool, String> {
+    let _lock = INSTANCE_STORE_LOCK.lock().map_err(|_| "无法获取实例锁")?;
+    let mut store = load_instance_store()?;
+    let settings = &mut store.default_settings;
+    if settings.follow_local_account
+        || !settings
+            .bind_account_id
+            .as_deref()
+            .is_some_and(|bound| bound != account_id)
+    {
+        return Ok(false);
+    }
+    settings.bind_account_id = Some(account_id.to_string());
+    save_instance_store(&store)?;
+    Ok(true)
+}
+
 pub fn get_default_user_data_dir() -> Result<PathBuf, String> {
     modules::antigravity_paths::default_user_data_dir()
 }
@@ -133,10 +153,6 @@ fn ensure_profile_global_storage(profile_dir: &Path) -> Result<PathBuf, String> 
 }
 
 pub(crate) const IDE_INITIALIZATION_REQUIRED: &str = "ANTIGRAVITY_IDE_INITIALIZATION_REQUIRED";
-
-fn profile_state_db(profile_dir: &Path) -> PathBuf {
-    profile_dir.join("User").join("globalStorage").join("state.vscdb")
-}
 
 fn ide_state_db_ready(profile_dir: &Path) -> Result<Option<bool>, String> {
     let path = profile_state_db(profile_dir);
@@ -222,8 +238,8 @@ pub fn inject_account_to_profile_with_account(
     profile_dir: &Path,
     account: &Account,
 ) -> Result<(), String> {
-    let db_path = ensure_state_db_for_injection(profile_dir)?;
-    modules::db::inject_account_token_to_path(&db_path, account).map(|_| ())
+    ensure_state_db_for_injection(profile_dir)?;
+    modules::db::inject_ide_account_to_profile(profile_dir, account, || Ok(()))
 }
 
 pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, String> {
@@ -312,11 +328,7 @@ pub fn create_instance(params: CreateInstanceParams) -> Result<InstanceProfile, 
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: None,
         launch_mode: crate::models::InstanceLaunchMode::App,
         app_speed: crate::models::codex::CodexAppSpeed::Standard,
@@ -427,7 +439,7 @@ pub fn update_instance_after_start(instance_id: &str, pid: u32) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -443,7 +455,7 @@ pub fn update_instance_pid(instance_id: &str, pid: Option<u32>) -> Result<Instan
         }
     }
     let updated = updated.ok_or("实例不存在")?;
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 
@@ -452,7 +464,7 @@ pub fn update_default_pid(pid: Option<u32>) -> Result<DefaultInstanceSettings, S
     let mut store = load_instance_store()?;
     store.default_settings.last_pid = pid;
     let updated = store.default_settings.clone();
-    save_instance_store(&store)?;
+    instance_store::record_process_state(INSTANCES_FILE, save_instance_store(&store));
     Ok(updated)
 }
 

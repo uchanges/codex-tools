@@ -7,13 +7,19 @@ English · [Portuguese (BR)](README.pt-br.md) · [한국어](README.ko.md) · [�
 [![GitHub release](https://img.shields.io/github/v/release/jlcodes99/cockpit-tools?style=flat)](https://github.com/jlcodes99/cockpit-tools/releases)
 [![GitHub issues](https://img.shields.io/github/issues/jlcodes99/cockpit-tools)](https://github.com/jlcodes99/cockpit-tools/issues)
 
-A **universal AI IDE account management tool**, currently supporting **Antigravity IDE**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Grok CLI**, **CodeBuddy**, **CodeBuddy CN**, **Qoder**, **Trae**, **TraeWork**, **Trae CN**, **TraeWork CN**, **Zed**, **ZCode**, and **WorkBuddy AI**, with multi-instance parallel workflows.
+A **universal AI IDE account management tool**, currently supporting **Antigravity IDE**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Grok CLI**, **CodeBuddy**, **CodeBuddy CN**, **Qoder**, **Qoder CN**, **Trae**, **TraeWork**, **Trae CN**, **TraeWork CN**, **Zed**, **ZCode**, **T3 Code**, **Orca**, and **WorkBuddy AI**, with multi-instance parallel workflows.
 
 > Designed to help users efficiently manage multiple AI IDE accounts, this tool supports one-click switching, quota monitoring, wake-up tasks, and multi-instance parallel runs, helping you fully utilize resources from different accounts.
 
-**Features**: One-click Switch · Multi-account Management · Multi-instance · Quota Monitoring · Wake-up Tasks · Plugin Integration · GitHub Copilot Management · Windsurf Management · Kiro Management · Cursor Management · Grok CLI Management · CodeBuddy Management · CodeBuddy CN Management · Qoder Management · Trae Suite Management · Zed Management · ZCode Management
+**Features**: One-click Switch · Multi-account Management · Multi-instance · Quota Monitoring · Wake-up Tasks · Plugin Integration · GitHub Copilot Management · Windsurf Management · Kiro Management · Cursor Management · Grok CLI Management · CodeBuddy Management · CodeBuddy CN Management · Qoder / Qoder CN Management · Trae Suite Management · Zed Management · ZCode Management
 
 **WorkBuddy AI** (macOS and Windows) supports browser sign-in, import from the desktop app or JSON, credit balance, and desktop account switching.
+
+**Gemini Desktop** (macOS only) supports sign-in, quota and AI credit tracking, account switching and launch, and JSON import and export for account notes.
+
+**T3 Code** offers one overview for linked provider accounts. Add, remove, or set a default account and check its subscription and available quota. When T3 Code is running, the composer can show the current account's quota.
+
+**Orca** supports default-instance provider account bindings across nine supported platforms (including the local Codex API Service), workspace and per-agent runtime overrides, account proxy synchronization, importing local Orca Codex and Claude Code profiles, local Token Usage analytics, and Dashboard / system tray quota views.
 
 **Languages**: Supports 18 languages
 
@@ -69,6 +75,7 @@ A brand new visual dashboard providing a one-stop status overview:
 
 - **One account list**: Open the launch dialog from an account and choose Antigravity, Antigravity IDE, or the official CLI (`agy`). Switch accounts on its own or launch after switching. The CLI supports a working directory.
 - **Shared sign-in**: Starting with IDE 2.6, the default IDE, the App in system credential mode, and `agy` using Google sign-in can share credentials. Older IDE versions use a separate local sign-in.
+- **Separate CLI sign-in** — Choose an account → Antigravity CLI → **Use a separate CLI sign-in** → **Launch separately**. Keep account A on desktop while running B and C in separate official `agy` sessions (1.5.22 or newer). Each account has its own home folder, settings, history and local sign-in file. You can still choose the working directory. Moving an account to the recycle bin attempts to remove its sign-in file, leaving history and running processes alone. Shared sign-in remains the default.
 - **Multiple Import Methods**: OAuth, Refresh Token, Plugin Sync
 - **Wake-up Tasks**: Schedule AI model wake-ups to trigger quota reset cycles in advance
 
@@ -96,6 +103,7 @@ Older IDE versions with separate SQLite sign-ins can run multiple instances unde
 - **Plan Recognition**: Automatically identifies account Plan types (Basic, Plus, Team, etc.)
 - **Native next-step predictions (Tab)**: An optional Codex enhancement for local API connections, disabled by default, using the current conversation’s provider and model with additional API usage. Save and restart the target Codex instance through Cockpit to apply it; see the [feature guide](docs/codex-native-predictions.md).
 - **ChatGPT official authorization**: Link independent OpenAI Sign in with ChatGPT access to an existing Codex account in a dedicated dialog by choosing official access under API Service → Manage members (Add accounts). The authorization URL and manual callback field appear automatically on opening. Copy the link, use an incognito window or submit the callback manually. The authorization dialog can be cancelled; authorizing an unjoined account only saves access and does not add it to the service. Compact badges on cards and account rows highlight valid linked authorization regardless of API Service membership; service membership is shown separately. Selecting Official first in API Service prefers the linked official grant. Recoverable authorization, route or connection failures first try the same account’s original local OAuth route, then follow the existing pool rules within the current key’s scope. Local only preserves an explicit choice. Fallback retains the grant and still checks account, model, quota, concurrency and proxy limits. Requests with output or uncertain execution are not replayed. Eligibility rejection pauses the official route until a successful check or new authorization; transient failures use bounded backoff before trying official access again. Official access sends at the default speed, omitting Fast/Ultrafast overrides. This adaptation is not an authorization rejection and does not trigger fallback or pause the model. If an actual error later causes local fallback, the original speed selection is retained, subject to local upstream support. Logs identify the original speed, the official default-speed adaptation, source account, actual rejections, preflight or paused-route skips, local attempts, upstream request IDs and final results. Upstream tier feedback is kept separately without assuming acceleration. Pelican tests and manual or scheduled wakeups prefer the original account’s linked official third-party authorization, regardless of service membership or whether API Service is running. Unlinked accounts keep their existing route. Pelican and wakeups still report an unusable linked grant instead of silently using the original credential, switching accounts or generating again. Service members keep the original account identity. A row dropdown between the name and priority selects Official first or Local only without moving other fields. Choosing Official first reuses access or opens OAuth; success updates the draft and cancellation keeps the prior route. Checkboxes and Save never open a guide; Save commits membership and access together. This version removes automatic official-authorization prompts on startup, page entry and ordinary account additions, as well as new-feature reminders. Accounts without official access use the local gateway by default; explicit existing access modes are preserved. Names, plans, quotas and groups continue to use the original account data. Codex client sign-in, account switching and instance binding are unchanged. Both credential sets are encrypted separately and refresh automatically. Initial consent saves and binds access directly; authorization and joining require no model selection, wakeup or test inference. Removing a service member retains its grant and last access mode for reuse with renewal when needed. Authorization is an additional capability on the original account; rows offer only Authorize or Manage access. Management and reauthorization never automatically join the service. Switching connection methods retains membership, key scopes and priorities. Removing official access explicitly either switches to the local gateway or pauses the retained member. Pause affects only the current API Service: the Rust engine blocks new requests to the member without changing client sign-in. Only explicit service removal removes the member. Authorization checks do not generate replies. Website revocation is detected during a check, request or renewal; no live revocation notification is provided. Image generation is blocked on the official route. The Rust native engine uses the official public Responses HTTP/SSE endpoint and supports local function/custom tools, client tool discovery and returned tool results. Clients execute tools; the gateway does not perform local operations for them. Client WebSockets bridge to HTTP/SSE; continuation uses local history checked against the caller and account, while unknown `previous_response_id` values still require complete `input`. The plan route does not provide compact, audio or unsupported hosted tools. Unknown subscriptions are not labeled Free. Local request and token statistics cover this service only; review remaining plan usage and manage access in ChatGPT settings.
+- **Tool Search in mixed pools**: If a third-party Responses account offers the same model ID without advertising Tool Search, Codex may inline tool definitions in the first request. To reserve that model for local Codex OAuth, open **Block Models** in API Service and add its ID (for example, `gpt-6.3-astra`) to each conflicting provider account. This applies across keys and leaves other models on those accounts available. To restrict just one client, give it a dedicated key and select compatible accounts under **Account Rotation Scope → Custom Account Pool**.
 - **Automatic capability fallback**: If an account cannot handle a requested capability, API Service selects a compatible account within the current key’s authorized pool without a separate switch or backup list. Model mappings, quota and concurrency limits remain in effect; unknown capabilities first reach the current upstream, without paid probes. Switching sends necessary conversation content and consumes the destination account’s quota, with evidence retained in request details. Only definite pre-execution rejection with complete, safely portable history permits replacement. Partial or uncertain execution, private files, vector stores, containers and incompatible ciphertext are never discarded for a retry. Files, vector-store and container management endpoints are outside this feature.
 - **Claude model gateways**: Select Anthropic Messages in Codex model providers, enter the gateway URL and key, and choose `x-api-key` or Bearer authentication. Import Claude Code settings or Desktop Gateway JSON from the clipboard, fetch model IDs or enter them manually, then add the corresponding API-key account to API Service. Models appear in the service catalog and managed Codex model picker. Claude protocol behavior follows CLIProxyAPI `9717e325`: Rust supports streaming replies, client tool discovery, function/custom/namespace and MCP tool results, web-search result/citation replay, `/responses/compact` and inline compaction. Search results are cached within caller, account and session scopes so replay can retain Claude-specific fields omitted by Codex history. Compaction uses the selected Claude model to summarize the context and retain reusable continuation state. Client tools such as terminal commands, file edits and multiple agents still execute in Codex under its permission controls. Structured outputs use format instructions without a strict JSON Schema guarantee; web search requires upstream tool support, and the Claude adapter does not add server-side capabilities such as image generation that the upstream does not provide.
 - **API Service**: Runs exclusively in Rust inside the host, with Responses HTTP/SSE/WebSocket, context compaction, Chat Completions, Claude, Gemini and Ollama compatibility. Existing Go/legacy selections migrate automatically while retaining account pools, proxies, settings, ports, API keys and saved history. Instance gateways remain isolated by profile. The Go engine and engine switch are removed; no Go toolchain or sidecar is needed.
@@ -107,11 +115,17 @@ Older IDE versions with separate SQLite sign-ins can run multiple instances unde
 
 #### 3.1 Codex Multi-Instance
 
+**Windows plugin sign-in**  Windows may open the default instance for a browser callback to `codex://`. If the initiating instance stays disconnected and the default instance logs `pending_state_missing`, start and finish the connection with the intended account in the default instance. For GitHub access in a separate instance, configure and authorize GitHub MCP Server (STDIO) there. This leaves the desktop GitHub plugin disconnected. Keep callback URLs private.
+
 Codex also supports parallel multi-instance usage. For example, open two Codex instances, bind different accounts, and handle different projects independently.
 
 - **Isolated Accounts**: Each instance binds a different account and runs independently
 - **Parallel Projects**: Run multiple tasks/projects at the same time
 - **Argument Isolation**: Custom instance directory and launch arguments
+- **Batch resume** lets you choose **All sessions running before shutdown** in Multi-Instance → Session resume. Enable it for a desktop instance and enter a prompt. When Cockpit switches accounts, restarts the instance, or stops and later starts it, it checks foreground and background sessions individually. Only turns interrupted by that stop and still pending receive a prompt. Finished, superseded, active and waiting tasks are skipped.
+- **Automatic switching during tasks** is off by default. With auto-switch and launch on switch enabled for the default desktop, turn it on in Quick Settings. When a quota threshold is reached and an eligible account is available, the countdown lets you cancel or wait for idle. This switch targets interrupted sessions using the enabled resume prompt or a default prompt. The original four targets keep their behavior for other operations.
+
+Launch progress shows each result. Cancel pending prompts or retry an individual session after a confirmed failure. Check the original session if delivery is uncertain. Cockpit never resends an unconfirmed submission. These options require a desktop started by Cockpit. Incomplete activity checks defer automatic switching.
 
 > ![Codex Instances](docs/images/codex_instances.png)
 
@@ -310,6 +324,7 @@ These are the most common security questions answered directly:
   - system application data under `com.jlcodes.cockpit-tools`: host WebView state and related data; historical `com.antigravity.cockpit-tools` directories are used only for legacy data imports
 - **Grok CLI credentials are not encrypted**: access and refresh tokens are stored locally as plaintext JSON and rely primarily on operating-system account isolation and local file permissions. On Unix systems, credential directories are set to `0700` and credential files to `0600`. Redacted exports contain no tokens and cannot serve as sign-in backups.
 - **WebSocket is local-only by default**: binds to `127.0.0.1`, default port `19528`; you can disable it or change the port in Settings.
+  Fallback ports also bind only to `127.0.0.1`. WSL plugins cannot connect via the Windows host’s LAN or virtual adapter address. Run the plugin on Windows or use a WSL network configuration that supports Windows loopback access.
 - **When network access happens**: OAuth login, token refresh, quota fetching, update checks, and other official API requests.
 - **macOS privacy permission prompts**: after you start Codex/agent from Cockpit Tools, if an agent-run shell command accesses protected folders such as Desktop, Documents, Downloads, or Photos, macOS may show the request as "Cockpit Tools would like to access...". This happens because those commands are child processes launched by Cockpit Tools, so macOS attributes the request to the host app; it does not by itself mean the Cockpit Tools main process is actively scanning those folders. Grant access only when you trust the current agent task and the commands it is going to run. If unsure, deny the prompt or run the project from a normal working directory first.
 - **Practical safety tips**:
@@ -328,7 +343,7 @@ To switch the Antigravity desktop app and the `agy` CLI that shares its system c
 ```
 
 - `runtime_target: "antigravity"`: reuses desktop authentication rules; version 2.0 and later write the system credential and synchronize the desktop fallback file `~/.gemini/jetski-standalone-oauth-token` and the initialized `agy` session. Credential files preserve `id_token` and use `0600` permissions on Unix. Older desktop App versions write local SQLite login state. The current account, default-instance binding and switch notification are updated only after the credential and fallback writes succeed. A fallback synchronization failure explicitly reports that the system credential was written and asks you to retry.
-- `launch_on_switch`: only supported with `"antigravity"`, defaults to `false`; the client is neither closed nor started, and a running desktop app may use the new account on its next start. Explicit `true` uses the same close/write/relaunch flow as the desktop UI. Omit this field for IDE requests to keep using existing settings.
+- `launch_on_switch`: only supported with `"antigravity"`. The default `false` leaves clients running as is, and a running desktop app may pick up the account on its next start. Explicit `true` starts or restarts only the desktop app. IDE requests use the saved implicit launch preference and seamless-switch setting.
 - `request_id`: optional; when supplied, receives the corresponding `response.success` or `response.error`. Unsupported targets, credential-write failures and concurrent desktop switches return errors instead of success. A launch failure after a successful credential switch is explicitly reported as a launch error. Invalid targets return `WS_SWITCH_TARGET_INVALID`; supplying a launch policy for an IDE request returns `WS_SWITCH_LAUNCH_POLICY_INVALID`. Concurrent desktop switches return `ANTIGRAVITY_SWITCH_BUSY`, and account-preparation timeouts return `ANTIGRAVITY_SWITCH_PREPARATION_TIMEOUT`.
 - `ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED` means the client credential changed but saving Tools' current-account state failed; retry the switch. A shared sign-in updates the default bindings for both clients.
 
@@ -393,7 +408,7 @@ Go to [GitHub Releases](https://github.com/jlcodes99/cockpit-tools/releases) to 
 *   **Windows x64**: `_x64_en-US.msi` (recommended), `_x64-setup.exe`, or `x64-portable.zip` (extract and run)
 *   **Windows ARM64**: `_arm64-setup.exe`
 
-Extract the Windows portable archive and run the included `Cockpit Tools.exe` (or the bundled main executable). Windows 10/11 with the Microsoft Edge WebView2 Runtime is required. Accounts and settings remain in the current Windows user's data directory and are not moved with the ZIP folder.
+Extract the Windows portable archive and run the included `Cockpit Tools.exe` (or the bundled main executable). Windows 10/11 with the Microsoft Edge WebView2 Runtime is required. Accounts and settings remain in the current Windows user's data directory and are not moved with the ZIP folder. To update, download the new portable ZIP, quit the old version, extract the entire archive and launch from the new folder.
 *   **Linux**: `.deb` (Debian/Ubuntu), `.rpm`, or `.AppImage`
 
 Ubuntu 20.04 cannot install the current `.deb` because its repositories lack `libwebkit2gtk-4.1-0`. The current x64 AppImage binary requires glibc 2.34, and Ubuntu 20.04 provides glibc 2.31. Use Ubuntu 24.04 LTS. See the [Ubuntu 24.04 build guide](docs/build-wsl2-ubuntu24.md) for building from source.
@@ -464,6 +479,8 @@ npm run tauri build
 
 ### Command line
 
+The macOS and Windows desktop packages include `cockpit-cli`. Go to **Settings → About → Command-line tools**, select **Install command**, and use **Add to PATH** if needed. Open a new terminal and run the verification command shown in settings.
+
 Download `cockpit-cli_<version>_linux_<architecture>.tar.gz` from a [GitHub Release](https://github.com/jlcodes99/cockpit-tools/releases) with CLI assets. Choose `x86_64` or `aarch64`, extract the archive, and run `./cockpit-cli list codex --json`. Release builds use Ubuntu 22.04 (x86_64) and Ubuntu 24.04 (aarch64). The CLI requires the system OpenSSL 3 runtime and runs without a desktop environment.
 
 You can also run it from source. Scripts can read JSON from stdout with `--json` and check the nonzero exit code and stderr on failure.
@@ -474,17 +491,54 @@ cargo run --locked --package cockpit-cli -- switch codex "your-account-id" --jso
 cargo run --locked --package cockpit-cli -- switch cursor "your-account-id" --json
 ```
 
+#### Account automation
+
+Run these commands as the same user on the machine running a Cockpit Tools desktop app with a matching automation protocol version. If you use a development profile or custom data directory, point the CLI at that same configuration. The Codex API Service can stay off.
+
+```bash
+cockpit-cli account platforms --json
+cockpit-cli account list codex --json
+cockpit-cli account quota codex "account-id" --json
+cockpit-cli account quota codex "account-id" --refresh --json
+cockpit-cli account switch cursor "account-id" --json
+cockpit-cli account list codebuddy_cn --json
+cockpit-cli account list codebuddy_cn_cli --json
+cockpit-cli account quota codebuddy_cn_cli "account-id" --refresh --json
+cockpit-cli account switch codebuddy_cn_cli "account-id" --json
+cockpit-cli api-service members --json
+cockpit-cli api-service add "codex-account-id" --json
+cockpit-cli api-service remove "service-member-account-id" --json
+```
+
+- `account platforms` lists the supported target IDs. `account list` returns account IDs, display details, original plan names, and tags. Use an exact account ID from the selected target for quota and switching.
+- `account quota` reads saved quota data. Use `--refresh` for accounts that support live refresh. The response has a `quota.status` of `available`, `stale`, `failed`, or `unavailable`. The fields in `quota.data` depend on the platform.
+- `account switch <target> <account ID> --json` runs the target client's normal account switch. Add `--launch` to explicitly start or restart it, for example `cockpit-cli account switch codex <account ID> --launch --json`. Run `cockpit-cli account codex-status --json` to verify the default Codex instance's binding and running state. Check the returned `effect`, `warnings`, or error code.
+- `cockpit-cli t3code instances --json` lists T3 Code instances. `cockpit-cli t3code providers --json` shows the default instance's provider bindings, eligible accounts, and cached quota. `cockpit-cli t3code switch antigravity <account ID> --json` changes the default Antigravity provider account. Use `--instance` for a named T3 Code instance or `--provider` for a provider instance. An account already bound to a parallel provider can be queued for promotion.
+- `account list` for either `codebuddy_cn` or `codebuddy_cn_cli` lists all saved Chinese-site accounts with cached credit summaries. Both targets return the same `account quota` response with `platform` set to `codebuddy_cn`. Use `--refresh` to fetch fresh data. `quota.data` includes the remaining credits, the credits expiring within 24 hours, and the next known expiry in epoch milliseconds. `unlimited: true` means the account has unlimited quota. `expiryComplete: false` means expiry data is incomplete.
+- Both queries include `rateLimit` from existing model probe results and associated local WorkBuddy logs. Entries include the model when known, the expected reset time `resetAtMs`, and the confirmed recovery time `recoveredAtMs`. `reset_elapsed` means the expected reset time passed and recovery is pending confirmation. `not_observed` means there are no recent records. `unavailable` means the records could not be read. Queries do not trigger a model probe.
+- `account switch codebuddy_cn_cli` requires CodeBuddy Code CLI to be installed and a running Cockpit desktop version that supports this target. Use an account ID from the list to launch the Chinese-site CLI in Cockpit's configured terminal. The selection applies to that launch only. `cli_launch_dispatched` means the launch command was handed to the terminal.
+- `api-service members` returns the global member list with member and source IDs, routing mode, and paused status. `add` adds saved Codex accounts under the existing local access rules and reports added IDs and skip reasons. `remove` takes the member's `accountId`, reports the IDs it removed, and keeps the saved accounts.
+- The new commands write JSON to stdout. Use `--json` for compact, single-line output. Failures use a nonzero exit code and stderr. The original top-level `list` and `switch` retain their existing standalone platform support.
+
+#### Local MCP and Agent Skill
+
+After installing the CLI, use **Copy setup prompt** to configure MCP and the Skill together in an AI client on the same computer. The individual setup prompts are also available. `check_connection` in MCP or `cockpit-cli doctor --json` verifies the connection to the Cockpit desktop app for the configured data profile.
+
+On macOS or Windows, install or update the command under **Settings → About → Command-line tools**, then copy the **Codex MCP** or **MCP JSON** configuration into your client. To configure a local MCP client manually, launch `cockpit-cli mcp` using the absolute path to the CLI. For example, in Codex:
+
+```bash
+codex mcp add cockpit-tools -- "/absolute/path/to/cockpit-cli" mcp
+```
+
+Account operations use the Cockpit desktop app running on the same machine, under the same OS user and data profile. The tools list platforms and accounts, read stored quota, request live refreshes, switch accounts, and list, add or remove Codex API Service members. `list_platforms` also works against the CLI's own supported target list. Switches can start or restart clients and return the actual effect and warnings.
+
+Select **Export skill** to save `SKILL.md`, or run `cockpit-cli skill` to get the same [cockpit-local skill](skills/cockpit-local/SKILL.md). Save the file in a `cockpit-local` skill directory used by your client. The skill can use the connected MCP server or invoke the equivalent CLI commands with `--json`.
+
 ---
 
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=jlcodes99/cockpit-tools&type=Date)](https://star-history.com/#jlcodes99/cockpit-tools&Date)
-
----
-
-## Community
-
-Newly created Telegram chat group: [Join the group](https://t.me/+Y8gMv4SlZUU2MWY1)
 
 ---
 

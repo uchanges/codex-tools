@@ -9,6 +9,10 @@ use std::path::PathBuf;
 const TRAY_LAYOUT_FILE: &str = "tray_layout.json";
 
 pub const PLATFORM_ANTIGRAVITY: &str = "antigravity";
+#[cfg(target_os = "macos")]
+pub const PLATFORM_GEMINI_DESKTOP: &str = "gemini_desktop";
+pub const PLATFORM_T3CODE: &str = "t3code";
+pub const PLATFORM_ORCA: &str = "orca";
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_CLAUDE_MANAGER: &str = "claude_manager";
 pub const PLATFORM_ZED: &str = "zed";
@@ -20,6 +24,7 @@ pub const PLATFORM_GROK: &str = "grok";
 pub const PLATFORM_CODEBUDDY: &str = "codebuddy";
 pub const PLATFORM_CODEBUDDY_CN: &str = "codebuddy_cn";
 pub const PLATFORM_QODER: &str = "qoder";
+pub const PLATFORM_QODER_CN: &str = "qoder_cn";
 pub const PLATFORM_ZCODE: &str = "zcode";
 pub const PLATFORM_TRAE: &str = "trae";
 pub const PLATFORM_TRAE_SOLO: &str = "trae_solo";
@@ -28,7 +33,7 @@ pub const PLATFORM_TRAE_SOLO_CN: &str = "trae_solo_cn";
 pub const PLATFORM_WORKBUDDY: &str = "workbuddy";
 pub const PLATFORM_MINIMAX_CODE: &str = "minimaxcode";
 
-pub const SUPPORTED_PLATFORM_IDS: [&str; 2] = [PLATFORM_CODEX, PLATFORM_ANTIGRAVITY];
+pub const SUPPORTED_PLATFORM_IDS: &[&str] = &[PLATFORM_CODEX, PLATFORM_ANTIGRAVITY];
 
 pub fn is_supported_platform(id: &str) -> bool {
     matches!(
@@ -135,7 +140,7 @@ fn sanitize_platform_ids(ids: &[String]) -> Vec<String> {
 
 fn normalize_order(ids: &[String]) -> Vec<String> {
     let mut ordered = sanitize_platform_ids(ids);
-    for default_id in SUPPORTED_PLATFORM_IDS {
+    for &default_id in SUPPORTED_PLATFORM_IDS {
         if !ordered.iter().any(|id| id == default_id) {
             ordered.push(default_id.to_string());
         }
@@ -241,7 +246,7 @@ fn get_available_entry_ids(groups: &[TrayLayoutGroup]) -> Vec<String> {
         }
     }
 
-    for platform in SUPPORTED_PLATFORM_IDS {
+    for &platform in SUPPORTED_PLATFORM_IDS {
         if grouped_platforms.contains(platform) {
             continue;
         }
@@ -349,10 +354,16 @@ pub fn is_platform_enabled(platform_id: &str) -> bool {
     if !is_supported_platform(platform_id) {
         return false;
     }
-    !load_tray_layout()
-        .disabled_platform_ids
-        .iter()
-        .any(|id| id.trim() == platform_id.trim())
+    let disabled = load_tray_layout().disabled_platform_ids;
+    let normalize = |id: &str| match id.trim() {
+        "antigravity_ide" => Some("antigravity_ide"),
+        "codex_api_service" => Some("codex_api_service"),
+        id => normalize_platform_id(id),
+    };
+    let Some(normalized) = normalize(platform_id) else {
+        return false;
+    };
+    !disabled.iter().any(|id| normalize(id) == Some(normalized))
 }
 
 pub fn load_tray_layout() -> TrayLayoutConfig {
@@ -413,10 +424,18 @@ pub fn save_tray_layout(
         None
     };
     let hidden_platform_ids = hidden_platform_ids
-        .or_else(|| existing.as_ref().map(|config| config.hidden_platform_ids.clone()))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|config| config.hidden_platform_ids.clone())
+        })
         .unwrap_or_default();
     let disabled_platform_ids = disabled_platform_ids
-        .or_else(|| existing.as_ref().map(|config| config.disabled_platform_ids.clone()))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|config| config.disabled_platform_ids.clone())
+        })
         .unwrap_or_default();
 
     let normalized = normalize_config(TrayLayoutConfig {
@@ -467,7 +486,12 @@ mod tests {
     #[test]
     fn existing_layouts_keep_only_supported_platforms() {
         let normalized = normalize_config(TrayLayoutConfig {
-            tray_platform_ids: vec!["cursor".into(), "codex".into(), "antigravity".into()],
+            tray_platform_ids: vec![
+                "cursor".into(),
+                "gemini_desktop".into(),
+                "codex".into(),
+                "antigravity".into(),
+            ],
             platform_groups: vec![TrayLayoutGroup {
                 id: "my-tools".into(),
                 name: "My tools".into(),
@@ -488,7 +512,17 @@ mod tests {
         assert_eq!(SUPPORTED_PLATFORM_IDS, ["codex", "antigravity"]);
         assert!(is_supported_platform("antigravity_ide"));
         assert!(is_supported_platform("codex_api_service"));
-        for removed in ["claude", "cursor", "github_copilot", "trae_solo", "workbuddy_ai"] {
+        for removed in [
+            "claude",
+            "cursor",
+            "gemini_desktop",
+            "github_copilot",
+            "orca",
+            "qoder_cn",
+            "t3code",
+            "trae_solo",
+            "workbuddy_ai",
+        ] {
             assert!(!is_platform_enabled(removed));
         }
     }

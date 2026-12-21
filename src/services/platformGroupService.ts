@@ -18,6 +18,7 @@ export type { AccountGroup };
 export function normalizePlatform(platform: string): string {
   const trimmed = platform.trim().toLowerCase();
   if (trimmed === 'gemini' || trimmed === 'antigravity_ide') return 'antigravity';
+  if (trimmed === 'gemini-desktop' || trimmed === 'geminidesktop') return 'gemini_desktop';
   if (trimmed === 'codex_api_service') return 'codex';
   if (trimmed === 'claude') return 'claude_manager';
   return trimmed;
@@ -158,6 +159,26 @@ export function renamePlatformGroup(
   });
 }
 
+export function orderGroupsByIds<T extends { id: string }>(
+  groups: readonly T[],
+  orderedGroupIds: readonly string[],
+): T[] {
+  if (orderedGroupIds.length === 0) return [...groups];
+  const groupMap = new Map(groups.map((g) => [g.id, g]));
+  const reordered: T[] = [];
+  for (const id of orderedGroupIds) {
+    const g = groupMap.get(id);
+    if (g) {
+      reordered.push(g);
+      groupMap.delete(id);
+    }
+  }
+  for (const remaining of groupMap.values()) {
+    reordered.push(remaining);
+  }
+  return reordered;
+}
+
 export function reorderPlatformGroups(
   platform: string,
   orderedGroupIds: string[]
@@ -167,18 +188,7 @@ export function reorderPlatformGroups(
   if (key === 'codex') return codexGroups.reorderCodexGroups(orderedGroupIds);
   return enqueue(async () => {
     const groups = await loadGroupsInternal(key);
-    const groupMap = new Map(groups.map((g) => [g.id, g]));
-    const reordered: AccountGroup[] = [];
-    for (const id of orderedGroupIds) {
-      const g = groupMap.get(id);
-      if (g) {
-        reordered.push(g);
-        groupMap.delete(id);
-      }
-    }
-    for (const remaining of groupMap.values()) {
-      reordered.push(remaining);
-    }
+    const reordered = orderGroupsByIds(groups, orderedGroupIds);
     await saveGroupsInternal(key, reordered);
     return cloneGroups(reordered);
   });

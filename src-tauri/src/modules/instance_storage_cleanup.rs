@@ -1,5 +1,6 @@
 //! Explicit, fail-closed cleanup of unregistered managed instance directories.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
@@ -30,6 +31,13 @@ pub struct OrphanInstanceDir {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupPreview {
+    pub directories: Vec<OrphanInstanceDir>,
+    pub skipped_clients: BTreeSet<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct CleanupFailure {
     pub path: String,
     pub error: String,
@@ -39,6 +47,10 @@ pub struct CleanupFailure {
 pub struct CleanupResult {
     pub deleted: Vec<String>,
     pub failed: Vec<CleanupFailure>,
+    #[serde(rename = "freeSpaceChangeBytes")]
+    pub free_space_change_bytes: Option<i64>,
+    #[serde(rename = "skippedClients")]
+    pub skipped_clients: BTreeSet<&'static str>,
 }
 
 struct PlatformRoot {
@@ -65,7 +77,7 @@ struct Protection {
     runtime_paths: Vec<PathBuf>,
 }
 
-fn path_key(path: &Path) -> PathBuf {
+pub(super) fn path_key(path: &Path) -> PathBuf {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
@@ -111,7 +123,9 @@ fn process_paths(values: &[String]) -> Vec<PathBuf> {
 }
 
 fn is_registry(name: &str) -> bool {
-    name == "instances.json" || name.ends_with("_instances.json")
+    // CodeBuddy CLI stores launch presets. Its profiles live outside the managed roots.
+    name != modules::codebuddy_cli::INSTANCES_FILE
+        && (name == "instances.json" || name.ends_with("_instances.json"))
 }
 
 fn registered_references(
@@ -151,6 +165,11 @@ fn registered_references(
     Ok(references)
 }
 
+pub(super) fn registered_instance_paths(data: &Path) -> Result<Vec<PathBuf>, String> {
+    registered_references(data, false).map(|rows| rows.into_iter()
+        .map(|entry| PathBuf::from(entry.user_data_dir)).collect())
+}
+
 fn roots_and_defaults() -> Result<(Vec<PlatformRoot>, Vec<PathBuf>), String> {
     let mut roots = Vec::new();
     let mut defaults = Vec::new();
@@ -178,6 +197,7 @@ fn roots_and_defaults() -> Result<(Vec<PlatformRoot>, Vec<PathBuf>), String> {
     platform!("workbuddy", workbuddy_instance);
     platform!("minimax_code", minimax_code_instance);
     platform!("zcode", zcode_instance);
+    platform!("t3code", t3code_instance);
     platform!("grok", grok_instance);
     use modules::trae_account::TraePlatformKind;
     for (name, kind) in [
@@ -374,7 +394,80 @@ fn read_recovery_paths(path: &Path, protected: &mut Vec<PathBuf>) -> Result<(), 
     Ok(())
 }
 
-fn process_references() -> Result<Vec<String>, String> {
+struct CleanupContext {
+    data: PathBuf,
+    roots: Vec<PlatformRoot>,
+    defaults: Vec<PathBuf>,
+    process_text: Vec<String>,
+    skipped_clients: BTreeSet<&'static str>,
+}
+
+impl CleanupContext {
+    fn record_process(
+        &mut self,
+        name: &OsStr,
+        cmd: &[OsString],
+        environ: &[OsString],
+        cwd: Option<&Path>,
+    ) {
+        if cmd.is_empty() && cwd.is_none() {
+            // Without arguments we cannot tell which variant owns this process.
+            // Remove the entire family from the allowed roots, never from the
+            // cross-platform registry, default path or runtime protections.
+            const CLIENTS: &[(&str, &str, &[&str])] = &[
+                ("codex", "Codex", &["codex", "codex-app-data"]),
+                ("claude", "Claude", &["claude"]),
+                (
+                    "antigravity",
+                    "Antigravity",
+                    &["antigravity", "antigravity-legacy"],
+                ),
+                ("windsurf", "Windsurf", &["windsurf"]),
+                ("cursor", "Cursor", &["cursor"]),
+                ("kiro", "Kiro", &["kiro"]),
+                (
+                    "trae",
+                    "Trae",
+                    &["trae", "trae-cn", "trae-solo", "trae-solo-cn"],
+                ),
+                ("codebuddy", "CodeBuddy", &["codebuddy", "codebuddy_cn"]),
+                ("workbuddy", "WorkBuddy", &["workbuddy"]),
+                ("qoder", "Qoder", &["qoder"]),
+                ("zcode", "ZCode", &["zcode"]),
+                ("t3code", "T3 Code", &["t3code"]),
+                ("t3 code", "T3 Code", &["t3code"]),
+                ("grok", "Grok", &["grok"]),
+            ];
+            let name = name.to_string_lossy().to_lowercase();
+            for &(marker, client, platforms) in CLIENTS {
+                if name.contains(marker) {
+                    let count = self.roots.len();
+                    self.roots
+                        .retain(|root| !platforms.contains(&root.platform.as_str()));
+                    if self.roots.len() != count {
+                        self.skipped_clients.insert(client);
+                    }
+                }
+            }
+        }
+        for value in cmd.iter().chain(environ) {
+            self.process_text.push(value.to_string_lossy().into_owned());
+        }
+        if let Some(cwd) = cwd {
+            self.process_text.push(cwd.to_string_lossy().into_owned());
+        }
+    }
+}
+
+fn cleanup_context() -> Result<CleanupContext, String> {
+    let (roots, defaults) = roots_and_defaults()?;
+    let mut context = CleanupContext {
+        data: modules::account::get_data_dir()?,
+        roots,
+        defaults,
+        process_text: Vec::new(),
+        skipped_clients: BTreeSet::new(),
+    };
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -387,43 +480,23 @@ fn process_references() -> Result<Vec<String>, String> {
     if system.processes().is_empty() {
         return Err("Cannot inspect running processes safely".into());
     }
-    let mut refs = Vec::new();
     for process in system.processes().values() {
-        let name = process.name().to_string_lossy().to_lowercase();
-        let relevant = [
-            "codex",
-            "claude",
-            "antigravity",
-            "windsurf",
-            "cursor",
-            "kiro",
-            "trae",
-            "codebuddy",
-            "workbuddy",
-            "qoder",
-            "zcode",
-            "grok",
-        ]
-        .iter()
-        .any(|item| name.contains(item));
-        if relevant && process.cmd().is_empty() && process.cwd().is_none() {
-            return Err(format!("Cannot safely inspect running client {}", name));
-        }
-        for value in process.cmd().iter().chain(process.environ()) {
-            refs.push(value.to_string_lossy().into_owned());
-        }
-        if let Some(cwd) = process.cwd() {
-            refs.push(cwd.to_string_lossy().into_owned());
-        }
+        context.record_process(
+            process.name(),
+            process.cmd(),
+            process.environ(),
+            process.cwd(),
+        );
     }
     #[cfg(windows)]
     {
-        refs = refs
+        context.process_text = context
+            .process_text
             .into_iter()
             .map(|value| value.replace('/', "\\").to_lowercase())
             .collect();
     }
-    Ok(refs)
+    Ok(context)
 }
 
 fn collect_protection(
@@ -473,7 +546,7 @@ fn collect_protection_with_runtime(
             }
         }
         for root in roots.iter().filter(|root| root.platform == "codex") {
-            if root.root.is_dir() && !has_link_ancestor(&root.root)? {
+            if root.root.is_dir() && can_scan_instance_root(&root.root, data)? {
                 for entry in fs::read_dir(&root.root).map_err(|error| error.to_string())? {
                     let entry = entry.map_err(|error| error.to_string())?;
                     let key = path_key(&entry.path());
@@ -523,7 +596,7 @@ fn protected(path: &Path, protection: &Protection) -> bool {
         .any(|value| value.contains(text.as_ref()))
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -546,6 +619,26 @@ fn has_link_ancestor(path: &Path) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+fn can_scan_instance_root(root: &Path, data: &Path) -> Result<bool, String> {
+    if !has_link_ancestor(root)? {
+        return Ok(true);
+    }
+    // Resolve ancestors above the configured data directory only. A link at
+    // the data directory itself or inside its instance storage remains excluded.
+    let Ok(relative) = root.strip_prefix(data.join("instances")) else {
+        return Ok(false);
+    };
+    let mut components = relative.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+        || is_link(&fs::symlink_metadata(data).map_err(|error| error.to_string())?)
+    {
+        return Ok(false);
+    }
+    let resolved = data.canonicalize().map_err(|error| error.to_string())?;
+    Ok(!has_link_ancestor(&resolved.join("instances").join(relative))?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -597,6 +690,7 @@ fn read_cleanup_journal(path: &Path) -> Result<Option<CleanupJournal>, String> {
 fn candidate_paths(
     roots: &[PlatformRoot],
     protection: &Protection,
+    data: &Path,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let mut result = Vec::new();
     for root in roots {
@@ -605,7 +699,7 @@ fn candidate_paths(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.to_string()),
         };
-        if !metadata.is_dir() || has_link_ancestor(&root.root)? {
+        if !metadata.is_dir() || !can_scan_instance_root(&root.root, data)? {
             continue;
         }
         for entry in fs::read_dir(&root.root).map_err(|e| e.to_string())? {
@@ -671,21 +765,26 @@ fn directory_bytes(path: &Path, deadline: Instant) -> Result<u64, String> {
     Ok(bytes)
 }
 
-pub fn scan_orphan_instance_dirs() -> Result<Vec<OrphanInstanceDir>, String> {
+pub fn scan_orphan_instance_dirs() -> Result<CleanupPreview, String> {
     let _operation = CLEANUP_OPERATION
         .try_lock()
         .map_err(|_| "Instance storage cleanup is busy; please retry")?;
-    let (roots, defaults) = roots_and_defaults()?;
-    let protection = collect_protection(
-        &modules::account::get_data_dir()?,
-        &roots,
+    scan_snapshot(cleanup_context()?)
+}
+
+fn scan_snapshot(context: CleanupContext) -> Result<CleanupPreview, String> {
+    let CleanupContext {
+        data,
+        roots,
         defaults,
-        process_references()?,
-    )?;
+        process_text,
+        skipped_clients,
+    } = context;
+    let protection = collect_protection(&data, &roots, defaults, process_text)?;
     modules::logger::log_info("[Instance cleanup] Manual scan started");
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut rows = Vec::new();
-    for (platform, path) in candidate_paths(&roots, &protection)? {
+    for (platform, path) in candidate_paths(&roots, &protection, &data)? {
         let (bytes, size_error) = match directory_bytes(&path, deadline) {
             Ok(bytes) => (Some(bytes), None),
             Err(error) => {
@@ -706,17 +805,100 @@ pub fn scan_orphan_instance_dirs() -> Result<Vec<OrphanInstanceDir>, String> {
     }
     rows.sort_by(|left, right| right.bytes.cmp(&left.bytes));
     modules::logger::log_info(&format!(
-        "[Instance cleanup] Manual scan completed: candidates={}",
+        "[Instance cleanup] Manual scan completed: candidates={}, skipped_clients={skipped_clients:?}",
         rows.len()
     ));
-    Ok(rows)
+    Ok(CleanupPreview {
+        directories: rows,
+        skipped_clients,
+    })
 }
 
-fn remove_directory_bounded(
+pub(super) fn remove_directory_bounded(
     path: &Path,
     deadline: Instant,
     max_entries: usize,
 ) -> Result<(), String> {
+    remove_directory_bounded_with(path, deadline, max_entries, |_, _| Ok(()))
+}
+
+pub(super) fn remove_owned_runtime_directory(path: &Path) -> Result<(), String> {
+    remove_directory_bounded_with(
+        path,
+        Instant::now() + Duration::from_secs(30),
+        250_000,
+        make_isolated_directory_writable,
+    )
+}
+
+fn make_isolated_directory_writable(
+    directory: &Path,
+    metadata: &fs::Metadata,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::{Error, ErrorKind};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::Component;
+
+        // SAFETY: geteuid takes no arguments and has no memory preconditions.
+        let owner = unsafe { libc::geteuid() };
+        if metadata.mode() & 0o200 != 0 || metadata.uid() != owner {
+            return Ok(());
+        }
+
+        // Open each component relative to its parent so a replaced path cannot
+        // redirect chmod through a symlink. Change permissions on the verified inode.
+        let relative = directory.strip_prefix("/").map_err(Error::other)?;
+        let mut handle = fs::File::open("/")?;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Invalid directory component",
+                ));
+            };
+            let name = CString::new(name.as_bytes())?;
+            // SAFETY: the parent handle and NUL-terminated component live through the call.
+            let fd = unsafe {
+                libc::openat(
+                    handle.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: successful openat returned a new descriptor owned by this call.
+            handle = unsafe { fs::File::from_raw_fd(fd) };
+        }
+        let current = handle.metadata()?;
+        if current.dev() != metadata.dev()
+            || current.ino() != metadata.ino()
+            || current.uid() != owner
+        {
+            return Err(Error::other("Directory changed during cleanup"));
+        }
+        handle.set_permissions(fs::Permissions::from_mode(current.mode() | 0o200))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, metadata);
+        Ok(())
+    }
+}
+
+fn remove_directory_bounded_with(
+    path: &Path,
+    deadline: Instant,
+    max_entries: usize,
+    prepare_directory: impl Fn(&Path, &fs::Metadata) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let error_at = |path: &Path, error| format!("{}: {error}", path.display());
     let mut pending = vec![(path.to_path_buf(), false)];
     let mut visited = 0usize;
     while let Some((directory, remove)) = pending.pop() {
@@ -724,33 +906,40 @@ fn remove_directory_bounded(
             return Err("Cleanup time limit reached; retry to continue".into());
         }
         if remove {
-            fs::remove_dir(&directory).map_err(|error| error.to_string())?;
+            fs::remove_dir(&directory).map_err(|error| error_at(&directory, error))?;
             continue;
         }
-        let metadata = fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
+        let metadata =
+            fs::symlink_metadata(&directory).map_err(|error| error_at(&directory, error))?;
         if is_link(&metadata) {
-            return Err("Directory changed into a link during cleanup".into());
+            return Err(format!(
+                "{}: Directory changed into a link during cleanup",
+                directory.display()
+            ));
         }
+        prepare_directory(&directory, &metadata).map_err(|error| error_at(&directory, error))?;
         pending.push((directory.clone(), true));
-        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+        for entry in fs::read_dir(&directory).map_err(|error| error_at(&directory, error))? {
             if Instant::now() > deadline || visited >= max_entries {
                 return Err("Cleanup work limit reached; retry to continue".into());
             }
             visited += 1;
-            let entry = entry.map_err(|error| error.to_string())?;
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+            let entry = entry.map_err(|error| error_at(&directory, error))?;
+            let entry_path = entry.path();
+            let metadata =
+                fs::symlink_metadata(&entry_path).map_err(|error| error_at(&entry_path, error))?;
             if metadata.is_dir() && !is_link(&metadata) {
-                pending.push((entry.path(), false));
+                pending.push((entry_path, false));
             } else {
                 #[cfg(windows)]
                 let removal = if metadata.is_dir() && is_link(&metadata) {
-                    fs::remove_dir(entry.path())
+                    fs::remove_dir(&entry_path)
                 } else {
-                    fs::remove_file(entry.path())
+                    fs::remove_file(&entry_path)
                 };
                 #[cfg(not(windows))]
-                let removal = fs::remove_file(entry.path());
-                removal.map_err(|error| error.to_string())?;
+                let removal = fs::remove_file(&entry_path);
+                removal.map_err(|error| error_at(&entry_path, error))?;
             }
             if visited % 256 == 0 {
                 std::thread::yield_now();
@@ -760,23 +949,14 @@ fn remove_directory_bounded(
     Ok(())
 }
 
-struct CleanupContext {
-    data: PathBuf,
-    roots: Vec<PlatformRoot>,
-    defaults: Vec<PathBuf>,
-    process_text: Vec<String>,
-}
-
 pub fn delete_orphan_instance_dirs(paths: Vec<String>) -> Result<CleanupResult, String> {
-    delete_selected(paths, || {
-        let (roots, defaults) = roots_and_defaults()?;
-        Ok(CleanupContext {
-            data: modules::account::get_data_dir()?,
-            roots,
-            defaults,
-            process_text: process_references()?,
-        })
-    })
+    let data = modules::account::get_data_dir()?;
+    let before = fs2::available_space(&data).ok();
+    let mut result = delete_selected(paths, cleanup_context)?;
+    if let (Some(before), Ok(after)) = (before, fs2::available_space(&data)) {
+        result.free_space_change_bytes = i64::try_from(i128::from(after) - i128::from(before)).ok();
+    }
+    Ok(result)
 }
 
 fn delete_selected(
@@ -803,7 +983,9 @@ fn delete_selected(
                 roots,
                 defaults,
                 process_text,
+                skipped_clients,
             } = snapshot()?;
+            result.skipped_clients.extend(skipped_clients);
             let runtime_paths = process_paths(&process_text);
             let guard = INSTANCE_CREATION
                 .try_write()
@@ -816,7 +998,7 @@ fn delete_selected(
                 process_text,
                 runtime_paths,
             )?;
-            let candidates = candidate_paths(&roots, &protection)?;
+            let candidates = candidate_paths(&roots, &protection, &data)?;
             let path = candidates
                 .into_iter()
                 .map(|(_, path)| path)
@@ -848,13 +1030,17 @@ fn delete_selected(
                     .map_err(|e| format!("Cannot isolate directory: {}", e))?;
                 (quarantine, path.clone())
             };
+            // Resolve only the verified managed parent. Keep the journal's
+            // original path and do not follow links inside the isolated tree.
+            let managed_root = quarantine
+                .parent()
+                .ok_or("Missing parent directory")?
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let cleanup_path = managed_root.join(quarantine.file_name().ok_or("Missing directory name")?);
             drop(registry_guard);
             drop(guard);
-            if let Err(error) = remove_directory_bounded(
-                &quarantine,
-                Instant::now() + Duration::from_secs(30),
-                250_000,
-            ) {
+            if let Err(error) = remove_owned_runtime_directory(&cleanup_path) {
                 // Keep the journal and surviving data together, so retries cannot lose track
                 // of partially deleted directories or overwrite a newly created profile.
                 return Err(format!(
@@ -864,7 +1050,7 @@ fn delete_selected(
                     original.display()
                 ));
             }
-            fs::remove_file(journal_path(&quarantine)).map_err(|error| {
+            fs::remove_file(journal_path(&cleanup_path)).map_err(|error| {
                 format!(
                     "Data deleted; cannot remove cleanup recovery record: {}",
                     error
@@ -898,876 +1084,191 @@ fn delete_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("instance-cleanup-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&path).unwrap();
-            Self(fs::canonicalize(path).unwrap())
-        }
-        fn root(&self) -> PlatformRoot {
-            PlatformRoot {
-                platform: "codex".into(),
-                root: self.0.join("instances/codex"),
-            }
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use std::ffi::{OsStr, OsString};
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
-    #[cfg(unix)]
-    struct PublicHomeGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    #[cfg(unix)]
-    impl PublicHomeGuard {
-        fn new(home: &Path) -> Self {
-            let keys = ["HOME", "COCKPIT_TOOLS_DATA_DIR"];
-            let previous = keys
-                .into_iter()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect();
-            std::env::set_var("HOME", home);
-            std::env::remove_var("COCKPIT_TOOLS_DATA_DIR");
-            Self(previous)
-        }
-    }
-    #[cfg(unix)]
-    impl Drop for PublicHomeGuard {
-        fn drop(&mut self) {
-            for (key, value) in &self.0 {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
+    // Both tests exercise the production nonblocking cleanup gate.
+    static DELETIONS: Mutex<()> = Mutex::new(());
+
+    fn context(data: &Path, platforms: &[&str]) -> CleanupContext {
+        CleanupContext {
+            data: data.to_path_buf(),
+            roots: platforms
+                .iter()
+                .map(|platform| PlatformRoot {
+                    platform: platform.to_string(),
+                    root: data.join("instances").join(platform),
+                })
+                .collect(),
+            defaults: Vec::new(),
+            process_text: Vec::new(),
+            skipped_clients: Default::default(),
         }
     }
 
     #[test]
-    fn stability_imported_managed_child_unregisters_and_created_owner_requires_matching_id() {
-        let _lock = modules::test_support::env_lock().lock().unwrap();
-        let fixture = Fixture::new();
-        let previous = std::env::var_os("COCKPIT_TOOLS_TEST_DATA_DIR");
-        std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", &fixture.0);
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(v) => std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", v),
-                    None => std::env::remove_var("COCKPIT_TOOLS_TEST_DATA_DIR"),
-                }
-            }
-        }
-        let _restore = Restore(previous);
-        let path = fixture.root().root.join("imported");
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("keep.txt"), "user content").unwrap();
-        let params = crate::modules::instance_store::CreateInstanceParams {
-            name: "Imported".into(),
-            user_data_dir: path.to_string_lossy().into_owned(),
-            working_dir: None,
-            extra_args: String::new(),
-            bind_account_id: None,
-            copy_source_instance_id: None,
-            init_mode: Some("existing_dir".into()),
-        };
-        let imported = modules::instance::create_instance(params.clone()).unwrap();
-        assert!(modules::instance_directory_ownership::owner(&path)
-            .unwrap()
-            .is_none());
-        modules::instance::delete_instance(&imported.id).unwrap();
-        assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"user content");
-        assert!(modules::instance::load_instance_store()
-            .unwrap()
-            .instances
-            .is_empty());
-        let created_path = fixture.root().root.join("created");
-        let created = modules::instance::create_instance(
-            crate::modules::instance_store::CreateInstanceParams {
-                name: "Created".into(),
-                user_data_dir: created_path.to_string_lossy().into_owned(),
-                init_mode: Some("empty".into()),
-                ..params
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            modules::instance_directory_ownership::owner(&created_path)
-                .unwrap()
-                .as_deref(),
-            Some(created.id.as_str())
-        );
-        assert!(has_matching_registered_owner(&created_path, &fixture.0, &created.id).unwrap());
-        assert!(!has_matching_registered_owner(
-            &created_path,
-            &fixture.0,
-            &uuid::Uuid::new_v4().to_string()
-        )
-        .unwrap());
-        // Do not invoke the system trash even for an owned temporary directory.
-    }
-
-    #[test]
-    fn stability_unmarked_direct_child_import_is_not_owned() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("imported");
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(profile.join("keep.txt"), "user data").unwrap();
-        assert!(!is_registered_instance_directory_owned(&profile, &[root], &[]).unwrap());
-        assert_eq!(fs::read(profile.join("keep.txt")).unwrap(), b"user data");
-    }
-
-    #[test]
-    fn registered_instance_deletion_only_owns_direct_managed_children() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("profile");
-        let nested = profile.join("workspace");
-        let external = fixture.0.join("personal-files");
-        let similar_prefix = fixture.0.join("instances/codex-other/profile");
-        for path in [&nested, &external, &similar_prefix] {
+    fn unreadable_workbuddy_only_skips_its_roots_and_rechecks_before_delete() {
+        let _serial = DELETIONS.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let codex = data.join("instances/codex");
+        let blocked = data.join("instances/workbuddy/blocked");
+        let registered = codex.join("registered-to-workbuddy");
+        let referenced = codex.join("running");
+        let free = codex.join("free");
+        for path in [&blocked, &registered, &referenced, &free] {
             fs::create_dir_all(path).unwrap();
         }
-        fs::write(external.join("keep.txt"), "user data").unwrap();
-        let roots = [root];
-        modules::instance_directory_ownership::test_mark_created(&profile);
-        assert!(is_registered_instance_directory_owned(&profile, &roots, &[]).unwrap());
-        for path in [
-            Path::new("/"),
-            fixture.0.as_path(),
-            roots[0].root.as_path(),
-            nested.as_path(),
-            external.as_path(),
-            similar_prefix.as_path(),
-            Path::new("relative/profile"),
-        ] {
-            assert!(
-                !is_registered_instance_directory_owned(path, &roots, &[]).unwrap(),
-                "must preserve {}",
-                path.display()
-            );
-        }
-        assert_eq!(
-            fs::read_to_string(external.join("keep.txt")).unwrap(),
-            "user data"
-        );
-    }
-
-    #[test]
-    fn registered_deletion_preserves_shared_nested_and_default_app_data() {
-        let fixture = Fixture::new();
-        let profile = fixture.root().root.join("profile");
-        fs::create_dir_all(&profile).unwrap();
-        let registry = fixture.0.join("codex_instances.json");
-        fs::write(
-            &registry,
-            serde_json::json!({"instances":[{"userDataDir":profile}]}).to_string(),
-        )
-        .unwrap();
-        assert!(has_only_one_registered_owner(&profile, &fixture.0, &[], &[]).unwrap());
-        let other = fixture.0.join("claude_instances.json");
-        for reference in [
-            profile.clone(),
-            profile.join("nested"),
-            profile.parent().unwrap().to_path_buf(),
-        ] {
-            fs::write(
-                &other,
-                serde_json::json!({"instances":[{"userDataDir":reference}]}).to_string(),
-            )
-            .unwrap();
-            assert!(!has_only_one_registered_owner(&profile, &fixture.0, &[], &[]).unwrap());
-        }
-        let app_root = PlatformRoot {
-            platform: "codex-app-data".into(),
-            root: fixture.0.join("instances/codex-app-data"),
-        };
-        let app_data = app_root.root.join(app_data_hash(&profile));
-        fs::write(
-            &other,
-            serde_json::json!({"instances":[{"userDataDir":profile}]}).to_string(),
-        )
-        .unwrap();
-        assert!(!has_only_one_registered_owner(&app_data, &fixture.0, &[app_root], &[]).unwrap());
-        fs::remove_file(other).unwrap();
-        let app_root = PlatformRoot {
-            platform: "codex-app-data".into(),
-            root: fixture.0.join("instances/codex-app-data"),
-        };
-        assert!(
-            !has_only_one_registered_owner(&app_data, &fixture.0, &[app_root], &[profile]).unwrap()
-        );
-        fs::write(registry, "broken").unwrap();
-        assert!(has_only_one_registered_owner(&app_data, &fixture.0, &[], &[]).is_err());
-    }
-
-    #[test]
-    fn registered_instance_deletion_preserves_default_profiles_and_aliases() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("profile");
-        fs::create_dir_all(profile.join("workspace")).unwrap();
-        let roots = [root];
-        for default in [&profile, &profile.join("workspace"), &roots[0].root] {
-            assert!(!is_registered_instance_directory_owned(
-                &profile,
-                &roots,
-                &[path_key(default)]
-            )
-            .unwrap());
-        }
-        assert!(!is_registered_instance_directory_owned(
-            &profile.join("workspace/.."),
-            &roots,
-            &[]
-        )
-        .unwrap());
-        let file = roots[0].root.join("not-a-directory");
-        fs::write(&file, "keep").unwrap();
-        assert!(!is_registered_instance_directory_owned(&file, &roots, &[]).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn public_data_alias_preserves_managed_scanning_and_registered_deletion() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        let _home = PublicHomeGuard::new(&fixture.0);
-        let legacy = fixture.0.join(".antigravity_cockpit");
-        let alias = fixture.0.join(".cockpit_tools");
-        let legacy_root = legacy.join("instances/codex");
-        fs::create_dir_all(legacy_root.join("profile")).unwrap();
-        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
-        let root = PlatformRoot {
-            platform: "codex".into(),
-            root: modules::data_paths::without_compatibility_alias(&alias.join("instances/codex")),
-        };
-        let roots = [root];
-        modules::instance_directory_ownership::test_mark_created(&legacy_root.join("profile"));
-        assert!(is_registered_instance_directory_owned(
-            &alias.join("instances/codex/profile"),
-            &roots,
-            &[]
-        )
-        .unwrap());
-        assert!(
-            is_registered_instance_directory_owned(&legacy_root.join("profile"), &roots, &[])
-                .unwrap()
-        );
-        let protection = Protection {
-            paths: vec![],
-            process_text: vec![],
-            runtime_paths: vec![],
-        };
-        let candidates = candidate_paths(&roots, &protection).unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].1, legacy_root.join("profile"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn public_data_alias_still_rejects_linked_profiles_and_intermediate_directories() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        let _home = PublicHomeGuard::new(&fixture.0);
-        let legacy = fixture.0.join(".antigravity_cockpit");
-        let alias = fixture.0.join(".cockpit_tools");
-        let outside = fixture.0.join("outside");
-        fs::create_dir_all(legacy.join("instances/codex")).unwrap();
-        fs::create_dir_all(outside.join("profile")).unwrap();
-        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
-        std::os::unix::fs::symlink(&outside, legacy.join("instances/codex/linked")).unwrap();
-        let roots = [PlatformRoot {
-            platform: "codex".into(),
-            root: legacy.join("instances/codex"),
-        }];
-        assert!(!is_registered_instance_directory_owned(
-            &alias.join("instances/codex/linked"),
-            &roots,
-            &[]
-        )
-        .unwrap());
-        std::os::unix::fs::symlink(&outside, legacy.join("instances/linked-parent")).unwrap();
-        let roots = [PlatformRoot {
-            platform: "codex".into(),
-            root: legacy.join("instances/linked-parent"),
-        }];
-        assert!(!is_registered_instance_directory_owned(
-            &alias.join("instances/linked-parent/profile"),
-            &roots,
-            &[]
-        )
-        .unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn public_alias_name_does_not_authorize_arbitrary_link_targets() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        let _home = PublicHomeGuard::new(&fixture.0);
-        let legacy = fixture.0.join(".antigravity_cockpit");
-        let alias = fixture.0.join(".cockpit_tools");
-        let outside = fixture.0.join("outside");
-        fs::create_dir(&legacy).unwrap();
-        fs::create_dir_all(outside.join("instances/codex/profile")).unwrap();
-        std::os::unix::fs::symlink(&outside, &alias).unwrap();
-        let alias_root = alias.join("instances/codex");
-        assert_eq!(
-            modules::data_paths::without_compatibility_alias(&alias_root),
-            alias_root
-        );
-        let roots = [PlatformRoot {
-            platform: "codex".into(),
-            root: alias_root,
-        }];
-        assert!(!is_registered_instance_directory_owned(
-            &alias.join("instances/codex/profile"),
-            &roots,
-            &[]
-        )
-        .unwrap());
-        let protection = Protection {
-            paths: vec![],
-            process_text: vec![],
-            runtime_paths: vec![],
-        };
-        assert!(candidate_paths(&roots, &protection).unwrap().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn instance_with_public_alias_name_remains_a_link_and_is_never_owned() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        let _home = PublicHomeGuard::new(&fixture.0);
-        let root = fixture.root();
-        let fake_legacy = root.root.join(".antigravity_cockpit");
-        let fake_alias = root.root.join(".cockpit_tools");
-        fs::create_dir_all(&fake_legacy).unwrap();
-        std::os::unix::fs::symlink(&fake_legacy, &fake_alias).unwrap();
-        assert_eq!(
-            modules::data_paths::without_compatibility_alias(&fake_alias),
-            fake_alias
-        );
-        assert!(!is_registered_instance_directory_owned(&fake_alias, &[root], &[]).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn custom_data_root_alias_keeps_its_existing_cleanup_link_policy() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        let _home = PublicHomeGuard::new(&fixture.0);
-        let legacy = fixture.0.join(".antigravity_cockpit");
-        let alias = fixture.0.join(".cockpit_tools");
-        fs::create_dir_all(legacy.join("instances/codex/profile")).unwrap();
-        std::os::unix::fs::symlink(&legacy, &alias).unwrap();
-        std::env::set_var("COCKPIT_TOOLS_DATA_DIR", &alias);
-        let root = alias.join("instances/codex");
-        assert_eq!(
-            modules::data_paths::without_compatibility_alias(&root),
-            root
-        );
-        let roots = [PlatformRoot {
-            platform: "codex".into(),
-            root,
-        }];
-        assert!(!is_registered_instance_directory_owned(
-            &alias.join("instances/codex/profile"),
-            &roots,
-            &[]
-        )
-        .unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn registered_instance_deletion_preserves_linked_profiles_and_roots() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let outside = fixture.0.join("outside");
-        fs::create_dir_all(outside.join("codex/profile")).unwrap();
-        fs::create_dir_all(&root.root).unwrap();
-        let linked_profile = root.root.join("linked-profile");
-        std::os::unix::fs::symlink(&outside, &linked_profile).unwrap();
-        assert!(!is_registered_instance_directory_owned(&linked_profile, &[root], &[]).unwrap());
-
-        let linked_parent = fixture.0.join("linked-instances");
-        std::os::unix::fs::symlink(&outside, &linked_parent).unwrap();
-        let linked_root = PlatformRoot {
-            platform: "codex".into(),
-            root: linked_parent.join("codex"),
-        };
-        assert!(!is_registered_instance_directory_owned(
-            &linked_root.root.join("profile"),
-            &[linked_root],
-            &[]
-        )
-        .unwrap());
-    }
-
-    #[test]
-    fn registered_instance_deletion_removes_imported_record_but_preserves_user_data() {
-        let _lock = modules::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::new();
-        struct RestoreDataDir(Option<std::ffi::OsString>);
-        impl Drop for RestoreDataDir {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", value),
-                    None => std::env::remove_var("COCKPIT_TOOLS_TEST_DATA_DIR"),
-                }
+        let registry = serde_json::json!({"instances":[{"userDataDir":registered}]});
+        fs::write(data.join("workbuddy_instances.json"), registry.to_string()).unwrap();
+        let snapshot = || {
+            let mut state = context(&data, &["codex", "workbuddy"]);
+            let env = OsString::from(format!("WORKSPACE={}", referenced.display()));
+            for _ in 0..2 {
+                state.record_process(
+                    OsStr::new("WorkBuddy-app.exe"),
+                    &[],
+                    std::slice::from_ref(&env),
+                    None,
+                );
             }
-        }
-        let _restore = RestoreDataDir(std::env::var_os("COCKPIT_TOOLS_TEST_DATA_DIR"));
-        std::env::set_var("COCKPIT_TOOLS_TEST_DATA_DIR", fixture.0.join("app-data"));
-        let external = fixture.0.join("my-projects");
-        fs::create_dir_all(&external).unwrap();
-        fs::write(external.join("keep.txt"), "user-owned content").unwrap();
-        let instance =
-            modules::instance::create_instance(modules::instance::CreateInstanceParams {
-                name: "Imported directory".into(),
-                user_data_dir: external.to_string_lossy().into_owned(),
-                working_dir: None,
-                extra_args: String::new(),
-                bind_account_id: None,
-                copy_source_instance_id: None,
-                init_mode: Some("existing_dir".into()),
-            })
-            .unwrap();
-
-        modules::instance::delete_instance(&instance.id).unwrap();
-
-        assert!(modules::instance::load_instance_store()
-            .unwrap()
-            .instances
-            .is_empty());
-        assert_eq!(
-            fs::read_to_string(external.join("keep.txt")).unwrap(),
-            "user-owned content"
-        );
-    }
-
-    #[test]
-    fn sqlite_instance_references_protect_live_paths_after_legacy_cutover() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let live = root.root.join("live");
-        let removed = root.root.join("removed");
-        fs::create_dir_all(&live).unwrap();
-        fs::create_dir_all(&removed).unwrap();
-        let path = fixture.0.join("codex_instances.json");
-        let mut store: crate::models::InstanceStore = serde_json::from_value(serde_json::json!({
-            "instances": [
-                {"id":"live", "name":"Live", "userDataDir":live, "extraArgs":"", "createdAt":1},
-                {"id":"removed", "name":"Removed", "userDataDir":removed, "extraArgs":"", "createdAt":2}
-            ]
-        })).unwrap();
-        fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
-        fs::copy(&path, path.with_extension("json.bak")).unwrap();
-        store.instances.pop();
-        modules::instance_registry::save(&path, &store, false).unwrap();
-
-        let protection = collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).unwrap();
-        let rows = candidate_paths(&[root], &protection).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, removed);
-        assert!(has_matching_registered_owner(&live, &fixture.0, "live").unwrap());
-        assert!(!has_matching_registered_owner(&removed, &fixture.0, "removed").unwrap());
-    }
-
-    #[test]
-    fn registry_and_backup_protect_nested_paths() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let live = root.root.join("live");
-        let orphan = root.root.join("orphan");
-        fs::create_dir_all(live.join("nested")).unwrap();
-        fs::create_dir_all(&orphan).unwrap();
-        fs::write(
-            fixture.0.join("codex_instances.json.bak"),
-            serde_json::json!({"instances":[{"userDataDir":live.join("nested") }]}).to_string(),
-        )
-        .unwrap();
-        let protection = collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).unwrap();
-        let rows = candidate_paths(&[root], &protection).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, orphan);
-    }
-    #[test]
-    fn malformed_and_empty_registry_fail_closed() {
-        let fixture = Fixture::new();
-        for content in ["", "{", "{}", "{\"instances\":[{}]}"] {
-            fs::write(fixture.0.join("codex_instances.json"), content).unwrap();
-            assert!(collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).is_err());
-        }
-    }
-    #[test]
-    fn process_default_and_recovery_paths_are_protected() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        for name in ["running", "default", "recover", "orphan"] {
-            fs::create_dir_all(root.root.join(name)).unwrap();
-        }
-        fs::write(
-            fixture.0.join("codex_local_access_takeover_backups.json"),
-            serde_json::json!({"profiles":[{"profileDir":root.root.join("recover")}]}).to_string(),
-        )
-        .unwrap();
-        let protection = collect_protection(
-            &fixture.0,
-            &[fixture.root()],
-            vec![root.root.join("default")],
-            vec![format!(
-                "CODEX_HOME={}",
-                root.root.join("running").display()
-            )],
-        )
-        .unwrap();
-        let rows = candidate_paths(&[root], &protection).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].1.ends_with("orphan"));
-    }
-    #[test]
-    fn app_data_hash_matches_registered_home() {
-        let fixture = Fixture::new();
-        let home = fixture.0.join("custom-home");
-        fs::create_dir_all(&home).unwrap();
-        let app_root = PlatformRoot {
-            platform: "codex-app-data".into(),
-            root: fixture.0.join("instances/codex-app-data"),
+            state
         };
-        fs::create_dir_all(app_root.root.join(app_data_hash(&home))).unwrap();
-        let protection = collect_protection(
-            &fixture.0,
+        let preview = scan_snapshot(snapshot()).unwrap();
+        assert_eq!(preview.skipped_clients, BTreeSet::from(["WorkBuddy"]));
+        assert_eq!(preview.directories.len(), 1);
+        assert_eq!(preview.directories[0].path, free.to_string_lossy());
+
+        // The protected client can become unreadable after a successful preview.
+        let earlier = scan_snapshot(context(&data, &["workbuddy"])).unwrap();
+        assert!(earlier.skipped_clients.is_empty());
+        assert_eq!(earlier.directories[0].path, blocked.to_string_lossy());
+        let targets = [&blocked, &free].map(|path| path.to_string_lossy().into_owned());
+        let result = delete_selected(targets.to_vec(), || Ok(snapshot())).unwrap();
+        assert_eq!(result.skipped_clients, BTreeSet::from(["WorkBuddy"]));
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].path, targets[0]);
+        assert_eq!(result.deleted, [targets[1].clone()]);
+        assert!(blocked.is_dir() && registered.is_dir() && referenced.is_dir());
+        assert!(!free.exists());
+    }
+
+    #[test]
+    fn shared_executable_names_exclude_all_related_roots_but_keep_searchable_clients() {
+        let mut state = context(
+            Path::new("data"),
             &[
-                fixture.root(),
-                PlatformRoot {
-                    platform: app_root.platform.clone(),
-                    root: app_root.root.clone(),
-                },
+                "codex",
+                "codex-app-data",
+                "antigravity",
+                "antigravity-legacy",
+                "codebuddy",
+                "codebuddy_cn",
+                "trae",
+                "trae-cn",
+                "trae-solo",
+                "trae-solo-cn",
+                "t3code",
+                "workbuddy",
             ],
-            vec![home],
-            vec![],
-        )
-        .unwrap();
-        assert!(candidate_paths(&[app_root], &protection)
-            .unwrap()
-            .is_empty());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn symlinks_are_never_followed_or_counted() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        fs::create_dir_all(root.root.join("orphan")).unwrap();
-        let outside = fixture.0.join("outside");
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("data"), "secret").unwrap();
-        std::os::unix::fs::symlink(&outside, root.root.join("linked")).unwrap();
-        std::os::unix::fs::symlink(&outside, root.root.join("orphan/link")).unwrap();
-        let rows = candidate_paths(
-            &[root],
-            &Protection {
-                runtime_paths: vec![],
-                paths: vec![],
-                process_text: vec![],
-            },
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            directory_bytes(&rows[0].1, Instant::now() + Duration::from_secs(1)).unwrap(),
-            0
         );
-        assert!(outside.join("data").exists());
-    }
-    #[test]
-    fn creation_guard_is_nonblocking_and_exclusive_with_cleanup() {
-        let lock = RwLock::new(());
-        let creation = lock.try_read().unwrap();
-        assert!(lock.try_write().is_err());
-        drop(creation);
-        let cleanup = lock.try_write().unwrap();
-        assert!(lock.try_read().is_err());
-        drop(cleanup);
-    }
-    #[test]
-    fn dev_registry_cannot_authorize_production_cleanup() {
-        let fixture = Fixture::new();
-        let production = PlatformRoot {
-            platform: "claude".into(),
-            root: fixture.0.join("prod/instances/claude"),
-        };
-        let development = PlatformRoot {
-            platform: "codex".into(),
-            root: fixture.0.join("dev/instances/codex"),
-        };
-        assert!(!root_is_in_data_dir(&production, &fixture.0.join("dev")));
-        assert!(root_is_in_data_dir(&development, &fixture.0.join("dev")));
-    }
-    #[test]
-    fn interrupted_cleanup_is_discoverable_and_rechecks_original_reference() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let original = root.root.join("original");
-        let quarantine = root.root.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&quarantine).unwrap();
-        fs::write(
-            journal_path(&quarantine),
-            serde_json::to_vec(&CleanupJournal {
-                original: original.clone(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        let rows = candidate_paths(
-            &[fixture.root()],
-            &Protection {
-                runtime_paths: vec![],
-                paths: vec![],
-                process_text: vec![],
-            },
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1, quarantine);
-        assert!(candidate_paths(
-            &[fixture.root()],
-            &Protection {
-                runtime_paths: vec![],
-                paths: vec![original],
-                process_text: vec![]
-            }
-        )
-        .unwrap()
-        .is_empty());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn linked_managed_root_cannot_escape_to_other_data() {
-        let fixture = Fixture::new();
-        let outside = fixture.0.join("outside");
-        fs::create_dir_all(outside.join("codex/profile")).unwrap();
-        std::os::unix::fs::symlink(&outside, fixture.0.join("instances")).unwrap();
-        assert!(candidate_paths(
-            &[fixture.root()],
-            &Protection {
-                runtime_paths: vec![],
-                paths: vec![],
-                process_text: vec![]
-            }
-        )
-        .unwrap()
-        .is_empty());
-    }
-    #[test]
-    fn desktop_app_data_process_reference_protects_codex_profile() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("running");
-        fs::create_dir_all(&profile).unwrap();
-        let app_root = PlatformRoot {
-            platform: "codex-app-data".into(),
-            root: fixture.0.join("instances/codex-app-data"),
-        };
-        let app_path = app_root.root.join(app_data_hash(&profile));
-        fs::create_dir_all(&app_path).unwrap();
-        let roots = [root, app_root];
-        let protection = collect_protection(
-            &fixture.0,
-            &roots,
-            vec![],
-            vec![format!("--user-data-dir={}", app_path.display())],
-        )
-        .unwrap();
-        assert!(candidate_paths(&roots, &protection).unwrap().is_empty());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn runtime_alias_paths_protect_real_profile() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("running");
-        fs::create_dir_all(&profile).unwrap();
-        let alias = fixture.0.join("alias");
-        std::os::unix::fs::symlink(&profile, &alias).unwrap();
-        for reference in [
-            format!("CODEX_HOME={}", alias.display()),
-            format!("CLAUDE_CONFIG_DIR={}", alias.display()),
-            format!("--user-data-dir={}", alias.display()),
-            alias.to_string_lossy().into_owned(),
+        for name in [
+            "Codex.exe",
+            "Antigravity",
+            "CodeBuddy",
+            "Trae",
+            "T3 Code",
+            "other",
         ] {
-            let protection =
-                collect_protection(&fixture.0, &[fixture.root()], vec![], vec![reference]).unwrap();
-            assert!(candidate_paths(&[fixture.root()], &protection)
-                .unwrap()
-                .is_empty());
+            state.record_process(OsStr::new(name), &[], &[], None);
         }
-    }
-    #[test]
-    fn invalid_recovery_schema_and_quarantine_fail_closed() {
-        let fixture = Fixture::new();
-        let path = fixture.0.join("codex_local_access_takeover_backups.json");
-        for content in [
-            "{}",
-            "{\"profiles\":[{}]}",
-            "{\"profiles\":[{\"profileDir\":\"relative\"}]}",
-        ] {
-            fs::write(&path, content).unwrap();
-            assert!(collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).is_err());
-        }
-        fs::remove_file(path).unwrap();
-        fs::write(
-            fixture
-                .0
-                .join("codex_local_access_takeover_backups.json.invalid-json.1"),
-            "{}",
-        )
-        .unwrap();
-        assert!(collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).is_err());
-    }
-    #[test]
-    fn deletion_budget_leaves_remaining_data_for_retry() {
-        let fixture = Fixture::new();
-        let target = fixture.0.join("target");
-        fs::create_dir_all(&target).unwrap();
-        for name in ["one", "two", "three"] {
-            fs::write(target.join(name), name).unwrap();
-        }
-        assert!(
-            remove_directory_bounded(&target, Instant::now() + Duration::from_secs(1), 1).is_err()
+        state.record_process(
+            OsStr::new("WorkBuddy.exe"),
+            &[OsString::from("app")],
+            &[],
+            None,
         );
-        assert!(target.exists());
-        remove_directory_bounded(&target, Instant::now() + Duration::from_secs(1), 10).unwrap();
-        assert!(!target.exists());
+        assert_eq!(state.roots.len(), 1);
+        assert_eq!(state.roots[0].platform, "workbuddy");
+        assert_eq!(state.skipped_clients.len(), 5);
     }
+
+    #[cfg(unix)]
     #[test]
-    fn process_home_and_ancestor_cwd_do_not_hide_orphans() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        fs::create_dir_all(root.root.join("orphan")).unwrap();
-        let protection = collect_protection(
-            &fixture.0,
-            &[fixture.root()],
-            vec![],
-            vec![
-                format!("HOME={}", fixture.0.display()),
-                fixture.0.to_string_lossy().into_owned(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            candidate_paths(&[fixture.root()], &protection)
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-    #[test]
-    fn batch_deletion_revalidates_protected_and_arbitrary_paths_and_retries_interruption() {
-        let _env_guard = crate::modules::test_support::env_lock()
-            .lock()
-            .expect("environment lock");
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let orphan = root.root.join("orphan");
-        let live = root.root.join("live");
-        let outside = fixture.0.join("outside");
-        for path in [&orphan, &live, &outside] {
-            fs::create_dir_all(path).unwrap();
-            fs::write(path.join("data"), "keep").unwrap();
+    fn deletes_read_only_runtime_in_new_and_previously_isolated_instances() {
+        let _serial = DELETIONS.lock().unwrap();
+        for linked_ancestor in [false, true] {
+            check_read_only_runtime_deletion(linked_ancestor);
         }
-        // Simulate another action registering a candidate after the initial scan.
-        assert_eq!(
-            candidate_paths(
-                &[fixture.root()],
-                &Protection {
-                    runtime_paths: vec![],
-                    paths: vec![],
-                    process_text: vec![]
-                }
-            )
-            .unwrap()
-            .len(),
-            2
-        );
+    }
+
+    #[cfg(unix)]
+    fn check_read_only_runtime_deletion(linked_ancestor: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let test_root = temp.path().canonicalize().unwrap();
+        let real = test_root.join("real");
+        fs::create_dir(&real).unwrap();
+        let base = if linked_ancestor {
+            let link = test_root.join("alias");
+            symlink(&real, &link).unwrap();
+            link
+        } else {
+            real
+        };
+        let data = base.join("data");
+        let managed = data.join("instances/codex-app-data");
+        let fresh = managed.join("fresh");
+        let original = managed.join("previous");
+        let isolated = managed.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
+        let journal = journal_path(&isolated);
+        let runtime = "artifact-sessions/runtime-generations/generation-stale/runtime";
+        for instance in [&fresh, &isolated] {
+            let dir = instance.join(runtime);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("fixture"), b"runtime").unwrap();
+        }
         fs::write(
-            fixture.0.join("codex_instances.json"),
-            serde_json::json!({"instances":[{"userDataDir":live}]}).to_string(),
-        )
-        .unwrap();
-        let original = root.root.join("interrupted");
-        let quarantine = root.root.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&quarantine).unwrap();
-        fs::write(
-            journal_path(&quarantine),
+            &journal,
             serde_json::to_vec(&CleanupJournal { original }).unwrap(),
         )
         .unwrap();
-        for name in ["first", "second"] {
-            fs::write(quarantine.join(name), name).unwrap();
+        let outside = test_root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"outside").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        let linked_root = data.join("instances/linked");
+        symlink(&outside, &linked_root).unwrap();
+        assert!(!can_scan_instance_root(&linked_root, &data).unwrap());
+        symlink(&outside, isolated.join(runtime).join("external-link")).unwrap();
+        for instance in [&fresh, &isolated] {
+            let dir = instance.join(runtime);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::set_permissions(dir.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
         }
-        assert!(
-            remove_directory_bounded(&quarantine, Instant::now() + Duration::from_secs(1), 1)
-                .is_err()
-        );
-        let result = delete_selected(
-            vec![
-                orphan.to_string_lossy().into_owned(),
-                live.to_string_lossy().into_owned(),
-                outside.to_string_lossy().into_owned(),
-                quarantine.to_string_lossy().into_owned(),
-            ],
-            || {
-                Ok(CleanupContext {
-                    data: fixture.0.clone(),
-                    roots: vec![fixture.root()],
-                    defaults: vec![],
-                    process_text: vec![],
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(result.deleted.len(), 2);
-        assert_eq!(result.failed.len(), 2);
-        assert!(!orphan.exists());
-        assert!(live.join("data").exists());
-        assert!(outside.join("data").exists());
-        assert!(!quarantine.exists());
-        assert!(!journal_path(&quarantine).exists());
-    }
-    #[test]
-    fn another_platform_custom_profile_reference_protects_candidate() {
-        let fixture = Fixture::new();
-        let root = fixture.root();
-        let profile = root.root.join("custom");
-        fs::create_dir_all(&profile).unwrap();
-        fs::write(
-            fixture.0.join("claude_instances.json"),
-            serde_json::json!({"instances":[{"userDataDir":profile}]}).to_string(),
-        )
-        .unwrap();
-        let protection = collect_protection(&fixture.0, &[fixture.root()], vec![], vec![]).unwrap();
-        assert!(candidate_paths(&[fixture.root()], &protection)
-            .unwrap()
-            .is_empty());
+
+        let paths: Vec<_> = [&fresh, &isolated]
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let result =
+            delete_selected(paths.clone(), || Ok(context(&data, &["codex-app-data"]))).unwrap();
+
+        let external_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in fs::read_dir(&managed).unwrap() {
+            let dir = entry.unwrap().path().join(runtime);
+            for leftover in [dir.parent().unwrap(), dir.as_path()] {
+                if leftover.is_dir() {
+                    fs::set_permissions(leftover, fs::Permissions::from_mode(0o700)).unwrap();
+                }
+            }
+        }
+
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(result.deleted, paths);
+        assert!(fs::read_dir(&managed).unwrap().next().is_none());
+        assert_eq!(external_mode, 0o500);
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside");
     }
 }

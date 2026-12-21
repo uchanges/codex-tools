@@ -2,32 +2,43 @@ import { useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { PLATFORM_LAUNCH_PATHS } from '../utils/platformLaunchPath';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { Check, Copy, Info, Play, RefreshCw, Terminal, X } from 'lucide-react';
+import { Check, Copy, Play, RefreshCw, Terminal, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useAntigravityIdeInitialization } from '../hooks/useAntigravityIdeInitialization';
 import { useEscCloseTopmost } from '../hooks/useEscClose';
 import { useLaunchTerminalOptions } from '../hooks/useLaunchTerminalOptions';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { getAntigravityCliLaunchCommand, type AntigravityCliLaunchOptions } from '../services/accountService';
-import { formatAntigravitySwitchError } from '../utils/antigravitySwitchError';
+import { AntigravityRecoveryCancelled, withAntigravityRecovery } from '../services/antigravityRecovery';
+import { AntigravityPostSwitchLaunchError, formatAntigravitySwitchError } from '../utils/antigravitySwitchError';
 import { presentWindowsOperationError } from '../utils/windowsOperationDialog';
 import { ANTIGRAVITY_LAUNCH_CLIENT_STORAGE_KEY, previewDurableUiSetting } from '../utils/durableUiSettings';
 import { useDurableUiSetting } from '../hooks/useDurableUiSetting';
-import { ANTIGRAVITY_CLIENT_LABELS, ANTIGRAVITY_DESKTOP_CLIENTS, getMissingAntigravityPathTarget, type AntigravityLaunchClient } from '../utils/antigravityRuntimeTarget';
-import { ModalErrorMessage, useModalErrorState } from './ModalErrorMessage';
+import { antigravityAppPathTarget, ANTIGRAVITY_CLIENT_LABELS, ANTIGRAVITY_DESKTOP_CLIENTS, getMissingAntigravityPathTarget, type AntigravityLaunchClient } from '../utils/antigravityRuntimeTarget';
+import { AntigravityCliUpgradeAction } from './antigravity/AntigravityCliInstallGuide';
+import { AntigravityErrorDialog } from './antigravity/AntigravityErrorDialog';
+import { useModalErrorState } from './ModalErrorMessage';
 import { AntigravityClientIcon } from './AntigravityClientIcon';
+import { ClientInitializationStatus } from './ClientInitializationStatus';
 import { CliLaunchFields } from './CliLaunchFields';
-import { AntigravityLaunchPathField } from './AntigravityLaunchPathField';
+import { PlatformLaunchPathField } from './PlatformLaunchPathField';
+import { renderPlatformIcon } from '../utils/platformMeta';
 import './ClientLaunchDialog.css';
 import './AntigravityLaunchDialog.css';
 
 const LAST_DIRECTORY_KEY = 'agtools.antigravity.cli_working_dir.v1';
 const CLIENTS = [...ANTIGRAVITY_DESKTOP_CLIENTS, 'cli'] as const;
-type Action = 'launch' | 'switch' | 'copy' | 'initialize';
+const UNIFIED_OAUTH_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+const DESKTOP_SIGN_IN_SCOPE = 'https://www.googleapis.com/auth/aicode';
+type Action = 'launch' | 'switch' | 'copy';
 
 interface Props {
   initialClient: AntigravityLaunchClient;
+  accountId?: string;
+  resolveAccountId?: (client: AntigravityLaunchClient) => string | null | undefined;
+  desktopGrantedScopes?: string | null;
   ideInstanceId?: string;
   ideInstanceHasBoundAccount?: boolean;
   account?: { label: string; badge: ReactNode };
@@ -38,11 +49,13 @@ interface Props {
   onLaunch: (client: AntigravityLaunchClient, options: AntigravityCliLaunchOptions) => Promise<void>;
   onSwitchOnly?: (client: AntigravityLaunchClient) => Promise<void>;
   onPrepareCopy?: () => Promise<void>;
+  onSyncStandaloneAcp?: () => Promise<void>;
+  onOpenCodexLaunch?: () => void;
 }
 
 export function AntigravityLaunchDialog({
-  initialClient, account, ideInstanceId, ideInstanceHasBoundAccount, renderClientDetails, primaryLabel, canSubmit,
-  onClose, onLaunch, onSwitchOnly, onPrepareCopy,
+  initialClient, accountId, resolveAccountId, account, desktopGrantedScopes, ideInstanceId, ideInstanceHasBoundAccount, renderClientDetails, primaryLabel, canSubmit,
+  onClose, onLaunch, onSwitchOnly, onPrepareCopy, onSyncStandaloneAcp, onOpenCodexLaunch,
 }: Props) {
   const { t } = useTranslation();
   const titleId = useId();
@@ -50,24 +63,28 @@ export function AntigravityLaunchDialog({
   const [selectedClient, setSelectedClient] = useState<AntigravityLaunchClient>();
   const client = selectedClient ?? CLIENTS.find((target) => target === rememberedClient) ?? initialClient;
   const isCli = client === 'cli';
+  const grantedScopes = desktopGrantedScopes?.trim().toLowerCase();
+  const showDesktopSignInHint = client === 'antigravity' && !!grantedScopes
+    && !grantedScopes.split(/\s+/).some((scope) => scope === DESKTOP_SIGN_IN_SCOPE || scope === UNIFIED_OAUTH_SCOPE);
   const initializationId = client === 'antigravity_ide' ? (ideInstanceId ?? (account ? '__default__' : undefined)) : undefined;
-  const initialization = useAntigravityIdeInitialization(initializationId);
-  const awaitingInitialization = initialization.phase === 'waiting';
-  const needsInitialization = awaitingInitialization || initialization.phase === 'required' || initialization.phase === 'retry';
-  const initializationDetail = awaitingInitialization ? 'antigravityLaunch.initializeWaiting'
-    : initialization.phase === 'retry' ? 'antigravityLaunch.initializeRetry'
-    : account ? 'antigravityLaunch.initializeThenSwitch'
-    : ideInstanceHasBoundAccount ? 'antigravityLaunch.initializeThenUseAccount'
-    : 'antigravityLaunch.initializeThenBind';
   const rememberedDirectory = useDurableUiSetting(LAST_DIRECTORY_KEY);
   const [directoryDraft, setDirectoryDraft] = useState<string>();
   const workingDir = directoryDraft ?? rememberedDirectory ?? '';
   const [customCommand, setCustomCommand] = useState('');
+  const [isolateCli, setIsolateCli] = useState(false);
+  const isolated = isCli && isolateCli;
   const [copied, setCopied] = useState(false);
+  const [syncStandaloneAcp, setSyncStandaloneAcp] = useState(false);
+  const [standaloneAcpRetry, setStandaloneAcpRetry] = useState<Action | null>(null);
   const { terminalOptions, selectedTerminal, setSelectedTerminal } = useLaunchTerminalOptions(isCli);
+  const [clientGuide, setClientGuide] = useState<string | null>(null);
+  const [upgradeRetry, setUpgradeRetry] = useState<Action | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
+  const [launchOnly, setLaunchOnly] = useState(false);
   const [pathSaving, setPathSaving] = useState(false);
   const [pathRecovery, setPathRecovery] = useState<{ missingClient: AntigravityLaunchClient; action: Action; run: () => Promise<void>; switched?: boolean }>();
+  const pathClient = pathRecovery?.missingClient ?? client;
+  const pathTarget = pathClient === 'cli' ? 'antigravity_cli' : antigravityAppPathTarget(pathClient);
   const [directoryInvalid, setDirectoryInvalid] = useState(false);
   const pending = useRef(false);
   const dialog = useRef<HTMLDivElement>(null);
@@ -78,9 +95,11 @@ export function AntigravityLaunchDialog({
 
   const options = { workingDir: workingDir.trim() || undefined, terminal: selectedTerminal, customCommand };
   const disabled = !!busy || pathSaving;
-  const blocked = disabled || canSubmit?.(client) === false;
+  const blocked = disabled || (isolated && !accountId) || canSubmit?.(client) === false;
   const resetFeedback = () => {
     error.clear();
+    setUpgradeRetry(null);
+    setClientGuide(null);
     setDirectoryInvalid(false);
     setCopied(false);
   };
@@ -88,6 +107,8 @@ export function AntigravityLaunchDialog({
   const selectClient = (target: AntigravityLaunchClient) => {
     if (target === client) return;
     setPathRecovery(undefined);
+    setLaunchOnly(false);
+    setStandaloneAcpRetry(null);
     setSelectedClient(target);
     if (target !== rememberedClient) {
       previewDurableUiSetting(ANTIGRAVITY_LAUNCH_CLIENT_STORAGE_KEY, target);
@@ -97,23 +118,45 @@ export function AntigravityLaunchDialog({
 
   const submit = async (
     action: Action,
-    run = () => onLaunch(client, options),
+    run = () => launchOnly && client !== 'cli'
+      ? invoke<void>('antigravity_launch_current', { runtimeTarget: client })
+      : onLaunch(client, options),
   ) => {
     if (pending.current || canSubmit?.(client) === false) return;
-    if (action !== 'initialize' && needsInitialization) return;
+    if (isolated && (!accountId || action !== 'launch')) return;
     pending.current = true;
     resetFeedback();
     setBusy(action);
+    const target = resolveAccountId ? resolveAccountId(client) : accountId;
+    const syncAcp = async () => {
+      if (!syncStandaloneAcp || !onSyncStandaloneAcp) return true;
+      try {
+        await withAntigravityRecovery(target, onSyncStandaloneAcp);
+        setStandaloneAcpRetry(null);
+        return true;
+      } catch (cause) {
+        setStandaloneAcpRetry(action);
+        if (cause instanceof AntigravityRecoveryCancelled) return false;
+        error.report(t('antigravityLaunch.standaloneAcpFailed', {
+          error: formatAntigravitySwitchError(t, cause),
+        }));
+        return false;
+      }
+    };
     try {
-      if (action === 'initialize') {
-        await run();
-        setPathRecovery(undefined);
-        initialization.waitForInitialization();
+      if (isolated) {
+        // A retry must use the latest form values and never enter a shared switch or ACP sync.
+        await withAntigravityRecovery(target, () => invoke<void>('launch_isolated_antigravity_cli', {
+          accountId, workingDir: options.workingDir, terminal: options.terminal,
+        }));
+        previewDurableUiSetting(LAST_DIRECTORY_KEY, workingDir.trim());
+        onClose();
         return;
       }
       if (action === 'copy') {
-        const command = await getAntigravityCliLaunchCommand(options);
-        await onPrepareCopy?.();
+        const command = await getAntigravityCliLaunchCommand(options, accountId);
+        if (standaloneAcpRetry !== action && onPrepareCopy) await withAntigravityRecovery(target, onPrepareCopy);
+        if (!await syncAcp()) return;
         previewDurableUiSetting(LAST_DIRECTORY_KEY, workingDir.trim());
         try {
           await writeText(command);
@@ -124,32 +167,44 @@ export function AntigravityLaunchDialog({
         setCopied(true);
         return;
       }
-      if (action === 'switch') {
-        await onSwitchOnly?.(client);
-      } else {
-        await run();
-        if (isCli) previewDurableUiSetting(LAST_DIRECTORY_KEY, workingDir.trim());
+      if (standaloneAcpRetry !== action) {
+        if (action === 'switch') {
+          if (onSwitchOnly) await withAntigravityRecovery(target, () => onSwitchOnly(client));
+        } else {
+          await withAntigravityRecovery(launchOnly ? undefined : target, run);
+          if (isCli) previewDurableUiSetting(LAST_DIRECTORY_KEY, workingDir.trim());
+        }
       }
+      if (!await syncAcp()) return;
       onClose();
     } catch (cause) {
+      if (cause instanceof AntigravityRecoveryCancelled) return;
       const code = String(cause);
       const missingClient = getMissingAntigravityPathTarget(cause);
-      if (code === 'ANTIGRAVITY_CLI_INVALID_DIRECTORY') {
+      const switched = launchOnly || cause instanceof AntigravityPostSwitchLaunchError
+        || code.replace(/^Error: /, '').startsWith('APP_PATH_MISSING_AFTER_SWITCH:');
+      if (action === 'launch' && switched) setLaunchOnly(true);
+      if (!switched && !isCli && /ANTIGRAVITY_(DESKTOP_OUTDATED|IDE_OUTDATED|VERSION_UNKNOWN)$/.test(code)) {
+        setClientGuide(PLATFORM_LAUNCH_PATHS[antigravityAppPathTarget(client)].guide);
+        error.report(formatAntigravitySwitchError(t, cause));
+      } else if (!switched && (/ANTIGRAVITY_UNIFIED_CLI_(REQUIRED|OUTDATED)$/.test(code)
+        || (isCli && code === 'ANTIGRAVITY_CLI_INCOMPATIBLE'))) {
+        setUpgradeRetry(action);
+        error.report(formatAntigravitySwitchError(t, cause));
+      } else if (code === 'ANTIGRAVITY_CLI_INVALID_DIRECTORY') {
         setDirectoryInvalid(true);
         requestAnimationFrame(() => directory.current?.focus());
-      } else if (code === 'ANTIGRAVITY_IDE_INITIALIZATION_REQUIRED' && initializationId) {
-        setPathRecovery(undefined);
-        initialization.requireInitialization();
       } else if (isCli && code === 'ANTIGRAVITY_CLI_NOT_FOUND') {
+        setUpgradeRetry(action);
         setPathRecovery({ missingClient: 'cli', action, run });
-      } else if ((action === 'launch' || action === 'initialize') && missingClient) {
-        const switched = code.replace(/^Error: /, '').startsWith('APP_PATH_MISSING_AFTER_SWITCH:');
+      } else if (action === 'launch' && missingClient) {
         setPathRecovery({
           missingClient, action, switched,
           run: switched ? () => invoke('antigravity_launch_current', { runtimeTarget: missingClient }) : run,
         });
       } else if (action === 'launch' && !isCli) {
-        if (!presentWindowsOperationError({ error: cause, operation: 'launch_app', retry: run, manualContinue: run, onResolved: onClose })) {
+        const retry = switched ? () => invoke<void>('antigravity_launch_current', { runtimeTarget: client }) : run;
+        if (!presentWindowsOperationError({ error: cause, operation: 'launch_app', retry, manualContinue: retry, onResolved: onClose })) {
           error.report(formatAntigravitySwitchError(t, cause));
         }
       } else {
@@ -203,27 +258,45 @@ export function AntigravityLaunchDialog({
                 <span>{ANTIGRAVITY_CLIENT_LABELS[target]}</span>
               </button>
             ))}
+            {onOpenCodexLaunch && <button type="button" disabled={disabled} onClick={onOpenCodexLaunch} aria-label="Codex">
+              {renderPlatformIcon('codex', 16)}<span>Codex</span>
+            </button>}
           </div>
           {renderClientDetails?.(client, disabled || !!pathRecovery)}
-          <AntigravityLaunchPathField
-            key={pathRecovery?.missingClient ?? client}
-            client={pathRecovery?.missingClient ?? client}
+          {client === 'antigravity' && onSwitchOnly && (
+            <p className="client-launch-hint">{t('antigravityLaunch.desktopSwitchHint')}</p>
+          )}
+          {showDesktopSignInHint && (
+            <p className="client-launch-hint" role="status">{t('antigravityLaunch.desktopSignInHint')}</p>
+          )}
+          {client === 'antigravity_ide' && (account || ideInstanceHasBoundAccount) && (
+            <p className="client-launch-hint">{t('antigravityLaunch.ideSharedAccountHint')}</p>
+          )}
+          <PlatformLaunchPathField
+            key={pathTarget}
+            target={pathTarget}
             disabled={disabled}
-            recovering={!!pathRecovery}
+            recovery={!!pathRecovery}
             onSaving={setPathSaving}
             onSaved={() => { if (pathRecovery) void submit(pathRecovery.action, pathRecovery.run); }}
           />
-          {needsInitialization && (
-            <div className="antigravity-launch-initialization" role="status">
-              <Info size={16} aria-hidden="true" />
-              <div>
-                <strong>{t('antigravityLaunch.initializeTitle')}</strong>
-                <p className="client-launch-hint">{t(initializationDetail)}</p>
-              </div>
-            </div>
-          )}
+          {initializationId && <ClientInitializationStatus platform="antigravity_ide" targetId={initializationId} />}
           {pathRecovery?.switched && <p className="client-launch-hint">{t('appPath.missing.accountAlreadySwitched')}</p>}
           {isCli && <div className="antigravity-launch-cli">
+            {(accountId || isolated) && <div className="antigravity-launch-acp-option">
+              <label>
+                <input type="checkbox" checked={isolated} disabled={disabled} onChange={(event) => {
+                  setIsolateCli(event.currentTarget.checked);
+                  setPathRecovery(undefined);
+                  setStandaloneAcpRetry(null);
+                  resetFeedback();
+                }} />
+                {t('antigravityLaunch.isolateCli')}
+              </label>
+              <p className="client-launch-hint">
+                {t(isolated ? 'antigravityLaunch.isolatedHint' : 'antigravityLaunch.sharedHint')}
+              </p>
+            </div>}
             <CliLaunchFields
               workingDir={{
                 value: workingDir,
@@ -237,36 +310,46 @@ export function AntigravityLaunchDialog({
               terminal={selectedTerminal} terminalOptions={terminalOptions}
               onTerminalChange={setSelectedTerminal}
               customCommand={customCommand} commandPlaceholder="agy"
-              onCustomCommandChange={(value) => { setCustomCommand(value); resetFeedback(); }}
+              onCustomCommandChange={isolated ? undefined : (value) => { setCustomCommand(value); resetFeedback(); }}
               disabled={disabled}
             />
-            <p className="client-launch-hint">{t('antigravityLaunch.cliAuth')}</p>
+            {!isolated && <p className="client-launch-hint">{t('antigravityLaunch.cliAuth')}</p>}
           </div>}
-          <ModalErrorMessage message={error.message} scrollKey={error.scrollKey} position="bottom" />
+          {!isolated && onSyncStandaloneAcp && <div className="antigravity-launch-acp-option">
+            <label>
+              <input type="checkbox" checked={syncStandaloneAcp} disabled={disabled} onChange={(event) => {
+                setSyncStandaloneAcp(event.currentTarget.checked);
+                resetFeedback();
+              }} />
+              {t('antigravityLaunch.standaloneAcp')}
+            </label>
+            {syncStandaloneAcp && <p className="client-launch-hint">{t('antigravityLaunch.standaloneAcpReconnect')}</p>}
+          </div>}
+          {clientGuide && (
+            <button type="button" className="btn btn-secondary btn-sm"
+              onClick={() => void openUrl(clientGuide).catch((cause) => error.report(String(cause)))}>
+              {t('settings.about.download')}
+            </button>
+          )}
+          {upgradeRetry && <AntigravityCliUpgradeAction key={accountId} onReady={() => void submit(upgradeRetry)} />}
+          <AntigravityErrorDialog accountId={resolveAccountId ? resolveAccountId(client) : accountId} message={error.message} onClose={error.clear} />
         </div>
         <div className="modal-footer">
           <button type="button" className="btn btn-secondary" disabled={disabled} onClick={onClose}>{t('common.cancel')}</button>
-          {isCli && <button type="button" className="btn btn-secondary" disabled={blocked} onClick={() => void submit('copy')}>
+          {isCli && !isolated && <button type="button" className="btn btn-secondary" disabled={blocked} onClick={() => void submit('copy')}>
             {busy === 'copy' ? <RefreshCw size={16} className="loading-spinner" /> : copied ? <Check size={16} /> : <Copy size={16} />}
             {t(copied ? 'common.copied' : onPrepareCopy ? 'antigravityLaunch.switchAndCopy' : 'common.copy')}
           </button>}
-          {needsInitialization ? (
-            <button type="button" className="btn btn-primary" disabled={blocked || awaitingInitialization}
-              onClick={() => void submit('initialize', () => invoke('initialize_antigravity_ide', { instanceId: initializationId }))}>
-              {busy === 'initialize' || awaitingInitialization ? <RefreshCw size={16} className="loading-spinner" /> : <Play size={16} />}
-              {t('antigravityLaunch.initializeAction')}
-            </button>
-          ) : <>
-            {onSwitchOnly && <button type="button" className="btn btn-secondary" disabled={blocked} onClick={() => void submit('switch')}>
+            {!isolated && onSwitchOnly && <button type="button" className="btn btn-secondary" disabled={blocked} onClick={() => void submit('switch')}>
               {busy === 'switch' && <RefreshCw size={16} className="loading-spinner" />}
               {t('antigravityLaunch.switchOnly')}
             </button>}
             <button type="button" className="btn btn-primary" disabled={blocked}
               onClick={() => void submit('launch', pathRecovery?.action === 'launch' ? pathRecovery.run : undefined)}>
               {busy === 'launch' ? <RefreshCw size={16} className="loading-spinner" /> : isCli ? <Terminal size={16} /> : <Play size={16} />}
-              {primaryLabel?.(client) ?? t(isCli ? 'instances.launchDialog.runInTerminal' : 'instances.actions.start')}
+              {isolated ? t('antigravityLaunch.launchIsolated')
+                : primaryLabel?.(client) ?? t(isCli ? 'instances.launchDialog.runInTerminal' : 'instances.actions.start')}
             </button>
-          </>}
         </div>
       </div>
     </div>,

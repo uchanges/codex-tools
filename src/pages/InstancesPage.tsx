@@ -20,6 +20,9 @@ import {
   buildAntigravityAccountPresentation,
   buildQuotaPreviewLines,
 } from '../presentation/platformAccountPresentation';
+import { scheduleNextAntigravityQuotaReset } from '../utils/antigravityQuotaReset';
+import { useStaticCountdownNow } from '../hooks/useStaticCountdownNow';
+import { collectAntigravityResetTargetMs } from '../utils/staticCountdownClock';
 import {
   createAntigravityAccountComparator,
   DEFAULT_ANTIGRAVITY_SORT_BY,
@@ -51,6 +54,14 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
   const { accounts, currentAccountsByTarget, fetchAccounts, fetchCurrentAccount } = useAccountStore();
   const currentAccount = currentAccountsByTarget[runtimeTarget] ?? null;
   const [displayGroups, setDisplayGroups] = useState<DisplayGroup[]>([]);
+  const [agQuotaResetTick, setAgQuotaResetTick] = useState(0);
+  const countdownTargets = useMemo(() => collectAntigravityResetTargetMs(accounts), [accounts]);
+  const countdownNowMs = useStaticCountdownNow(countdownTargets);
+
+  useEffect(
+    () => scheduleNextAntigravityQuotaReset(accounts, () => setAgQuotaResetTick((tick) => tick + 1)),
+    [accounts, agQuotaResetTick],
+  );
 
   const [rememberedSortBy] = useAccountsOverviewFilterState(
     ANTIGRAVITY_FILTER_PERSISTENCE_SCOPE, ANTIGRAVITY_FILTER_FIELD_SORT_BY,
@@ -78,20 +89,15 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
     [order],
   );
 
-  const accountSortComparator = useMemo(
-    () =>
-      createAntigravityAccountComparator({
-        sortBy,
-        sortDirection,
-        displayGroups,
-        currentAccountId: currentAccount?.id ?? null,
-        customSortOrderIndex,
-      }),
-    [currentAccount?.id, customSortOrderIndex, displayGroups, sortBy, sortDirection],
-  );
   const sortedAccountsForSelect = useMemo(
-    () => [...accounts].sort(accountSortComparator),
-    [accountSortComparator, accounts],
+    () => [...accounts].sort(createAntigravityAccountComparator({
+      sortBy,
+      sortDirection,
+      displayGroups,
+      currentAccountId: currentAccount?.id ?? null,
+      customSortOrderIndex,
+    })),
+    [accounts, agQuotaResetTick, currentAccount?.id, customSortOrderIndex, displayGroups, sortBy, sortDirection],
   );
 
   useEffect(() => {
@@ -110,7 +116,7 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
   }, []);
 
   const renderAccountQuotaPreview = (account: Account) => {
-    const presentation = buildAntigravityAccountPresentation(account, displayGroups, t);
+    const presentation = buildAntigravityAccountPresentation(account, displayGroups, t, countdownNowMs);
     const lines = buildQuotaPreviewLines(presentation.quotaItems, 3);
     if (lines.length === 0) {
       return <span className="account-quota-empty">{t('instances.quota.empty', '暂无配额缓存')}</span>;
@@ -144,13 +150,13 @@ export function InstancesPage({ onNavigate }: InstancesPageProps) {
         fetchAccounts={fetchAccounts}
         renderAccountQuotaPreview={renderAccountQuotaPreview}
         renderAccountBadge={(account) => {
-          const presentation = buildAntigravityAccountPresentation(account, displayGroups, t);
+          const presentation = buildAntigravityAccountPresentation(account, displayGroups, t, countdownNowMs);
           return (
-            <span className={`tier-badge ${presentation.planClass}`}>{presentation.planLabel}</span>
+            <span className={`tier-badge ${presentation.planClass}`} title={presentation.planTitle || presentation.planLabel}>{presentation.planLabel}</span>
           );
         }}
         getAccountSearchText={(account) => {
-          const presentation = buildAntigravityAccountPresentation(account, displayGroups, t);
+          const presentation = buildAntigravityAccountPresentation(account, displayGroups, t, countdownNowMs);
           return `${presentation.displayName} ${presentation.planLabel} ${account.name ?? ''}`;
         }}
         appType={runtimeTarget}

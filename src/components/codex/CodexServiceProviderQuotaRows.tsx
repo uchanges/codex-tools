@@ -2,27 +2,22 @@ import type { TFunction } from 'i18next';
 import type { CodexAccount } from '../../types/codex';
 import { useCodexRelayBalanceDisabled } from '../../hooks/useCodexRelayBalanceDisabled';
 import { canShowCodexProviderBalance } from '../../utils/codexDeepSeekAccess';
-import { summarizeCodexProviderPoolQuotas, type CodexProviderPoolQuota } from '../../utils/codexProviderPoolQuota';
+import { formatCodexProviderQuota, summarizeCodexProviderPoolQuotas } from '../../utils/codexProviderPoolQuota';
 
-const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
-
-function formatQuota(row: CodexProviderPoolQuota, t: TFunction): string {
-  if (row.status === 'failed') return t('common.shared.quota.queryFailed');
-  if (row.status === 'stale') return t('codex.apiService.providerQuotaStale');
-  if (row.status === 'unavailable') return t('common.shared.quota.noData');
-  if (row.remaining == null) return t('codex.newApi.quota.unlimited');
-
-  const suffix = row.unit === '%' ? '%' : row.unit ? ` ${row.unit}` : '';
-  const remaining = numberFormat.format(row.remaining) + suffix;
-  const amount = row.total != null && !row.unlimited
-    ? `${remaining} / ${numberFormat.format(row.total) + suffix}`
-    : remaining;
-  return row.unit ? amount : `${amount} · ${t('codex.apiService.providerQuotaUnitUnknown')}`;
-}
-
-export function CodexServiceProviderQuotaRows({ accounts, t }: { accounts: readonly CodexAccount[]; t: TFunction }) {
+export function CodexServiceProviderQuotaRows({ accounts, t, maskAccountText }: {
+  accounts: readonly CodexAccount[];
+  t: TFunction;
+  maskAccountText: (value: string) => string;
+}) {
   const hideRelayBalance = useCodexRelayBalanceDisabled();
   const rows = summarizeCodexProviderPoolQuotas(accounts, Math.floor(Date.now() / 1000));
+  if (!rows.length) return null;
+  // An unnamed provider uses the account's display name in the quota summary.
+  const namedProviders = new Set<string>();
+  for (const account of accounts) {
+    const name = account.api_provider_name?.trim();
+    if (name && !name.includes('@')) namedProviders.add(account.id);
+  }
   return rows
     .filter((row) => canShowCodexProviderBalance(hideRelayBalance, row.baseUrl, row.mode))
     .map((row) => (
@@ -32,7 +27,7 @@ export function CodexServiceProviderQuotaRows({ accounts, t }: { accounts: reado
           time: new Date(row.observedAt * 1000).toLocaleString(),
         })}
       >
-        {row.name} · {formatQuota(row, t)}
+        {namedProviders.has(row.id) ? row.name : maskAccountText(row.name)} · {formatCodexProviderQuota(row, t)}
       </span>
     ));
 }

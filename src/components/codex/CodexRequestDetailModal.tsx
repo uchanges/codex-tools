@@ -1,11 +1,14 @@
 import { resolveCodexAccountReferenceDisplayName } from "../../utils/codexAccountDisplayName";
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CodexAccount } from '../../types/codex';
+import { buildCodexAccountPresentation } from '../../presentation/platformAccountPresentation';
+import { CodexApiServiceAccountLabel } from './CodexApiServiceFields';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Activity, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileJson, Gauge, Info, RefreshCw, Route, X, XCircle } from 'lucide-react';
-import type { CodexLocalAccessRequestDetail, CodexLocalAccessUsageEvent } from '../../types/codexLocalAccess';
-import { getCodexLocalAccessRequestDetail } from '../../services/codexLocalAccessService';
-import { formatRequestDiagnosticError, formatRequestPayloadBody, hasRequestFirstResponse, recordedServiceTierAdaptation, requestAuthorizationRouteKey, requestDiagnosticErrorSource, requestDiagnosticPhaseKey, requestedServiceTierLabelKey } from '../../utils/codexRequestDiagnostics';
+import { Activity, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileJson, Gauge, Info, Link2Off, RefreshCw, Route, X, XCircle } from 'lucide-react';
+import type { CodexLocalAccessRequestDetail, CodexLocalAccessUsageEvent, CodexRequestReasoning, CodexResponsesHistoryRejection } from '../../types/codexLocalAccess';
+import { clearCodexLocalAccessRequestAffinity, getCodexLocalAccessRequestDetail } from '../../services/codexLocalAccessService';
+import { formatRequestDiagnosticError, formatRequestPayloadBody, hasRequestFirstResponse, recordedReasoningLabel, recordedServiceTierAdaptation, requestAuthorizationRouteKey, requestDiagnosticErrorSource, requestDiagnosticPhaseKey, requestedServiceTierLabelKey } from '../../utils/codexRequestDiagnostics';
 import { useEscCloseTopmost } from '../../hooks/useEscClose';
 import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
 import { useModalScrollLock } from '../../hooks/useModalScrollLock';
@@ -20,8 +23,66 @@ import { CodexRequestIdentityHeaders } from './CodexRequestIdentityHeaders';
 import { formatTrafficBytes } from '../../utils/codexProxyTraffic';
 import './CodexRequestIdentityHeaders.css';
 import './CodexRequestDiagnostics.css';
+import { DiagnosticStatus, DiagnosticText } from '../DiagnosticDialog';
 
-export function CodexRequestDetailModal({ event, accountDisplayNames = new Map(), maskAccountText, onOpenTimeoutSettings, onClose }: {
+const reasoningFields = {
+  persistent: 'reasoning.experimental.persistent',
+  effort: 'reasoning.effort',
+  chat_effort: 'reasoning_effort',
+  output_effort: 'output_config.effort',
+  thinking: 'thinking.type',
+};
+
+function ReasoningTrace({ label, snapshot, t }: {
+  label: string;
+  snapshot: CodexRequestReasoning;
+  t: (key: string) => string;
+}) {
+  const { source, mode, configurationEffort } = snapshot;
+  return <div className="codex-request-attempt-meta codex-request-reasoning">
+    <span>{label}</span>
+    {(source || !configurationEffort) && <span>
+      <strong>{recordedReasoningLabel(mode, t)}</strong>
+      {source && <code title={reasoningFields[source]}>{reasoningFields[source]}</code>}
+    </span>}
+    {configurationEffort && <span>
+      <strong>{recordedReasoningLabel(configurationEffort, t)}</strong>
+      <code title="configuration_update.reasoning.effort">configuration_update.reasoning.effort</code>
+    </span>}
+  </div>;
+}
+
+function includesDisabled(snapshot?: CodexRequestReasoning | null) {
+  return (snapshot?.source === 'effort' && snapshot.mode === 'disabled')
+    || snapshot?.configurationEffort === 'disabled';
+}
+
+const historyShapeFields = ['inputItems', 'messages', 'toolCalls', 'toolOutputs', 'compactionItems', 'hasPreviousResponse', 'hasCompactionControl'] as const;
+const historyRejectionFlags = ['compactionRequest', 'rebuiltHistory', 'recoveredContinuation'] as const;
+
+function CodexHistoryRejectionTrace({ rejection, title, hint }: {
+  rejection: CodexResponsesHistoryRejection;
+  title: string;
+  hint: string;
+}) {
+  return <details className="codex-request-history-rejection">
+    <summary>{title}</summary>
+    <p className="codex-request-diagnostics-hint">{hint}</p>
+    {(['client', 'upstream'] as const).map((side) => <div key={side} className="codex-request-attempt-meta">
+      {historyShapeFields.map((field) => <span key={field}>
+        <code>{side}.{field}</code>: <strong>{String(rejection[side][field])}</strong>
+      </span>)}
+    </div>)}
+    <div className="codex-request-attempt-meta">
+      {historyRejectionFlags.map((flag) => <span key={flag}>
+        <code>{flag}</code>: <strong>{String(rejection[flag])}</strong>
+      </span>)}
+    </div>
+  </details>;
+}
+
+export function CodexRequestDetailModal({ event, accounts, accountDisplayNames = new Map(), maskAccountText, onOpenTimeoutSettings, onClose }: {
+  accounts?: readonly CodexAccount[];
   event: CodexLocalAccessUsageEvent;
   accountDisplayNames?: ReadonlyMap<string, string>;
   maskAccountText: (value?: string | null) => string;
@@ -29,6 +90,7 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const byId = useMemo(() => new Map(accounts?.map(a => [a.id, a])), [accounts]);
   const dialog = useRef<HTMLDivElement>(null);
   const active = useRef(true);
   const version = useRef(0);
@@ -39,6 +101,8 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
   const [selectedPayload, setSelectedPayload] = useState('0');
   const [showHeaders, setShowHeaders] = useState(false);
   const [notice, setNotice] = useState('');
+  const clearingVersion = useRef<number | null>(null);
+  const [affinityState, setAffinityState] = useState<'ready' | 'clearing' | 'cleared'>('ready');
   useEscCloseTopmost(true, onClose, dialog);
   useModalFocusTrap(dialog, true);
   useModalScrollLock(true);
@@ -47,7 +111,7 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
     setLoading(true); setError(''); setNotice('');
     try {
       const value = await getCodexLocalAccessRequestDetail(event.requestId);
-      if (active.current && version.current === requestVersion) { setDetail(value); setSelectedPayload('0'); setShowHeaders(false); }
+      if (active.current && version.current === requestVersion) { setDetail(value); setAffinityState('ready'); setSelectedPayload('0'); setShowHeaders(false); }
     } catch (cause) {
       if (active.current && version.current === requestVersion) { setError(formatRequestDiagnosticError(cause, t)); setErrorScrollKey((value) => value + 1); }
     } finally {
@@ -56,7 +120,7 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
   }, [event.requestId, t]);
   useEffect(() => {
     active.current = true;
-    setDetail(null);
+    setDetail(null); setAffinityState('ready');
     void load();
     return () => { active.current = false; version.current++; };
   }, [load]);
@@ -70,18 +134,55 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
       if (active.current && version.current === currentVersion) { setError(formatRequestDiagnosticError(cause, t)); setErrorScrollKey((value) => value + 1); }
     }
   };
+  const clientOutcome = detail?.attempts.find(attempt => attempt.clientOutcome)?.clientOutcome;
+  const clientReasoning = detail?.attempts.find(attempt => attempt.clientReasoning)?.clientReasoning;
+  const hasDisabled = includesDisabled(clientReasoning)
+    || detail?.attempts.some(attempt => includesDisabled(attempt.upstreamReasoning));
+  const lastRouted = detail?.attempts.filter(attempt => attempt.transport !== 'preflight').pop();
+  const clearAffinity = async () => {
+    const currentVersion = version.current;
+    if (clearingVersion.current === currentVersion || loading || affinityState !== 'ready'
+      || detail?.requestId !== event.requestId || !lastRouted?.sessionAffinity?.active) return;
+    clearingVersion.current = currentVersion;
+    setAffinityState('clearing'); setError(''); setNotice('');
+    try {
+      await clearCodexLocalAccessRequestAffinity(event.requestId, lastRouted.sequence);
+      if (active.current && version.current === currentVersion) setAffinityState('cleared');
+    } catch (cause) {
+      if (active.current && version.current === currentVersion) {
+        setAffinityState('ready');
+        setError(formatRequestDiagnosticError(cause, t));
+        setErrorScrollKey(value => value + 1);
+      }
+    } finally {
+      if (clearingVersion.current === currentVersion) clearingVersion.current = null;
+    }
+  };
   const payload = detail?.payloads[Number(selectedPayload)];
   const firstResponseMs = detail?.firstResponseMs ?? event.firstResponseMs;
   const requestSize = detail?.attempts.find((attempt) => attempt.requestSize)?.requestSize;
-  const upstreamSize = detail?.attempts.find((attempt) => attempt.upstreamRequestBytes != null);
+  const recordedRequestBytes = Math.max(
+    requestSize?.totalBytes ?? 0,
+    ...(detail?.attempts.map((attempt) => attempt.upstreamRequestBytes ?? 0) ?? []),
+  ) || null;
   const overloadRetry = detail?.attempts.filter((attempt) => attempt.overloadRetry).pop()?.overloadRetry;
+  const hasOutcomeDetails = Boolean(overloadRetry || (!event.success && (detail || event.errorCategory)));
   const tierLabel = (tier: string) => {
     const key = requestedServiceTierLabelKey(tier);
     return key ? t(key) : tier;
   };
-  const adaptation = recordedServiceTierAdaptation(event.serviceTierAdaptation);
+  const finalAttempt = detail?.attempts.filter((attempt) => attempt.authorizationRoute && attempt.transport !== 'preflight').pop();
+  const adaptation = recordedServiceTierAdaptation(event.serviceTierAdaptation ?? finalAttempt?.serviceTierAdaptation);
   const originalTier = adaptation?.requestedTier ?? event.requestedServiceTier?.trim() ?? '';
   const requestedTierLabel = tierLabel(originalTier);
+  const sentTier = adaptation?.sentTier ?? event.requestedServiceTier ?? '';
+  const unconfirmedAcceleration = ['priority', 'fast', 'ultrafast'].includes(sentTier.trim().toLowerCase())
+    && event.responseServiceTier?.trim().toLowerCase() === 'default';
+  const hasRecordedRates = event.modelPricingVersion > 0 && (event.cachedInputUsdPerMillion != null
+    || event.inputUsdPerMillion > 0 || event.outputUsdPerMillion > 0);
+  const pricingTier = hasRecordedRates
+    ? tierLabel(event.serviceTier && event.serviceTier !== 'auto' ? event.serviceTier : 'standard') : '—';
+  const priceFormat = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 10 });
   return createPortal(<div className="modal-overlay codex-request-detail-overlay">
     <div className="modal codex-request-detail-modal" ref={dialog} role="dialog" aria-modal="true" aria-labelledby="codex-request-detail-title" tabIndex={-1}>
       <div className="modal-header">
@@ -89,6 +190,30 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
         <button type="button" className="modal-close" aria-label={t('common.close')} onClick={onClose}><X size={20} /></button>
       </div>
       <div className="modal-body codex-request-detail-body">
+        <div className="codex-request-detail-outcome">
+          <DiagnosticStatus
+            title={t(event.success ? 'codex.localAccess.requestLogSuccess' : 'codex.localAccess.requestLogFailed')}
+            success={event.success}
+          >
+            {hasOutcomeDetails && (
+              <div className="codex-request-outcome-meta">
+                {!event.success && <>
+                  {detail && <span>{t('codex.requestDiagnostics.errorSource')} <strong>{t(`codex.requestDiagnostics.sources.${requestDiagnosticErrorSource(detail)}`)}</strong></span>}
+                  {detail?.failurePhase && <span>{t('codex.requestDiagnostics.failurePhase')} <strong>{t(requestDiagnosticPhaseKey(detail.failurePhase))}</strong></span>}
+                  {event.errorCategory && <code>{event.errorCategory}</code>}
+                </>}
+                {overloadRetry && <>
+                  <span>{t('codex.requestDiagnostics.overloadRetry')} <strong>{overloadRetry.retry}</strong></span>
+                  <span>{t('codex.requestDiagnostics.overloadRecovery')} <strong>{overloadRetry.recoveryMs} ms</strong></span>
+                </>}
+              </div>
+            )}
+          </DiagnosticStatus>
+          {!event.success && event.errorMessage && (
+            <DiagnosticText label={t('common.diagnosticOriginal')} text={event.errorMessage} />
+          )}
+          <CodexRequestTimeoutHint event={event} requestBytes={recordedRequestBytes} onOpenSettings={onOpenTimeoutSettings} />
+        </div>
         <div className="codex-request-detail-id">
           <span>{t('common.requestId')}</span><code>{event.requestId}</code>
           <button type="button" className="btn btn-secondary btn-sm" onClick={() => void copy(event.requestId)}><Copy size={12} />{t('common.copy')}</button>
@@ -109,11 +234,6 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
               ['requestBytes', requestSize.totalBytes], ['historyBytes', requestSize.inputBytes],
               ['toolsBytes', requestSize.toolsBytes], ['instructionsBytes', requestSize.instructionsBytes],
             ] as const).map(([key, bytes]) => <div className="codex-request-metric" key={key}><span>{t(`codex.requestDiagnostics.${key}`)}</span><strong>{formatTrafficBytes(bytes)}</strong></div>)}
-            {upstreamSize?.upstreamRequestBytes != null && <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.upstreamPayload', { sequence: upstreamSize.sequence })}</span><strong>{formatTrafficBytes(upstreamSize.upstreamRequestBytes)}</strong></div>}
-            {overloadRetry && <>
-              <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.overloadRetry')}</span><strong>{overloadRetry.retry}</strong></div>
-              <div className="codex-request-metric"><span>{t('codex.requestDiagnostics.overloadRecovery')}</span><strong>{overloadRetry.recoveryMs} ms</strong></div>
-            </>}
           </div>
           <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.requestSizeHint')}</p>
         </section>}
@@ -121,35 +241,58 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
         <section className="codex-request-detail-section" aria-labelledby="codex-request-tier-title">
           <h4 id="codex-request-tier-title"><Gauge size={16} aria-hidden="true" />{t('codex.apiService.logs.serviceTier')}</h4>
           <p>{t(adaptation ? 'codex.apiService.logs.originalTier' : 'codex.apiService.logs.requestedTier', { tier: requestedTierLabel || '—' })}</p>
-          {adaptation && <><p>{t('codex.apiService.logs.sentTier', { tier: t('codex.speed.standard') })}</p>
-            <p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.officialDefaultSpeed')}</p></>}
+          <p>{t('codex.apiService.logs.sentTier', { tier: tierLabel(sentTier) || '—' })}</p>
+          <p>{t('codex.apiService.logs.responseTier', { tier: event.responseServiceTier?.trim() || '—' })}</p>
+          {unconfirmedAcceleration && (
+            <p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.accelerationUnconfirmed')}</p>
+          )}
+          <p>{t('codex.apiService.logs.billingTier', { tier: pricingTier })}</p>
+          {adaptation?.reason === 'official_default_only' && <p className="codex-request-diagnostics-hint">{t('codex.apiService.logs.officialDefaultSpeed')}</p>}
+          {adaptation?.reason === 'member_speed' && <p className="codex-request-diagnostics-hint">{t('codex.apiService.routing.memberSpeedHint')}</p>}
+          {hasRecordedRates && <>
+            <div className="codex-request-detail-summary">
+              {([
+                ['pricingInput', event.inputUsdPerMillion],
+                ['pricingCache', event.cachedInputUsdPerMillion],
+                ['pricingOutput', event.outputUsdPerMillion],
+              ] as const).map(([key, price]) => <div className="codex-request-metric" key={key}>
+                <span>{t('codex.apiService.models.' + key)}</span><strong>{price == null ? '—' : priceFormat.format(price)}</strong>
+              </div>)}
+            </div>
+            <p className="codex-request-diagnostics-hint">{t('codex.apiService.models.pricingDesc')}</p>
+          </>}
         </section>
-        {detail?.failurePhase && <div className="codex-request-detail-failure"><span>{t('codex.requestDiagnostics.failurePhase')}</span><strong>{t(requestDiagnosticPhaseKey(detail.failurePhase))}</strong></div>}
-        {event.success === false && <section className="codex-request-detail-section codex-request-error-evidence" aria-labelledby="codex-request-error-title">
-          <h4 id="codex-request-error-title"><XCircle size={16} aria-hidden="true" />{t('codex.localAccess.requestLogFailed')}</h4>
-          <p>{t('codex.requestDiagnostics.errorSource')}: <strong>{t(`codex.requestDiagnostics.sources.${requestDiagnosticErrorSource(detail)}`)}</strong></p>
-          {event.errorCategory && <code>{event.errorCategory}</code>}
-          {event.errorMessage && <p>{event.errorMessage}</p>}
-          <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.toolExecutionHint')}</p>
-        </section>}
-        <CodexRequestTimeoutHint event={event} onOpenSettings={onOpenTimeoutSettings} />
+        {!event.success && <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.toolExecutionHint')}</p>}
         {loading && <p className="codex-request-diagnostics-hint" role="status">{t('common.loading')}</p>}
         {!loading && !detail && !error && <p>{t('codex.requestDiagnostics.unavailable')}</p>}
         {detail && <>
           <CodexRequestIdentityHeaders detail={detail} t={t} accountDisplayNames={accountDisplayNames} maskAccountText={maskAccountText} onCopy={copy} />
           <section className="codex-request-detail-section" aria-labelledby="codex-request-attempts-title">
             <h4 id="codex-request-attempts-title"><Route size={16} aria-hidden="true" />{t('codex.requestDiagnostics.attempts')}<span className="codex-request-section-count">{detail.attempts.length}</span></h4>
+            {clientOutcome && (
+              <p className="codex-request-diagnostics-hint">
+                {t(clientOutcome.localRejection ? 'codex.requestDiagnostics.localOutcome' : 'codex.requestDiagnostics.clientOutcome')}
+                {' '}HTTP {clientOutcome.status} · <code>{clientOutcome.code}</code>
+              </p>
+            )}
+            {clientReasoning && <ReasoningTrace label={t('codex.requestDiagnostics.reasoning.client')} snapshot={clientReasoning} t={t} />}
+            {hasDisabled && <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.reasoning.disabledHint')}</p>}
             {detail.attempts.length === 0 ? <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.noAttempts')}</p> : <ol className="codex-request-attempts">
               {detail.attempts.map((attempt) => <li key={attempt.sequence}>
                 <span className="codex-request-attempt-number">{attempt.sequence}</span>
                 <div className="codex-request-attempt-content">
                   <div className="codex-request-attempt-heading">
-                    <strong>{maskAccountText(resolveCodexAccountReferenceDisplayName(attempt.accountId, attempt.accountEmail, accountDisplayNames, t("common.apiKeyAccount")))}</strong>
+                    {byId.has(attempt.accountId)
+                      ? <CodexApiServiceAccountLabel presentation={buildCodexAccountPresentation(byId.get(attempt.accountId)!, t)} mask={maskAccountText} />
+                      : <strong>{maskAccountText(resolveCodexAccountReferenceDisplayName(attempt.accountId, attempt.accountEmail, accountDisplayNames, t("common.apiKeyAccount")))}</strong>}
                     <span className={`codex-request-attempt-status ${attempt.success ? 'success' : 'error'}`}>
                       {attempt.success ? <CheckCircle2 size={13} aria-hidden="true" /> : <XCircle size={13} aria-hidden="true" />}
                       {t(attempt.success ? 'codex.localAccess.requestLogSuccess' : 'codex.localAccess.requestLogFailed')}
                     </span>
                   </div>
+                  {attempt.accountQuotaNote && <div className="codex-request-attempt-meta">
+                    <span>{attempt.accountQuotaNote}</span>
+                  </div>}
                   {attempt.imageRequest && <div className="codex-request-attempt-meta">
                     {attempt.imageRequest.requestedModel && <span>{t('codex.apiService.accountModelMappings.clientModel')} <code>{attempt.imageRequest.requestedModel}</code></span>}
                     <span>{t('codex.localAccess.imageAccounts.upstreamModel')} <code>{attempt.imageRequest.upstreamModel}</code></span>
@@ -163,10 +306,39 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
                       ? <span>{t('codex.requestDiagnostics.authorizationFallback.localPreflight')}</span>
                       : attempt.status != null && attempt.status >= 100 && attempt.status <= 599 && <span>HTTP {attempt.status}</span>}
                     <span className="codex-request-attempt-latency"><Clock3 size={12} aria-hidden="true" />{attempt.latencyMs} ms</span>
+                    {attempt.upstreamRequestBytes != null && <span>
+                      {t('codex.requestDiagnostics.upstreamPayload', { sequence: attempt.sequence })} <strong>{formatTrafficBytes(attempt.upstreamRequestBytes)}</strong>
+                    </span>}
                   </div>
+                  {attempt.upstreamReasoning && <ReasoningTrace label={t('codex.requestDiagnostics.reasoning.upstream')} snapshot={attempt.upstreamReasoning} t={t} />}
+                  {attempt.sessionAffinity && <div className="codex-request-affinity">
+                    <div className="codex-request-attempt-meta">
+                      <strong>{t('codex.requestDiagnostics.affinity.' + attempt.sessionAffinity.source)}</strong>
+                      {attempt === lastRouted && attempt.sessionAffinity.active && affinityState !== 'cleared' && (
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void clearAffinity()}
+                          disabled={loading || affinityState === 'clearing'} aria-describedby="codex-request-affinity-hint">
+                          <Link2Off size={13} aria-hidden="true" />
+                          {t(affinityState === 'clearing' ? 'common.loading' : 'codex.requestDiagnostics.affinity.clear')}
+                        </button>
+                      )}
+                    </div>
+                    {attempt === lastRouted && (affinityState === 'cleared'
+                      ? <p className="codex-request-detail-notice" role="status">{t('codex.requestDiagnostics.affinity.cleared')}</p>
+                      : <p id="codex-request-affinity-hint" className="codex-request-diagnostics-hint">
+                        {t(attempt.sessionAffinity.active == null ? 'codex.localAccess.requestDetail.affinityBusy'
+                          : attempt.sessionAffinity.active ? 'codex.requestDiagnostics.affinity.hint' : 'codex.requestDiagnostics.affinity.inactive')}
+                      </p>)}
+                  </div>}
                   {attempt.startedAtMs > 0 && <time dateTime={new Date(attempt.startedAtMs).toISOString()}>{new Date(attempt.startedAtMs).toLocaleString()}</time>}
                   {attempt.failurePhase && <p className="codex-request-attempt-error">{t(requestDiagnosticPhaseKey(attempt.failurePhase))}</p>}
                   {attempt.errorMessage && <p className="codex-request-attempt-error">{attempt.errorMessage}</p>}
+                  {attempt.responsesHistoryRejection && <CodexHistoryRejectionTrace
+                    rejection={attempt.responsesHistoryRejection}
+                    title={t('codex.requestDiagnostics.historyRejectionTitle')}
+                    hint={t('codex.requestDiagnostics.historyRejectionHint')} />}
+                  {attempt.errorCategory === 'persistent_effort_omitted_on_retry' && (
+                    <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.reasoning.persistentRetry')}</p>
+                  )}
                   {attempt.errorCategory && <p className="codex-request-diagnostics-hint"><code>{attempt.errorCategory}</code></p>}
                   {attempt.upstreamRequestId && <p className="codex-request-diagnostics-hint">{t('codex.requestDiagnostics.upstreamRequestId')}: <code>{attempt.upstreamRequestId}</code></p>}
                   {attempt.responseModel && <>
@@ -176,7 +348,7 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
                     </p>}
                   </>}
                   <CodexAuthorizationFallbackTrace trace={attempt.authorizationFallback} />
-                  {recordedServiceTierAdaptation(attempt.serviceTierAdaptation) && <div className="codex-request-diagnostics-hint">
+                  {recordedServiceTierAdaptation(attempt.serviceTierAdaptation)?.reason === 'official_default_only' && <div className="codex-request-diagnostics-hint">
                     <p>{t('codex.apiService.logs.speedAdjusted', { tier: tierLabel(attempt.serviceTierAdaptation!.requestedTier) })}</p>
                     <p>{t('codex.apiService.logs.officialDefaultSpeed')}</p>
                   </div>}
@@ -214,7 +386,7 @@ export function CodexRequestDetailModal({ event, accountDisplayNames = new Map()
         {notice && <p className="codex-request-detail-notice" role="status">{notice}</p>}
       </div>
       <div className="modal-footer">
-        <button type="button" className="btn btn-secondary" disabled={loading} onClick={() => void load()}><RefreshCw size={14} />{t('common.refresh')}</button>
+        <button type="button" className="btn btn-secondary" disabled={loading || affinityState === 'clearing'} onClick={() => void load()}><RefreshCw size={14} />{t('common.refresh')}</button>
         <button type="button" className="btn btn-primary" onClick={onClose}>{t('common.close')}</button>
       </div>
     </div>

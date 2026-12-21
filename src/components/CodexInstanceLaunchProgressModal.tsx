@@ -1,9 +1,13 @@
+import { useCodexCountryProgress } from './useCodexCountryProgress';
+import { countryProgressLines } from '../utils/codexCountryProgress';
+import { codexCountryErrorKey, codexCountryErrorValues } from '../utils/codexProxyCountry';
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { codexPathRecoveryKey, withCodexPathRecovery } from '../stores/useCodexPathRecoveryStore';
 import { isCodexLaunchCancelled } from '../utils/codexLaunchCancellation';
 import { codexLaunchExcludedPids, isCodexLaunchUnconfirmed } from "../utils/codexLaunchConfirmation";
 import { useCodexLaunchConfirmation } from "./useCodexLaunchConfirmation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import { updateLaunchProgress } from "./codex/launchProgressStack";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -17,6 +21,7 @@ import {
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
+import { CODEX_API_SERVICE_BIND_ID, buildCodexProviderGatewayBindId, type CodexInstanceModelRouting, type InstanceLaunchMode } from "../types/instance";
 import * as codexInstanceService from "../services/codexInstanceService";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
 import { useCodexAccountStore } from "../stores/useCodexAccountStore";
@@ -34,11 +39,16 @@ import { presentWindowsOperationError } from "../utils/windowsOperationDialog";
 import { parseWindowsOperationError } from "../utils/windowsOperationError";
 import {
   mapCodexSwitchProgressToLaunch,
+  shouldDispatchSwitchedCli,
+  codexLaunchCanEditProxy,
   codexLaunchErrorKey,
   type CodexLaunchOperation,
   type CodexLaunchStepId,
   type CodexLaunchStepStatus,
 } from "../utils/codexLaunchProgress";
+import { CodexProxyCountryReset } from "./codex/CodexProxyCountryReset";
+import { CodexRecoveryResults, type DesktopResumeResult } from "./codex/CodexRecoveryResults";
+import { openProxyManagement } from "../utils/proxyManagementNavigation";
 import "./CodexSwitchProgressModal.css";
 import "./CodexInstanceLaunchProgressModal.css";
 
@@ -68,8 +78,11 @@ interface LaunchProgressPayload {
   canRetry?: boolean;
   transferConflictingAccount?: boolean;
   expectedSwitchBinding?: string;
+  pendingSwitch?: codexInstanceService.PendingCodexSwitch;
   accountId?: string;
   operation?: CodexLaunchOperation;
+  launchMode?: InstanceLaunchMode;
+  modelRouting?: CodexInstanceModelRouting;
   source?: "switch-service";
   cancelled?: boolean;
 }
@@ -77,7 +90,11 @@ interface LaunchProgressPayload {
 interface LaunchStepState {
   id: LaunchStepId;
   status: LaunchStepStatus;
-  details: Record<string, unknown>;
+  details: Record<string, unknown> & { desktopResumeResults?: DesktopResumeResult[] };
+}
+
+function isDesktopResumeWarning(status: unknown): boolean {
+  return typeof status === "string" && !["started", "deduplicated", "waiting", "batch"].includes(status);
 }
 
 interface LaunchProgressState {
@@ -89,12 +106,17 @@ interface LaunchProgressState {
   steps: LaunchStepState[];
   conflict?: CodexInstanceAccountConflict;
   error?: string;
+  canEditProxy?: boolean;
+  countryPolicyDamaged?: boolean;
   authFailure?: CodexSwitchAuthFailure | null;
   canRetry?: boolean;
   transferConflictingAccount?: boolean;
   expectedSwitchBinding?: string;
+  pendingSwitch?: codexInstanceService.PendingCodexSwitch;
   accountId?: string;
   operation?: CodexLaunchOperation;
+  launchMode?: InstanceLaunchMode;
+  modelRouting?: CodexInstanceModelRouting;
   cancelled?: boolean;
   source?: "switch-service";
   excludedPids?: number[];
@@ -107,6 +129,7 @@ const STEP_IDS: LaunchStepId[] = [
   "stopPrevious",
   "prepareCredentials",
   "writeProfile",
+  "checkProxyCountry",
   "startClient",
 ];
 
@@ -117,11 +140,14 @@ function createState(payload: LaunchProgressPayload): LaunchProgressState {
     isDefault: payload.isDefault === true,
     progress: payload.progress ?? 2,
     status: "running",
-    steps: STEP_IDS.map((id) => ({ id, status: "pending", details: {} })),
+    steps: STEP_IDS.map((id) => ({ id, status: id === "checkProxyCountry" ? "skipped" : "pending", details: {} })),
     transferConflictingAccount: payload.transferConflictingAccount === true,
     expectedSwitchBinding: payload.expectedSwitchBinding,
+    pendingSwitch: payload.pendingSwitch,
     accountId: payload.accountId,
     operation: payload.operation || "instance-launch",
+    launchMode: payload.launchMode,
+    modelRouting: payload.modelRouting,
     source: payload.source,
   };
 }
@@ -136,7 +162,12 @@ function optionalBoolean(value: unknown): boolean | null {
 
 export function CodexInstanceLaunchProgressModal() {
   const { t, i18n } = useTranslation();
-  const [state, setState] = useState<LaunchProgressState | null>(null);
+  const [entries, setEntries] = useState<LaunchProgressState[]>([]);
+  const state = entries[entries.length - 1] ?? null;
+  const setState = useCallback((update: SetStateAction<LaunchProgressState | null>, id?: string) => {
+    setEntries((current) => updateLaunchProgress(current, update, id));
+  }, []);
+  useCodexCountryProgress(setState);
   const [actionBusy, setActionBusy] = useState<"locate" | "transfer" | "cancel" | null>(
     null,
   );
@@ -152,17 +183,33 @@ export function CodexInstanceLaunchProgressModal() {
     let unlistenSwitch: (() => void) | undefined;
     const applyPayload = (payload: LaunchProgressPayload) => {
       if (disposed || !payload.instanceId) return;
+      const canEditProxy = payload.type === "error" && codexLaunchCanEditProxy(payload.error);
+      const countryPolicyDamaged = codexCountryErrorKey(payload.error) === "codex.proxy.country.policyDamaged";
+      if (payload.type === "error" && codexCountryErrorKey(payload.error)) {
+        payload = { ...payload, step: "checkProxyCountry", stepStatus: "error",
+          details: { ...payload.details, error: payload.error } };
+      }
       const prerequisiteKey = payload.type === "error" ? proxyEnginePrerequisiteKey(payload.error) : null;
       if (prerequisiteKey) {
         presentProxyEnginePrerequisite(payload.error);
         payload = { ...payload, error: t(prerequisiteKey) };
       }
       const lifecycleKey = payload.type === "error" ? codexLaunchErrorKey(payload.error) : null;
-      if (lifecycleKey) payload = { ...payload, error: t(lifecycleKey) };
+      if (lifecycleKey) payload = { ...payload, error: t(lifecycleKey, codexCountryErrorValues(payload.error)) };
       if (payload.type === "complete") setActionError(null);
       setState((previous) => {
-        if ((payload.type === "cancelled" || payload.cancelled === true)
-          && previous?.instanceId !== payload.instanceId) return previous;
+        // Terminal updates can arrive after the user dismissed the dialog.
+        if (!previous && (payload.type === "complete" || (
+          payload.step === "startClient" && payload.type !== "error" &&
+          (payload.stepStatus === "completed" || payload.details?.desktopResumeStatus === "cancelled"
+            || payload.details?.desktopResumeResults)
+        ))) return previous;
+        if (payload.type === "cancelled" || payload.cancelled === true) {
+          if (!previous || previous.instanceId !== payload.instanceId) return previous;
+          // Wait for the actual resume outcome. A request already sent to the
+          // running desktop may have started before the cancellation arrived.
+          if (previous.steps.some((step) => step.details.desktopResumeStatus)) return previous;
+        }
         if (payload.type === "start") {
           setActionError(null);
           setRetryBusy(null);
@@ -173,7 +220,8 @@ export function CodexInstanceLaunchProgressModal() {
             payload.source !== "switch-service" &&
             (!payload.accountId ||
               !previous.accountId ||
-              payload.accountId === previous.accountId)
+              payload.accountId === previous.accountId ||
+              payload.accountId === buildCodexProviderGatewayBindId(previous.accountId))
           ) {
             return {
               ...previous,
@@ -193,7 +241,10 @@ export function CodexInstanceLaunchProgressModal() {
               step.id === payload.step
                 ? {
                     ...step,
-                    status: step.details.cliResumeError && payload.stepStatus === "completed"
+                    status: (step.details.cliResumeError ||
+                      (step.status === "warning" && step.details.desktopResumeResults && !payload.details?.desktopResumeResults) ||
+                      isDesktopResumeWarning(payload.details?.desktopResumeStatus ?? step.details.desktopResumeStatus)) &&
+                      payload.stepStatus === "completed"
                       ? "warning"
                       : payload.stepStatus || "running",
                     details: { ...step.details, ...(payload.details || {}) },
@@ -215,7 +266,7 @@ export function CodexInstanceLaunchProgressModal() {
             ...base,
             progress: 100,
             status: "completed",
-            steps: steps.map((step) => step.id === "startClient" && !step.details.cliResumeError
+            steps: steps.map((step) => step.id === "startClient" && step.status !== "warning" && !step.details.cliResumeError
               ? { ...step, status: "completed", details: { ...step.details, error: undefined } } : step),
             error: undefined,
             authFailure: null,
@@ -234,7 +285,10 @@ export function CodexInstanceLaunchProgressModal() {
             payload.authFailure ?? parseCodexSwitchAuthFailure(payload.error);
           const isAuthRequired = authFailure !== null;
           const unconfirmed = isCodexLaunchUnconfirmed(payload.error);
+          const countryFailed = steps.some(step => step.id === "checkProxyCountry" && step.status === "error");
           const markedSteps = steps.map((step) =>
+            countryFailed && step.id !== "checkProxyCountry" && step.status === "running"
+              ? { ...step, status: "pending" as const } :
             step.status === "running"
               ? {
                   ...step,
@@ -255,11 +309,16 @@ export function CodexInstanceLaunchProgressModal() {
             steps: markedSteps,
             error: unconfirmed ? undefined : payload.error || t("common.failed", "失败"),
             authFailure,
+            canEditProxy: canEditProxy || (payload.error === undefined && base.canEditProxy),
+            countryPolicyDamaged,
             canRetry: payload.canRetry ?? base.canRetry,
             transferConflictingAccount:
               payload.transferConflictingAccount ??
               base.transferConflictingAccount,
             expectedSwitchBinding: payload.expectedSwitchBinding ?? base.expectedSwitchBinding,
+            pendingSwitch: payload.pendingSwitch ?? base.pendingSwitch,
+            launchMode: payload.launchMode ?? base.launchMode,
+            modelRouting: payload.modelRouting ?? base.modelRouting,
             cancelled: false,
           };
         }
@@ -269,28 +328,31 @@ export function CodexInstanceLaunchProgressModal() {
           status: "running",
           steps,
         };
-      });
+      }, payload.instanceId);
     };
     const handleWindowLaunchProgress = (event: Event) => {
       const payload = (event as CustomEvent<LaunchProgressPayload>).detail;
       if (!payload?.instanceId) return;
       if (payload.operation === "switch-and-start") {
-        switchAndStartAccountId.current = payload.accountId || null;
+        if (payload.type === "start") {
+          switchAndStartAccountId.current = payload.accountId || null;
+        } else if (payload.type === "complete" || payload.type === "error" || payload.type === "cancelled") {
+          switchAndStartAccountId.current = null;
+        }
       }
       applyPayload(payload);
-      if (
-        payload.operation === "switch-and-start" &&
-        (payload.type === "complete" || payload.type === "error")
-      ) {
-        switchAndStartAccountId.current = null;
-      }
     };
     window.addEventListener(
       "codex:instance-launch-progress",
       handleWindowLaunchProgress as EventListener,
     );
     void listen<LaunchProgressPayload>("codex:instance-launch-progress", (event) => {
-      applyPayload(event.payload);
+      const payload = event.payload;
+      applyPayload(payload);
+      // A launch can stop after writing the new credentials and binding.
+      if (!disposed && payload.pendingSwitch && (payload.type === "error" || payload.type === "cancelled")) {
+        void useCodexInstanceStore.getState().refreshInstances();
+      }
     }).then((cleanup) => {
       if (disposed) cleanup();
       else unlistenInstance = cleanup;
@@ -300,6 +362,7 @@ export function CodexInstanceLaunchProgressModal() {
         typeof event.payload.accountId === "string" ? event.payload.accountId : null;
       if (!accountId || switchAndStartAccountId.current !== accountId) return;
       const payload = mapCodexSwitchProgressToLaunch(event.payload);
+      if (payload?.type === "cancelled") switchAndStartAccountId.current = null;
       if (payload) applyPayload(payload);
     }).then((cleanup) => {
       if (disposed) cleanup();
@@ -322,16 +385,60 @@ export function CodexInstanceLaunchProgressModal() {
       ...previous, status: "completed", progress: 100, error: undefined, authFailure: null,
       steps: previous.steps.map((step) => step.id === "startClient"
         ? { ...step, status: "completed", details: {} } : step),
-    });
+    }, target.instanceId);
   });
+
+  const desktopDetails = state?.steps.find((step) => step.id === "startClient")?.details;
+  const desktopResumeStatus = desktopDetails?.desktopResumeStatus;
+  const keepDesktopResumeResult = typeof desktopResumeStatus === "string" && desktopResumeStatus !== "deduplicated";
+  const [desktopResumeRetrying, setDesktopResumeRetrying] = useState<string | null>(null);
+  const recoveryResults = useRef<HTMLDivElement>(null);
+  const hasResults = !!desktopDetails?.desktopResumeResults;
+  useEffect(() => {
+    if (hasResults) recoveryResults.current?.scrollIntoView({ block: "start" });
+  }, [hasResults, state?.instanceId]);
+
+  const retryDesktopResume = async (retryId?: string) => {
+    if (!state || desktopResumeRetrying) return;
+    setDesktopResumeRetrying(retryId ?? "single");
+    setActionError(null);
+    try {
+      const instanceId = state.instanceId;
+      const outcome = await invoke<string>("codex_retry_desktop_resume", { instanceId, retryId });
+      setState((previous) => previous !== state ? previous : {
+        ...previous,
+        steps: previous.steps.map((step) => {
+          if (step.id !== "startClient") return step;
+          if (retryId && step.details.desktopResumeResults) {
+            const retryable = ["clientNotReady", "turnNotReady", "notReady", "unavailableThread", "rejected"].includes(outcome);
+            const rows = step.details.desktopResumeResults.map(row => row.actionId === retryId
+              ? { ...row, status: outcome, actionId: retryable ? retryId : null } : row);
+            const warning = rows.some(row => !["native", "started", "changed", "approval", "skipped"].includes(row.status));
+            return { ...step, status: warning ? "warning" : "completed",
+              details: { ...step.details, desktopResumeResults: rows } };
+          }
+          return {
+            ...step,
+            status: isDesktopResumeWarning(outcome) ? "warning" : "completed",
+            details: { ...step.details, desktopResumeStatus: outcome },
+          };
+        }),
+      }, instanceId);
+    } catch {
+      setActionError(t("codex.desktopResume.unavailable"));
+    } finally {
+      setDesktopResumeRetrying(null);
+    }
+  };
 
   useEffect(() => {
     if (state?.status !== "completed") return;
     setActionBusy(null);
     void useCodexInstanceStore.getState().refreshInstances();
-    const timer = window.setTimeout(() => setState(null), 1600);
+    if (keepDesktopResumeResult) return;
+    const timer = window.setTimeout(() => setState(null, state.instanceId), 1600);
     return () => window.clearTimeout(timer);
-  }, [state?.status]);
+  }, [state?.status, state?.instanceId, keepDesktopResumeResult, setState]);
 
   const relativeTime = useMemo(
     () =>
@@ -411,6 +518,8 @@ export function CodexInstanceLaunchProgressModal() {
       return [t("codex.switchProgress.detail.waiting")];
     }
     switch (step.id) {
+      case "checkProxyCountry":
+        return step.status === "skipped" ? [t("codex.proxy.country.notRequired")] : countryProgressLines(step.details, t);
       case "checkInstance":
         return step.details.userDataDir
           ? [String(step.details.userDataDir)]
@@ -503,6 +612,10 @@ export function CodexInstanceLaunchProgressModal() {
           ] : [])];
       case "startClient":
         if (state.status === "unconfirmed") return [t("codex.launchConfirmation.description")];
+        if (step.details.desktopResumeResults) return [t("codex.activeSwitch.results")];
+        if (typeof step.details.desktopResumeStatus === "string") {
+          return [t(`codex.desktopResume.${desktopResumeRetrying ? "waiting" : step.details.desktopResumeStatus}`)];
+        }
         if (step.details.cliResumeStarted) return [t("instances.accountLease.detail.cliResumeStarted")];
         if (typeof step.details.cliResumeError === "string")
           return [t("codex.switchProgress.detail.clientStartWarning"), step.details.cliResumeError];
@@ -573,20 +686,25 @@ export function CodexInstanceLaunchProgressModal() {
       setActionBusy(null);
     }
   };
-  const performTransferAccount = async () => {
-    const instance = await codexInstanceService.startInstance(
-      state.instanceId,
-      {
-        transferConflictingAccount: true,
-        expectedSwitchBinding: state.expectedSwitchBinding,
-      },
-    );
-    window.dispatchEvent(
-      new CustomEvent("codex:instance-launch-transferred", {
-        detail: { instance },
-      }),
-    );
+  const continueInstanceLaunch = async (
+    transferConflictingAccount = state.transferConflictingAccount,
+    skipFailedStep?: LaunchStepId,
+  ) => {
+    const instance = await codexInstanceService.startInstance(state.instanceId, {
+      transferConflictingAccount,
+      expectedSwitchBinding: state.expectedSwitchBinding,
+      pendingSwitch: state.pendingSwitch,
+      skipFailedStep,
+    });
+    if (shouldDispatchSwitchedCli(instance, state)) {
+      await codexInstanceService.executeCodexInstanceLaunchCommand(state.instanceId, undefined, undefined, { afterSwitch: true });
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("codex:instance-launch-transferred", { detail: { instance } }),
+      );
+    }
   };
+  const performTransferAccount = () => continueInstanceLaunch(true);
   const transferAccount = async () => {
     setActionBusy("transfer");
     setActionError(null);
@@ -617,42 +735,42 @@ export function CodexInstanceLaunchProgressModal() {
       if (state.operation === "switch-and-start" && state.accountId) {
         await useCodexAccountStore.getState().switchAccount(state.accountId, {
           launchAfterSwitch: true,
+          launchMode: state.launchMode,
+          modelRouting: state.modelRouting,
         });
+        if (state.launchMode === "cli") {
+          await codexInstanceService.executeCodexInstanceLaunchCommand(state.instanceId, undefined, undefined, { afterSwitch: true });
+        }
       } else {
-        const instance = await codexInstanceService.startInstance(
-          state.instanceId,
-          {
-            transferConflictingAccount: state.transferConflictingAccount,
-            expectedSwitchBinding: state.expectedSwitchBinding,
-          },
-        );
-        window.dispatchEvent(
-          new CustomEvent("codex:instance-launch-transferred", {
-            detail: { instance },
-          }),
-        );
+        await continueInstanceLaunch();
       }
     } catch (error) {
       if (isCodexLaunchUnconfirmed(error)) return;
       const errorKey = codexLaunchErrorKey(error);
-      setActionError(errorKey ? t(errorKey) : String(error).replace(/^Error:\s*/, ""));
+      setActionError(errorKey ? t(errorKey, codexCountryErrorValues(error)) : String(error).replace(/^Error:\s*/, ""));
     } finally {
       setRetryBusy(null);
     }
   };
 
-  const failedStepId = state.source === "switch-service"
+  const failedStepId = state.source === "switch-service" || state.canEditProxy
+    || state.steps.some(step =>
+      (step.id === "checkProxyCountry" && step.status === "error")
+      || (step.id === "prepareCredentials" && (step.status === "error" || step.status === "warning")
+        && (state.pendingSwitch || state.accountId === CODEX_API_SERVICE_BIND_ID
+          || state.expectedSwitchBinding === CODEX_API_SERVICE_BIND_ID))
+    )
     ? undefined
     : state.steps.find((step) =>
         step.status === "error" || step.status === "warning",
       )?.id;
 
   const cancelLaunch = async () => {
-    if (!state || actionBusy === "cancel") return;
+    if (!state || actionBusy === "cancel") return false;
     setActionBusy("cancel");
     setActionError(null);
     try {
-      if (state.operation === "switch-and-start" && state.accountId) {
+      if (state.operation === "switch-and-start" && state.accountId && !desktopResumeStatus) {
         // 用户确认取消后立即结束页面卡片的 loading；后端命令继续负责在事务的
         // 安全检查点停止，避免 UI 必须等待慢任务完全返回才恢复可操作状态。
         window.dispatchEvent(
@@ -667,18 +785,18 @@ export function CodexInstanceLaunchProgressModal() {
         await invoke("codex_cancel_account_switch", { accountId: state.accountId });
       }
       await codexInstanceService.cancelInstanceStart(state.instanceId);
+      return true;
     } catch (error) {
       setActionError(String(error).replace(/^Error:\s*/, ""));
+      return false;
     } finally {
       setActionBusy(null);
     }
   };
 
   const closeLaunch = async () => {
-    if (state.status === "running") {
-      await cancelLaunch();
-    }
-    setState(null);
+    if (state.status === "running" && !(await cancelLaunch())) return;
+    setState(null, state.instanceId);
   };
 
   const skipAndLaunch = async () => {
@@ -686,18 +804,11 @@ export function CodexInstanceLaunchProgressModal() {
     setRetryBusy("retry");
     setActionError(null);
     try {
-      const instance = await codexInstanceService.startInstance(state.instanceId, {
-        transferConflictingAccount: state.transferConflictingAccount,
-        expectedSwitchBinding: state.expectedSwitchBinding,
-        skipFailedStep: failedStepId,
-      });
-      window.dispatchEvent(
-        new CustomEvent("codex:instance-launch-transferred", { detail: { instance } }),
-      );
+      await continueInstanceLaunch(state.transferConflictingAccount, failedStepId);
     } catch (error) {
       if (isCodexLaunchUnconfirmed(error)) return;
       const errorKey = codexLaunchErrorKey(error);
-      setActionError(errorKey ? t(errorKey) : String(error).replace(/^Error:\s*/, ""));
+      setActionError(errorKey ? t(errorKey, codexCountryErrorValues(error)) : String(error).replace(/^Error:\s*/, ""));
     } finally {
       setRetryBusy(null);
     }
@@ -706,7 +817,7 @@ export function CodexInstanceLaunchProgressModal() {
 
   const selectOtherAccount = () => {
     const instanceId = state.instanceId;
-    setState(null);
+    setState(null, state.instanceId);
     window.dispatchEvent(
       new CustomEvent("codex:edit-instance-account", {
         detail: { instanceId },
@@ -716,7 +827,7 @@ export function CodexInstanceLaunchProgressModal() {
 
   const reauthorizeAccount = () => {
     if (!accountId) return;
-    setState(null);
+    setState(null, state.instanceId);
     window.dispatchEvent(
       new CustomEvent("app-request-navigate", { detail: "codex" }),
     );
@@ -726,6 +837,9 @@ export function CodexInstanceLaunchProgressModal() {
             tab: "oauth",
             targetAccountId: accountId,
             retrySwitchAfterOAuth: true,
+            retrySwitchAccountId: state.accountId,
+            retrySwitchLaunchMode: state.launchMode,
+            retrySwitchModelRouting: state.modelRouting,
             retrySwitchLaunchAfterSwitch: true,
           }
         : {
@@ -733,6 +847,8 @@ export function CodexInstanceLaunchProgressModal() {
             targetAccountId: accountId,
             retryInstanceLaunchAfterOAuth: true,
             retryInstanceId: state.instanceId,
+            retryInstanceLaunchPendingSwitch: state.pendingSwitch,
+            retryInstanceExpectedSwitchBinding: state.expectedSwitchBinding,
           },
     );
   };
@@ -752,7 +868,7 @@ export function CodexInstanceLaunchProgressModal() {
         );
         throw new Error(skipped?.reason || "not_available");
       }
-      setState(null);
+      setState(null, state.instanceId);
       window.dispatchEvent(
         new CustomEvent("app-request-navigate", {
           detail: "codex-api-service",
@@ -857,7 +973,7 @@ export function CodexInstanceLaunchProgressModal() {
               const failureKey = codexLaunchErrorKey(failureValue);
               const failure =
                 step.status === "error"
-                  ? failureKey ? t(failureKey) : conciseCodexCredentialFailure(failureValue)
+                  ? failureKey ? t(failureKey, codexCountryErrorValues(failureValue)) : conciseCodexCredentialFailure(failureValue)
                   : null;
               const renderedDetailLines =
                 failure && !detailLines.some((line) => line.includes(failure))
@@ -885,10 +1001,18 @@ export function CodexInstanceLaunchProgressModal() {
                         {t(`codex.switchProgress.status.${step.status}`)}
                       </span>
                     </div>
-                    <div className="codex-switch-step-details">
+                    <div className="codex-switch-step-details" ref={step.details.desktopResumeResults ? recoveryResults : undefined}>
                       {renderedDetailLines.map((line, index) => (
                         <span key={`${step.id}-${index}`}>{line}</span>
                       ))}
+                      {step.details.desktopResumeResults && (
+                        <CodexRecoveryResults
+                          rows={step.details.desktopResumeResults}
+                          completed={state.status === "completed"}
+                          retrying={desktopResumeRetrying}
+                          onRetry={retryDesktopResume}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>
@@ -940,13 +1064,14 @@ export function CodexInstanceLaunchProgressModal() {
                 state.error}
             </div>
           )}
+          {state.countryPolicyDamaged && state.status === "error" && <CodexProxyCountryReset />}
         </div>
 
         {state.status === "running" && (
           <div className="codex-switch-progress-footer codex-instance-launch-footer">
             <button type="button" className="btn btn-secondary" onClick={() => void cancelLaunch()} disabled={actionBusy !== null}>
               {actionBusy === "cancel" && <RefreshCw size={14} className="loading-spinner" />}
-              {t("common.cancel", "取消")}
+              {desktopResumeStatus === "waiting" ? t("codex.desktopResume.cancel") : t("common.cancel", "取消")}
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => void closeLaunch()} disabled={actionBusy !== null}>
               {t("common.close", "关闭")}
@@ -956,15 +1081,29 @@ export function CodexInstanceLaunchProgressModal() {
 
         {state.status === "cancelled" && (
           <div className="codex-switch-progress-footer codex-instance-launch-footer">
-            <button type="button" className="btn btn-primary" onClick={() => setState(null)}>
+            <button type="button" className="btn btn-primary" onClick={() => setState(null, state.instanceId)}>
               {t("common.close", "关闭")}
             </button>
           </div>
         )}
 
+        {state.status === "completed" && keepDesktopResumeResult && (
+          <div className="codex-switch-progress-footer codex-instance-launch-footer">
+            <button type="button" className="btn btn-secondary" onClick={() => setState(null, state.instanceId)}>
+              {t("common.close")}
+            </button>
+            {["notReady", "clientNotReady", "turnNotReady"].includes(String(desktopResumeStatus)) && (
+              <button type="button" className="btn btn-primary" onClick={() => void retryDesktopResume()} disabled={!!desktopResumeRetrying}>
+                {desktopResumeRetrying && <RefreshCw size={14} className="loading-spinner" />}
+                {t("codex.desktopResume.retry")}
+              </button>
+            )}
+          </div>
+        )}
+
         {state.status === "unconfirmed" && (
           <div className="codex-switch-progress-footer codex-instance-launch-footer">
-            <button type="button" className="btn btn-secondary" onClick={() => setState(null)}>
+            <button type="button" className="btn btn-secondary" onClick={() => setState(null, state.instanceId)}>
               {t("common.close")}
             </button>
             <button type="button" className="btn btn-primary" onClick={() => void confirmation.check()} disabled={confirmation.checking}>
@@ -983,6 +1122,13 @@ export function CodexInstanceLaunchProgressModal() {
                 >
                   {t("common.close", "关闭")}
                 </button>
+                {state.canEditProxy && (
+                  <button type="button" className="btn btn-secondary" disabled={retryBusy !== null}
+                    onClick={() => {
+                      setState(null, state.instanceId);
+                      openProxyManagement({ section: "accounts", platform: "codex", accountId: state.accountId });
+                    }}>{t("codex.more.proxyManagement")}</button>
+                )}
                 {state.canRetry !== false && (
                   <button
                     type="button"

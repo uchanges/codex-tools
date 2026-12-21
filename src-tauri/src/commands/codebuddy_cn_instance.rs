@@ -6,49 +6,6 @@ use crate::modules;
 
 const DEFAULT_INSTANCE_ID: &str = "__default__";
 
-fn build_session_json(account: &crate::models::codebuddy::CodebuddyAccount) -> String {
-    let uid = account.uid.as_deref().unwrap_or("");
-    let nickname = account.nickname.as_deref().unwrap_or("");
-    let enterprise_id = account.enterprise_id.as_deref().unwrap_or("");
-    let enterprise_name = account.enterprise_name.as_deref().unwrap_or("");
-    let domain = account.domain.as_deref().unwrap_or("");
-    let refresh_token = account.refresh_token.as_deref().unwrap_or("");
-    let expires_at = account.expires_at.unwrap_or(0);
-
-    let session = serde_json::json!({
-        "id": "Tencent-Cloud.genie-ide-cn",
-        "token": account.access_token,
-        "refreshToken": refresh_token,
-        "expiresAt": expires_at,
-        "domain": domain,
-        "accessToken": format!("{}+{}", uid, account.access_token),
-        "converted": true,
-        "account": {
-            "id": uid,
-            "uid": uid,
-            "label": nickname,
-            "nickname": nickname,
-            "enterpriseId": enterprise_id,
-            "enterpriseName": enterprise_name,
-            "pluginEnabled": true,
-            "lastLogin": true,
-        },
-        "auth": {
-            "accessToken": account.access_token,
-            "refreshToken": refresh_token,
-            "tokenType": account.token_type.as_deref().unwrap_or("Bearer"),
-            "domain": domain,
-            "expiresAt": expires_at,
-            "expiresIn": expires_at,
-            "refreshExpiresIn": 0,
-            "refreshExpiresAt": 0,
-            "lastRefreshTime": chrono::Utc::now().timestamp_millis(),
-        }
-    });
-
-    session.to_string()
-}
-
 fn ensure_codebuddy_cn_state_db_path(user_data_dir: &str) -> Result<PathBuf, String> {
     let root = Path::new(user_data_dir);
     let candidates = vec![
@@ -180,7 +137,7 @@ fn inject_bound_account_for_instance_start_blocking(
         }
     }
 
-    let session_json = build_session_json(&account);
+    let session_json = modules::codebuddy_cn_account::build_default_client_session_json(&account);
     let secret_key = r#"{"extensionId":"tencent-cloud.coding-copilot","key":"planning-genie.new.accessTokencn"}"#;
     let db_key = format!("secret://{}", secret_key);
 
@@ -213,7 +170,9 @@ fn inject_bound_account_for_instance_start_blocking(
         state_db_path.to_string_lossy()
     ));
 
-    modules::codebuddy_cn_account::touch_last_used(bind_id)?;
+    modules::provider_current_state::record_switch_time(
+        "CodeBuddy CN", bind_id, modules::codebuddy_cn_account::touch_last_used,
+    );
     Ok(())
 }
 
@@ -410,6 +369,24 @@ async fn codebuddy_cn_start_instance_internal(
         let default_dir = modules::codebuddy_cn_instance::get_default_codebuddy_cn_user_data_dir()?;
         let default_dir_str = default_dir.to_string_lossy().to_string();
         let default_settings = modules::codebuddy_cn_instance::load_default_settings()?;
+        let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
+        let _initialization = if default_settings.bind_account_id.is_some() && launch_path_error.is_none() {
+            let directory = default_dir.clone();
+            let root = directory.clone();
+            let last_pid = default_settings.last_pid;
+            let args = extra_args.clone();
+            modules::client_initialization::prepare_profile(
+                "codebuddy_cn", instance_id.clone(),
+                move || modules::vscode_inject::client_secret_storage_ready("codebuddy_cn", &root),
+                move || {
+                    if resolve_running_pid(last_pid, None).is_none() {
+                        modules::process::start_codebuddy_cn_default_with_args_with_new_window(&args, true)?;
+                    }
+                    Ok(())
+                },
+            ).await?
+        } else { None };
+
 
         if let Some(pid) = resolve_running_pid(default_settings.last_pid, None) {
             modules::process::close_pid(pid, 20)?;
@@ -427,11 +404,13 @@ async fn codebuddy_cn_start_instance_internal(
             return Err(error.clone());
         }
 
-        let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let pid = modules::process::start_codebuddy_cn_default_with_args_with_new_window(
+        let pid = modules::platform_account_proxy::launch(
+            "codebuddy_cn", default_settings.bind_account_id.as_deref(),
+            || modules::process::start_codebuddy_cn_default_with_args_with_new_window(
             &extra_args,
             true,
-        )?;
+        ),
+        ).await?;
         let _ = modules::codebuddy_cn_instance::update_default_pid(Some(pid))?;
         let running_pid = resolve_running_pid(Some(pid), None);
 
@@ -458,6 +437,25 @@ async fn codebuddy_cn_start_instance_internal(
         .into_iter()
         .find(|item| item.id == instance_id)
         .ok_or("实例不存在")?;
+    let extra_args = modules::process::parse_extra_args(&instance.extra_args);
+    let _initialization = if instance.bind_account_id.is_some() && launch_path_error.is_none() {
+        let directory = std::path::PathBuf::from(&instance.user_data_dir);
+        let root = directory.clone();
+        let dir = directory.to_string_lossy().into_owned();
+        let last_pid = instance.last_pid;
+        let args = extra_args.clone();
+        modules::client_initialization::prepare_profile(
+            "codebuddy_cn", instance_id.clone(),
+            move || modules::vscode_inject::client_secret_storage_ready("codebuddy_cn", &root),
+            move || {
+                if resolve_running_pid(last_pid, directory.to_str()).is_none() {
+                    modules::process::start_codebuddy_cn_with_args_with_new_window(&dir, &args, true)?;
+                }
+                Ok(())
+            },
+        ).await?
+    } else { None };
+
 
     if let Some(pid) = resolve_running_pid(instance.last_pid, Some(&instance.user_data_dir)) {
         modules::process::close_pid(pid, 20)?;
@@ -472,12 +470,14 @@ async fn codebuddy_cn_start_instance_internal(
     )
     .await?;
 
-    let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let pid = modules::process::start_codebuddy_cn_with_args_with_new_window(
+    let pid = modules::platform_account_proxy::launch(
+        "codebuddy_cn", instance.bind_account_id.as_deref(),
+        || modules::process::start_codebuddy_cn_with_args_with_new_window(
         &instance.user_data_dir,
         &extra_args,
         true,
-    )?;
+    ),
+    ).await?;
 
     let updated = modules::codebuddy_cn_instance::update_instance_after_start(&instance.id, pid)?;
     let running_pid = resolve_running_pid(Some(pid), Some(&updated.user_data_dir));

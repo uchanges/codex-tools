@@ -103,6 +103,101 @@ fn persist_network_config(
     Ok(needs_restart)
 }
 
+#[derive(serde::Serialize)]
+pub struct GlobalProxyConfig {
+    enabled: bool,
+    url: String,
+    no_proxy: String,
+    platforms: Option<Vec<String>>,
+}
+
+#[tauri::command]
+pub fn get_global_proxy_config() -> GlobalProxyConfig {
+    let settings = config::get_user_config();
+    GlobalProxyConfig {
+        enabled: settings.global_proxy_enabled,
+        url: settings.global_proxy_url,
+        no_proxy: settings.global_proxy_no_proxy,
+        platforms: settings.global_proxy_platforms,
+    }
+}
+
+#[tauri::command]
+pub async fn save_global_proxy_config(
+    enabled: bool,
+    url: String,
+    no_proxy: String,
+    platforms: Option<Vec<String>>,
+) -> Result<(), String> {
+    let url = url.trim().to_owned();
+    if enabled {
+        if url.is_empty() {
+            return Err("PROXY_INVALID_URL".to_owned());
+        }
+        reqwest::Proxy::all(&url).map_err(|_| "PROXY_INVALID_URL".to_string())?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        config::patch_user_config(move |current| {
+            current.global_proxy_enabled = enabled;
+            current.global_proxy_url = url;
+            current.global_proxy_no_proxy = no_proxy.trim().to_owned();
+            current.global_proxy_platforms = platforms;
+            Ok(())
+        })?;
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn get_platform_proxy_config(platform: &str) -> Result<config::PlatformProxyConfig, String> {
+    if !config::PLATFORM_PROXY_IDS.contains(&platform) {
+        return Err("PROXY_UNSUPPORTED_PLATFORM".into());
+    }
+    Ok(config::get_user_config()
+        .platform_proxies
+        .remove(platform)
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn get_platform_proxy_overrides() -> Vec<String> {
+    let settings = config::get_user_config();
+    config::PLATFORM_PROXY_IDS
+        .into_iter()
+        .filter(|platform| settings.platform_proxy_override(platform).is_some())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tauri::command]
+pub async fn save_platform_proxy_config(
+    platform: String,
+    mut proxy: config::PlatformProxyConfig,
+) -> Result<config::PlatformProxyConfig, String> {
+    if !config::PLATFORM_PROXY_IDS.contains(&platform.as_str()) {
+        return Err("PROXY_UNSUPPORTED_PLATFORM".into());
+    }
+    proxy.url = proxy.url.trim().to_owned();
+    proxy.no_proxy = proxy.no_proxy.trim().to_owned();
+    if proxy.enabled {
+        if proxy.url.is_empty() {
+            return Err("PROXY_INVALID_URL".into());
+        }
+        reqwest::Proxy::all(&proxy.url).map_err(|_| "PROXY_INVALID_URL".to_owned())?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        config::patch_user_config(|current| {
+            current.platform_proxies.insert(platform, proxy.clone());
+            Ok(())
+        })?;
+        Ok(proxy)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// 获取系统可用的终端列表
 #[tauri::command]
 pub async fn get_available_terminals() -> Result<Vec<String>, String> {
@@ -176,10 +271,15 @@ pub async fn get_available_terminals() -> Result<Vec<String>, String> {
 
     #[cfg(target_os = "windows")]
     {
-        // Windows 下检查可执行文件是否在 PATH 中
+        // Windows 下检查可执行文件是否在 PATH 中；pwsh 同时接受商店版执行别名。
         let terminals = ["cmd", "PowerShell", "pwsh", "wt"];
         for name in terminals {
-            if is_command_available(name) {
+            let detected = if name == "pwsh" {
+                super::codex_instance::terminal::windows_pwsh_available()
+            } else {
+                is_command_available(name)
+            };
+            if detected {
                 available.push(name.to_string());
             }
         }
@@ -299,6 +399,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         codex_app_native_predictions_enabled: user_config.codex_app_native_predictions_enabled,
         codex_oauth_app_version: user_config.codex_oauth_app_version,
         codex_wsl_config_dir: user_config.codex_wsl_config_dir,
+        gemini_desktop_auto_refresh_minutes: user_config.gemini_desktop_auto_refresh_minutes,
         zed_auto_refresh_minutes: user_config.zed_auto_refresh_minutes,
         ghcp_auto_refresh_minutes: user_config.ghcp_auto_refresh_minutes,
         windsurf_auto_refresh_minutes: user_config.windsurf_auto_refresh_minutes,
@@ -314,7 +415,10 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         workbuddy_auto_refresh_minutes: user_config.workbuddy_auto_refresh_minutes,
         minimax_code_auto_refresh_minutes: user_config.minimax_code_auto_refresh_minutes,
         qoder_auto_refresh_minutes: user_config.qoder_auto_refresh_minutes,
+        qoder_cn_auto_refresh_minutes: user_config.qoder_cn_auto_refresh_minutes,
         zcode_auto_refresh_minutes: user_config.zcode_auto_refresh_minutes,
+        t3code_auto_refresh_minutes: user_config.t3code_auto_refresh_minutes,
+        t3code_app_ui_injection_enabled: user_config.t3code_app_ui_injection_enabled,
         trae_auto_refresh_minutes: user_config.trae_auto_refresh_minutes,
         trae_solo_auto_refresh_minutes: user_config.trae_solo_auto_refresh_minutes,
         trae_cn_auto_refresh_minutes: user_config.trae_cn_auto_refresh_minutes,
@@ -326,6 +430,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         tray_icon_style: user_config.tray_icon_style.as_str().to_string(),
         menu_bar_left_click_opens_main_window: user_config.menu_bar_left_click_opens_main_window,
         menu_bar_quota_enabled: user_config.menu_bar_quota_enabled,
+        menu_bar_quota_layout: user_config.menu_bar_quota_layout,
         menu_bar_show_account_prefix: user_config.menu_bar_show_account_prefix,
         menu_bar_quota_platform: user_config.menu_bar_quota_platform,
         menu_bar_antigravity_metric: user_config.menu_bar_antigravity_metric,
@@ -394,8 +499,17 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         qoder_app_path: modules::process::normalize_windows_user_facing_path(
             &user_config.qoder_app_path,
         ),
+        qoder_cn_app_path: modules::process::normalize_windows_user_facing_path(
+            &user_config.qoder_cn_app_path,
+        ),
         zcode_app_path: modules::process::normalize_windows_user_facing_path(
             &user_config.zcode_app_path,
+        ),
+        t3code_app_path: modules::process::normalize_windows_user_facing_path(
+            &user_config.t3code_app_path,
+        ),
+        orca_app_path: modules::process::normalize_windows_user_facing_path(
+            &user_config.orca_app_path,
         ),
         trae_app_path: modules::process::normalize_windows_user_facing_path(
             &user_config.trae_app_path,
@@ -428,6 +542,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         ),
         minimax_code_region: user_config.minimax_code_region,
         workbuddy_share_sessions_on_switch: user_config.workbuddy_share_sessions_on_switch,
+        workbuddy_ai_share_sessions_on_switch: user_config.workbuddy_ai_share_sessions_on_switch,
         opencode_sync_on_switch: user_config.opencode_sync_on_switch,
         opencode_auth_overwrite_on_switch: user_config.opencode_auth_overwrite_on_switch,
         ghcp_opencode_sync_on_switch: user_config.ghcp_opencode_sync_on_switch,
@@ -440,6 +555,10 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         codex_cli_auto_refresh_on_switch: user_config.codex_cli_auto_refresh_on_switch,
         codex_auto_restore_takeover_on_launch: user_config.codex_auto_restore_takeover_on_launch,
         antigravity_launch_on_switch: user_config.antigravity_launch_on_switch,
+        antigravity_desktop_chinese_enabled: user_config.antigravity_desktop_chinese_enabled,
+        antigravity_desktop_layout: user_config.antigravity_desktop_layout,
+        antigravity_desktop_permission: user_config.antigravity_desktop_permission,
+        antigravity_desktop_quota_capsule_enabled: user_config.antigravity_desktop_quota_capsule_enabled,
         codex_restart_specified_app_on_switch: user_config.codex_restart_specified_app_on_switch,
         codex_local_access_entry_visible: user_config.codex_local_access_entry_visible,
         codex_hide_relay_quota: user_config.codex_hide_relay_quota,
@@ -447,7 +566,12 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         antigravity_dual_switch_no_restart_enabled: user_config
             .antigravity_dual_switch_no_restart_enabled,
         auto_switch_enabled: user_config.auto_switch_enabled,
+        auto_switch_weekly_reset_first: user_config.auto_switch_weekly_reset_first,
         auto_switch_threshold: user_config.auto_switch_threshold,
+        auto_switch_claude_enabled: user_config.auto_switch_claude_enabled,
+        auto_switch_claude_threshold: user_config.auto_switch_claude_threshold,
+        auto_switch_antigravity_enabled: user_config.auto_switch_antigravity_enabled,
+        auto_switch_antigravity_threshold: user_config.auto_switch_antigravity_threshold,
         auto_switch_credits_enabled: user_config.auto_switch_credits_enabled,
         auto_switch_credits_threshold: user_config.auto_switch_credits_threshold,
         auto_switch_window_thresholds_enabled: user_config.auto_switch_window_thresholds_enabled,
@@ -458,6 +582,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         auto_switch_account_scope_mode: user_config.auto_switch_account_scope_mode,
         auto_switch_selected_account_ids: user_config.auto_switch_selected_account_ids,
         codex_auto_switch_enabled: user_config.codex_auto_switch_enabled,
+        codex_auto_switch_while_running: user_config.codex_auto_switch_while_running,
         codex_auto_switch_primary_threshold: user_config.codex_auto_switch_primary_threshold,
         codex_auto_switch_secondary_threshold: user_config.codex_auto_switch_secondary_threshold,
         codex_auto_switch_account_scope_mode: user_config.codex_auto_switch_account_scope_mode,
@@ -489,6 +614,8 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         codebuddy_cn_quota_alert_threshold: user_config.codebuddy_cn_quota_alert_threshold,
         qoder_quota_alert_enabled: user_config.qoder_quota_alert_enabled,
         qoder_quota_alert_threshold: user_config.qoder_quota_alert_threshold,
+        qoder_cn_quota_alert_enabled: user_config.qoder_cn_quota_alert_enabled,
+        qoder_cn_quota_alert_threshold: user_config.qoder_cn_quota_alert_threshold,
         trae_quota_alert_enabled: user_config.trae_quota_alert_enabled,
         trae_quota_alert_threshold: user_config.trae_quota_alert_threshold,
         trae_solo_quota_alert_enabled: user_config.trae_solo_quota_alert_enabled,
@@ -504,7 +631,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
     };
 
     modules::logger::log_info(&format!(
-        "[StartupPerf][SystemCommand] get_general_config completed in {}ms: auto_refresh={}, codex={}, zed={}, ghcp={}, windsurf={}, kiro={}, cursor={}, codebuddy={}, codebuddy_cn={}, workbuddy={}, minimax_code={}, qoder={}, zcode={}, trae={}, auto_switch={}",
+        "[StartupPerf][SystemCommand] get_general_config completed in {}ms: auto_refresh={}, codex={}, zed={}, ghcp={}, windsurf={}, kiro={}, cursor={}, codebuddy={}, codebuddy_cn={}, workbuddy={}, minimax_code={}, qoder={}, qoder_cn={}, zcode={}, trae={}, auto_switch={}",
         started.elapsed().as_millis(),
         result.auto_refresh_minutes,
         result.codex_auto_refresh_minutes,
@@ -518,6 +645,7 @@ pub fn get_general_config(app: tauri::AppHandle) -> Result<GeneralConfig, String
         result.workbuddy_auto_refresh_minutes,
         result.minimax_code_auto_refresh_minutes,
         result.qoder_auto_refresh_minutes,
+        result.qoder_cn_auto_refresh_minutes,
         result.zcode_auto_refresh_minutes,
         result.trae_auto_refresh_minutes,
         result.auto_switch_enabled
@@ -565,12 +693,11 @@ pub fn patch_general_config(
     }
 
     let mut language_changed = false;
+    let mut t3code_injection_changed = false;
     let mut token_keeper_enabled_changed = false;
     let mut auto_import_from_local_enabled_changed = false;
     let mut floating_always_on_top_changed = false;
     let mut tray_visibility_changed = false;
-    #[cfg(target_os = "macos")]
-    let mut hide_dock_icon_changed = false;
     #[cfg(target_os = "macos")]
     let mut tray_icon_style_changed = false;
     #[cfg(target_os = "macos")]
@@ -578,17 +705,17 @@ pub fn patch_general_config(
 
     let patch_result = config::patch_user_config(|current| {
         let previous_language = current.language.clone();
+        let previous_t3code_injection_enabled = current.t3code_app_ui_injection_enabled;
         let previous_token_keeper_enabled = current.token_keeper_enabled;
         let previous_auto_import_from_local_enabled = current.auto_import_from_local_enabled;
         let previous_floating_always_on_top = current.floating_card_always_on_top;
         let previous_show_tray_icon = current.show_tray_icon;
         #[cfg(target_os = "macos")]
-        let previous_hide_dock_icon = crate::should_hide_dock_icon(current);
-        #[cfg(target_os = "macos")]
         let previous_tray_icon_style = current.tray_icon_style;
         #[cfg(target_os = "macos")]
         let previous_menu_bar_quota = (
             current.menu_bar_quota_enabled,
+            current.menu_bar_quota_layout.clone(),
             current.menu_bar_show_account_prefix,
             current.menu_bar_quota_platform.clone(),
             current.menu_bar_antigravity_metric.clone(),
@@ -598,6 +725,8 @@ pub fn patch_general_config(
         apply_general_config_updates(current, &updates)?;
 
         language_changed = previous_language != current.language;
+        t3code_injection_changed =
+            previous_t3code_injection_enabled != current.t3code_app_ui_injection_enabled;
         token_keeper_enabled_changed =
             previous_token_keeper_enabled != current.token_keeper_enabled;
         auto_import_from_local_enabled_changed =
@@ -607,11 +736,11 @@ pub fn patch_general_config(
         tray_visibility_changed = previous_show_tray_icon != current.show_tray_icon;
         #[cfg(target_os = "macos")]
         {
-            hide_dock_icon_changed = previous_hide_dock_icon != crate::should_hide_dock_icon(current);
             tray_icon_style_changed = previous_tray_icon_style != current.tray_icon_style;
             menu_bar_quota_changed = previous_menu_bar_quota
                 != (
                     current.menu_bar_quota_enabled,
+                    current.menu_bar_quota_layout.clone(),
                     current.menu_bar_show_account_prefix,
                     current.menu_bar_quota_platform.clone(),
                     current.menu_bar_antigravity_metric.clone(),
@@ -638,6 +767,10 @@ pub fn patch_general_config(
         }
     };
 
+    if t3code_injection_changed || language_changed {
+        modules::t3code_app_injection::notify_config_changed();
+    }
+
     if token_keeper_enabled_changed {
         modules::provider_token_keeper::notify_config_changed(
             app.clone(),
@@ -661,9 +794,7 @@ pub fn patch_general_config(
     }
 
     #[cfg(target_os = "macos")]
-    if hide_dock_icon_changed && !tray_visibility_changed {
-        crate::apply_macos_activation_policy(&app);
-    }
+    modules::app_presence::apply_configured_policy(&app);
 
     #[cfg(target_os = "macos")]
     if tray_icon_style_changed {
@@ -757,4 +888,44 @@ pub fn codex_ssh_sync_current(id: String) -> Result<String, String> {
 #[tauri::command]
 pub fn codex_managed_lb_provider_id() -> String {
     "cockpit-codex-lb".to_string()
+}
+
+#[cfg(test)]
+mod antigravity_switch_configuration_tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_family_quota_config_patch_round_trips_independent_rules() {
+        let mut config = UserConfig::default();
+        config.auto_switch_window_thresholds_enabled = true;
+        config.auto_switch_five_hour_threshold = 7;
+        config.auto_switch_weekly_threshold = 12;
+        let updates = serde_json::json!({
+            "auto_switch_claude_enabled": false,
+            "auto_switch_claude_threshold": 30,
+            "auto_switch_antigravity_enabled": true,
+            "auto_switch_antigravity_threshold": 8,
+        });
+        apply_general_config_updates(&mut config, updates.as_object().unwrap()).unwrap();
+        let restored: UserConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert!(!restored.auto_switch_claude_enabled);
+        assert!(restored.auto_switch_antigravity_enabled);
+        assert_eq!(restored.auto_switch_claude_threshold, Some(30));
+        assert_eq!(restored.auto_switch_antigravity_threshold, Some(8));
+        assert!(restored.auto_switch_window_thresholds_enabled);
+        assert_eq!(restored.auto_switch_five_hour_threshold, 7);
+        assert_eq!(restored.auto_switch_weekly_threshold, 12);
+        let reset = serde_json::json!({"auto_switch_claude_enabled": true, "auto_switch_claude_threshold": null});
+        apply_general_config_updates(&mut config, reset.as_object().unwrap()).unwrap();
+        assert!(config.auto_switch_claude_enabled);
+        assert_eq!(config.auto_switch_claude_threshold, None);
+        assert_eq!(config.auto_switch_antigravity_threshold, Some(8));
+        let clamped = serde_json::json!({"auto_switch_claude_threshold": 200, "auto_switch_antigravity_threshold": -1});
+        apply_general_config_updates(&mut config, clamped.as_object().unwrap()).unwrap();
+        assert_eq!(config.auto_switch_claude_threshold, Some(100));
+        assert_eq!(config.auto_switch_antigravity_threshold, Some(0));
+        let invalid = serde_json::json!({"auto_switch_antigravity_threshold": "20"});
+        assert!(apply_general_config_updates(&mut config, invalid.as_object().unwrap()).is_err());
+        assert_eq!(config.auto_switch_antigravity_threshold, Some(0));
+    }
 }

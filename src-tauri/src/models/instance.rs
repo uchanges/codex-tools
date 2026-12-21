@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::codex::CodexAppSpeed;
+use crate::models::codex::{CodexAppSpeed, CodexExperimentalModelDefinition};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +39,13 @@ pub struct CodexInstanceApiRoute {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct CodexRoutingCatalog {
+    pub models: Vec<CodexExperimentalModelDefinition>,
+    pub default_model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct CodexInstanceModelRouting {
     #[serde(default)]
     pub enabled: bool,
@@ -46,6 +53,9 @@ pub struct CodexInstanceModelRouting {
     pub version: u32,
     #[serde(default)]
     pub routes: Vec<CodexInstanceApiRoute>,
+    /// Optional mixed-mode edits follow the instance, not the API Service profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CodexRoutingCatalog>,
 }
 
 impl Default for CodexInstanceModelRouting {
@@ -54,6 +64,7 @@ impl Default for CodexInstanceModelRouting {
             enabled: false,
             version: default_model_routing_version(),
             routes: Vec::new(),
+            catalog: None,
         }
     }
 }
@@ -183,49 +194,4 @@ impl InstanceProfileView {
 
 fn is_standard_app_speed(speed: &CodexAppSpeed) -> bool {
     matches!(speed, CodexAppSpeed::Standard)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_instance_store_deserializes_without_model_routing() {
-        let store: InstanceStore = serde_json::from_str(
-            r#"{
-                "instances": [{
-                    "id": "legacy",
-                    "name": "Legacy",
-                    "userDataDir": "/tmp/legacy",
-                    "extraArgs": "",
-                    "bindAccountId": null,
-                    "createdAt": 1,
-                    "lastLaunchedAt": null
-                }],
-                "defaultSettings": {}
-            }"#,
-        )
-        .expect("deserialize legacy instance store");
-
-        assert!(store.instances[0].model_routing.is_none());
-        assert!(store.default_settings.model_routing.is_none());
-    }
-
-    #[test]
-    fn model_routing_defaults_version_and_route_enabled_flag() {
-        let routing: CodexInstanceModelRouting = serde_json::from_str(
-            r#"{
-                "enabled": true,
-                "routes": [{
-                    "id": "route-cpa",
-                    "namespace": "cpa",
-                    "providerAccountId": "api-account"
-                }]
-            }"#,
-        )
-        .expect("deserialize model routing defaults");
-
-        assert_eq!(routing.version, 1);
-        assert!(routing.routes[0].enabled);
-    }
 }

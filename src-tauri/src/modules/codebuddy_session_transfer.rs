@@ -1,7 +1,9 @@
 //! CodeBuddy 本地会话跨账号迁移。
 //!
 //! 官方客户端将正文按 UID 存在 CodeBuddyExtension 下，同时在每个实例自己的
-//! codebuddy-sessions.vscdb 中按 userId 过滤会话。切号时必须同时处理两处。
+//! codebuddy-sessions.vscdb 中按 userId 过滤会话。5.0 起客户端又把会话目录
+//! （conversations/空间）放进 `~/.codebuddy/codebuddy.db` 的 Catalog，按
+//! conversations.user_id 过滤。切号时三处都必须处理，否则新账号看不到会话。
 
 use rusqlite::Connection;
 use serde_json::{Map, Value};
@@ -16,11 +18,15 @@ use crate::modules::{atomic_write, logger};
 
 static TRANSFER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// 仅在有数据需要备份时解析目录；同一次切号的文件和数据库共用一个备份。
+pub(super) type PrepareBackup<'a> = dyn Fn() -> Result<PathBuf, String> + 'a;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodebuddySessionTransferReport {
     pub added_conversations: usize,
     pub replaced_conversations: usize,
     pub updated_session_rows: usize,
+    pub updated_catalog_rows: usize,
     pub scanned_workspaces: usize,
     skipped_empty_index_workspaces: usize,
 }
@@ -61,36 +67,38 @@ pub fn transfer_local_sessions(
         .try_lock()
         .map_err(|_| "CodeBuddy 本地会话合并正在进行，请稍后重试".to_string())?;
 
-    let operation_id = operation_id();
     let extension_data_dir = codebuddy_extension_data_dir()?;
-    let backup_root = crate::modules::backup_storage::behavior_backup_dir(
-        "codebuddy",
-        &crate::modules::backup_storage::scope_for_path(user_data_dir),
-        &operation_id,
-    )?;
+    let scope = crate::modules::backup_storage::scope_for_path(user_data_dir);
+    let backup = std::cell::OnceCell::new();
+    let prepare_backup = || {
+        backup.get_or_init(|| {
+            crate::modules::backup_storage::behavior_backup_dir("codebuddy", &scope, &operation_id())
+        }).clone()
+    };
 
     let report = transfer_codebuddy_history(
         &extension_data_dir,
         user_data_dir,
+        codebuddy_catalog_db_path().as_deref(),
         source_uid,
         target_uid,
-        &backup_root,
+        &prepare_backup,
     )?;
 
-    let _ = crate::modules::backup_storage::prune_behavior_backups(
-        "codebuddy",
-        &crate::modules::backup_storage::scope_for_path(user_data_dir),
-    );
+    if backup.get().is_some() {
+        let _ = crate::modules::backup_storage::prune_behavior_backups("codebuddy", &scope);
+    }
 
     logger::log_info(&format!(
-        "[CodeBuddy Session Transfer] 合并完成: source_uid={}, target_uid={}, workspaces={}, skipped_empty_index={}, added={}, replaced={}, db_rows={}",
+        "[CodeBuddy Session Transfer] 合并完成: source_uid={}, target_uid={}, workspaces={}, skipped_empty_index={}, added={}, replaced={}, db_rows={}, catalog_rows={}",
         source_uid,
         target_uid,
         report.scanned_workspaces,
         report.skipped_empty_index_workspaces,
         report.added_conversations,
         report.replaced_conversations,
-        report.updated_session_rows
+        report.updated_session_rows,
+        report.updated_catalog_rows
     ));
     Ok(report)
 }
@@ -98,16 +106,17 @@ pub fn transfer_local_sessions(
 fn transfer_codebuddy_history(
     extension_data_dir: &Path,
     user_data_dir: &Path,
+    catalog_db_path: Option<&Path>,
     source_uid: &str,
     target_uid: &str,
-    backup_root: &Path,
+    prepare_backup: &PrepareBackup<'_>,
 ) -> Result<CodebuddySessionTransferReport, String> {
     let mut available = HashSet::new();
     let mut report = sync_history(
         extension_data_dir,
         source_uid,
         target_uid,
-        backup_root,
+        prepare_backup,
         Some(&mut available),
         false,
     )?;
@@ -118,9 +127,20 @@ fn transfer_codebuddy_history(
         &user_data_dir.join("codebuddy-sessions.vscdb"),
         source_uid,
         target_uid,
-        backup_root,
+        prepare_backup,
         selected,
     )?;
+    if let Some(db_path) = catalog_db_path {
+        match fs::symlink_metadata(db_path) {
+            Ok(_) => {
+                report.updated_catalog_rows = remap_catalog_database_user_id(
+                    db_path, source_uid, target_uid, prepare_backup, selected,
+                )?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("读取 CodeBuddy Catalog 文件失败: {error}")),
+        }
+    }
     Ok(report)
 }
 
@@ -168,13 +188,13 @@ pub(crate) fn sync_history_between_accounts(
     extension_data_dir: &Path,
     source_uid: &str,
     target_uid: &str,
-    backup_root: &Path,
+    prepare_backup: &PrepareBackup<'_>,
 ) -> Result<CodebuddySessionTransferReport, String> {
     sync_history(
         extension_data_dir,
         source_uid,
         target_uid,
-        backup_root,
+        prepare_backup,
         None,
         true,
     )
@@ -184,7 +204,7 @@ fn sync_history(
     extension_data_dir: &Path,
     source_uid: &str,
     target_uid: &str,
-    backup_root: &Path,
+    prepare_backup: &PrepareBackup<'_>,
     mut available: Option<&mut HashSet<String>>,
     allow_shared_workbuddy_junctions: bool,
 ) -> Result<CodebuddySessionTransferReport, String> {
@@ -251,17 +271,13 @@ fn sync_history(
             let source_workspace = workspace_entry.path();
             let target_workspace = target_history_root.join(&workspace_name);
             reject_symlink_if_exists(&target_workspace)?;
-            let workspace_backup = backup_root
-                .join("history")
-                .join(&ide_name)
-                .join(&workspace_name);
             let delta = merge_workspace_history(
                 &source_workspace,
                 &target_workspace,
                 &source_account_root,
                 &target_account_root,
                 &workspace_name,
-                &workspace_backup,
+                &|| Ok(prepare_backup()?.join("history").join(&ide_name).join(&workspace_name)),
                 available.as_deref_mut(),
             )?;
             report.scanned_workspaces += 1;
@@ -279,7 +295,7 @@ fn merge_workspace_history(
     source_account_root: &Path,
     target_account_root: &Path,
     workspace_name: &std::ffi::OsStr,
-    backup_root: &Path,
+    prepare_backup: &PrepareBackup<'_>,
     mut available: Option<&mut HashSet<String>>,
 ) -> Result<CodebuddySessionTransferReport, String> {
     let source_index_path = source_workspace.join("index.json");
@@ -310,6 +326,11 @@ fn merge_workspace_history(
 
     let target_index_path = target_workspace.join("index.json");
     let mut index_backup_created = false;
+    let mut backup_index = || {
+        let root = prepare_backup()?;
+        ensure_workspace_index_backup(&target_index_path, &root, &mut index_backup_created)?;
+        Ok::<_, String>(root)
+    };
     let mut target_index = match read_workspace_index(&target_index_path, allow_empty)? {
         Some(index) => index,
         None => {
@@ -331,7 +352,7 @@ fn merge_workspace_history(
                 index.remove("current");
                 index.insert("conversations".to_string(), Value::Array(Vec::new()));
                 let index = Value::Object(index);
-                ensure_workspace_index_backup(&target_index_path, backup_root, &mut index_backup_created)?;
+                backup_index()?;
                 // Initialize first so an interrupted merge can use the normal
                 // indexed path and retry without losing existing directories.
                 let serialized = serde_json::to_string_pretty(&index)
@@ -390,11 +411,7 @@ fn merge_workspace_history(
 
         match target_positions.get(id).copied() {
             None => {
-                ensure_workspace_index_backup(
-                    &target_index_path,
-                    backup_root,
-                    &mut index_backup_created,
-                )?;
+                let backup_root = &backup_index()?;
                 let target_conversation_dir = target_workspace.join(id);
                 reject_symlink_if_exists(&target_conversation_dir)?;
                 if target_conversation_dir.exists() && !target_conversation_dir.is_dir() {
@@ -441,11 +458,7 @@ fn merge_workspace_history(
                 if !target_conversation_dir.is_dir()
                     || conversation_is_newer(&source_conversation, &merged[target_index])
                 {
-                    ensure_workspace_index_backup(
-                        &target_index_path,
-                        backup_root,
-                        &mut index_backup_created,
-                    )?;
+                    let backup_root = &backup_index()?;
                     if target_conversation_dir.exists() {
                         let backup = backup_root.join("conversations").join(id);
                         if !backup.exists() {
@@ -499,14 +512,14 @@ fn merge_workspace_history(
     }
 
     if index_changed {
-        ensure_workspace_index_backup(&target_index_path, backup_root, &mut index_backup_created)?;
+        backup_index()?;
         let serialized = serde_json::to_string_pretty(&target_index)
             .map_err(|error| format!("序列化 CodeBuddy 工作区索引失败: {}", error))?;
         atomic_write::write_string_atomic(&target_index_path, &serialized)?;
     }
     if let Some(recent) = target_recent.filter(|_| recent_changed) {
         if target_had_recent {
-            fs::copy(&target_recent_path, backup_root.join("recent.json"))
+            fs::copy(&target_recent_path, prepare_backup()?.join("recent.json"))
                 .map_err(|error| format!("备份 CodeBuddy 最近会话索引失败: {error}"))?;
         }
         let serialized = serde_json::to_string_pretty(&recent)
@@ -912,20 +925,187 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Locate the CodeBuddy 5.0+ conversation Catalog.
+///
+/// The official main process uses `CODEBUDDY_CONFIG_DIR/codebuddy.db` when the
+/// environment variable is set and `~/.codebuddy/codebuddy.db` otherwise.
+fn codebuddy_catalog_db_path() -> Option<PathBuf> {
+    if let Some(config_dir) = std::env::var_os("CODEBUDDY_CONFIG_DIR") {
+        let config_dir = PathBuf::from(config_dir);
+        if !config_dir.as_os_str().is_empty() {
+            return Some(config_dir.join("codebuddy.db"));
+        }
+    }
+    dirs::home_dir().map(|home| home.join(".codebuddy").join("codebuddy.db"))
+}
+
+fn catalog_table_exists(connection: &Connection, name: &str) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("读取 CodeBuddy Catalog 表失败: {error}"))
+}
+
+/// Remap active Catalog rows so the target account can actually see the
+/// migrated sessions/spaces. Deleted rows keep their original owner.
+fn remap_catalog_database_user_id(
+    db_path: &Path,
+    source_uid: &str,
+    target_uid: &str,
+    prepare_backup: &PrepareBackup<'_>,
+    selected: Option<&HashSet<String>>,
+) -> Result<usize, String> {
+    if selected.is_some_and(HashSet::is_empty) {
+        return Ok(0);
+    }
+    reject_symlink_if_exists(db_path)?;
+    let mut connection = Connection::open(db_path).map_err(|error| {
+        format!(
+            "打开 CodeBuddy Catalog 数据库失败: path={}, error={}",
+            db_path.display(),
+            error
+        )
+    })?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("设置 CodeBuddy Catalog 数据库超时失败: {}", error))?;
+
+    if !catalog_table_exists(&connection, "conversations")? {
+        // Older clients do not have a Catalog yet; the legacy merge is enough.
+        return Ok(0);
+    }
+    // 仅用与 UPDATE 相同的范围判断是否需备份。VACUUM INTO 不能在事务内运行。
+    let scope = if let Some(ids) = selected {
+        let transaction = connection
+            .transaction()
+            .map_err(|error| format!("开启 CodeBuddy Catalog 事务失败: {error}"))?;
+        transaction
+            .execute_batch("CREATE TEMP TABLE selected_conversations (id TEXT PRIMARY KEY)")
+            .map_err(|error| format!("准备 CodeBuddy Catalog 会话范围失败: {error}"))?;
+        let mut insert = transaction
+            .prepare("INSERT INTO selected_conversations (id) VALUES (?1)")
+            .map_err(|error| format!("准备 CodeBuddy Catalog 会话范围失败: {error}"))?;
+        for id in ids {
+            insert
+                .execute([id])
+                .map_err(|error| format!("写入 CodeBuddy Catalog 会话范围失败: {error}"))?;
+        }
+        drop(insert);
+        transaction.commit().map_err(|error| format!("提交 CodeBuddy Catalog 会话范围失败: {error}"))?;
+        "AND id IN (SELECT id FROM selected_conversations)"
+    } else {
+        ""
+    };
+    let filter = format!("user_id = ?1 AND (deleted_at IS NULL OR deleted_at < 0) {scope}");
+    let has_updates: bool = connection
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM conversations WHERE {filter})"),
+            [source_uid],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("检查 CodeBuddy Catalog 会话归属失败: {error}"))?;
+    if !has_updates {
+        return Ok(0);
+    }
+
+    let has_runtime_sources = catalog_table_exists(&connection, "conversation_runtime_sources")?;
+    let has_applied_events = catalog_table_exists(&connection, "catalog_applied_events")?;
+    let has_metadata = catalog_table_exists(&connection, "catalog_metadata")?;
+
+    let backup_root = prepare_backup()?;
+    fs::create_dir_all(&backup_root).map_err(|error| {
+        format!(
+            "创建 CodeBuddy Catalog 备份目录失败: path={}, error={error}",
+            backup_root.display()
+        )
+    })?;
+    let backup_path = backup_root.join("codebuddy-catalog.db");
+    if !backup_path.exists() {
+        // VACUUM INTO writes a consistent snapshot even when a WAL is present.
+        connection
+            .execute(
+                "VACUUM INTO ?1",
+                rusqlite::params![backup_path.to_string_lossy().as_ref()],
+            )
+            .map_err(|error| format!("备份 CodeBuddy Catalog 数据库失败: {}", error))?;
+    }
+
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("开启 CodeBuddy Catalog 事务失败: {}", error))?;
+    let updated = transaction
+        .execute(
+            &format!(
+                "UPDATE conversations SET user_id = ?2, revision = revision + 1 WHERE {filter}"
+            ),
+            rusqlite::params![source_uid, target_uid],
+        )
+        .map_err(|error| format!("更新 CodeBuddy Catalog 会话归属失败: {error}"))?;
+    if updated == 0 {
+        return Ok(0);
+    }
+
+    // These tables are keyed by the same user id. Leaving them on the source
+    // account would make runtime/discovery events resolve against the wrong
+    // principal after a full switch. These tables do not provide a verified
+    // mapping to every selected Catalog id during a partial transfer.
+    for (table, present) in [
+        ("conversation_runtime_sources", has_runtime_sources),
+        ("catalog_applied_events", has_applied_events),
+    ] {
+        if present && selected.is_none() {
+            transaction
+                .execute(
+                    &format!("UPDATE {table} SET user_id = ?1 WHERE user_id = ?2"),
+                    rusqlite::params![target_uid, source_uid],
+                )
+                .map_err(|error| format!("更新 CodeBuddy Catalog 附属表失败: {}", error))?;
+        }
+    }
+
+    if has_metadata {
+        // A jump of more than one revision forces open clients to reload the
+        // whole catalog instead of treating the change as a single event.
+        transaction
+            .execute(
+                "UPDATE catalog_metadata SET head_revision = \
+                 MAX(head_revision + 2, COALESCE((SELECT MAX(revision) FROM conversations), 0) + 1) \
+                 WHERE singleton = 1",
+                [],
+            )
+            .map_err(|error| format!("更新 CodeBuddy Catalog 版本失败: {}", error))?;
+    }
+
+    transaction
+        .commit()
+        .map_err(|error| format!("提交 CodeBuddy Catalog 事务失败: {}", error))?;
+
+    if updated > 0 {
+        logger::log_info(&format!(
+            "[CodeBuddy Session Transfer] Catalog 会话已归属目标账号: source_uid={}, target_uid={}, rows={}",
+            source_uid, target_uid, updated
+        ));
+    }
+    Ok(updated)
+}
+
 pub(crate) fn remap_session_database_user_id(
     db_path: &Path,
     source_uid: &str,
     target_uid: &str,
     backup_root: &Path,
 ) -> Result<usize, String> {
-    remap_session_database_rows(db_path, source_uid, target_uid, backup_root, None)
+    remap_session_database_rows(db_path, source_uid, target_uid, &|| Ok(backup_root.to_owned()), None)
 }
 
 fn remap_session_database_rows(
     db_path: &Path,
     source_uid: &str,
     target_uid: &str,
-    backup_root: &Path,
+    prepare_backup: &PrepareBackup<'_>,
     selected: Option<&HashSet<String>>,
 ) -> Result<usize, String> {
     if selected.is_some_and(HashSet::is_empty) || !db_path.is_file() {
@@ -983,7 +1163,8 @@ fn remap_session_database_rows(
         return Ok(0);
     }
 
-    fs::create_dir_all(backup_root).map_err(|error| {
+    let backup_root = prepare_backup()?;
+    fs::create_dir_all(&backup_root).map_err(|error| {
         format!(
             "创建 CodeBuddy 会话数据库备份目录失败: path={}, error={}",
             backup_root.display(),
@@ -1125,7 +1306,7 @@ mod tests {
             &temp.0.join("source-account"),
             &temp.0.join("target-account"),
             std::ffi::OsStr::new("workspace"),
-            &backup,
+            &|| Ok(backup.clone()),
             None,
         )
         .unwrap();
@@ -1144,7 +1325,7 @@ mod tests {
             &temp.0.join("source-account"),
             &temp.0.join("target-account"),
             std::ffi::OsStr::new("workspace"),
-            &backup,
+            &|| Ok(backup.clone()),
             None,
         )
         .unwrap();
@@ -1180,7 +1361,7 @@ mod tests {
             &temp.0.join("source-account"),
             &temp.0.join("target-account"),
             std::ffi::OsStr::new("workspace"),
-            &backup,
+            &|| Ok(backup.clone()),
             None,
         )
         .unwrap();
@@ -1207,7 +1388,7 @@ mod tests {
             &temp.0.join("source-account"),
             &temp.0.join("target-account"),
             std::ffi::OsStr::new("workspace"),
-            &temp.0.join("backup-2"),
+            &|| panic!("保留较新的目标会话时不能要求备份"),
             None,
         )
         .unwrap();
@@ -1253,7 +1434,7 @@ mod tests {
             &temp.0.join("source-account"),
             &temp.0.join("target-account"),
             std::ffi::OsStr::new("workspace"),
-            &backup,
+            &|| Ok(backup.clone()),
             None,
         ).unwrap();
         assert_eq!(merge().replaced_conversations, 1);
@@ -1287,7 +1468,7 @@ mod tests {
         fs::write(target.join("recent.json"), truncated).unwrap();
 
         let report = merge_workspace_history(
-            &source, &target, &temp.0, &temp.0, std::ffi::OsStr::new("workspace"), &backup, None,
+            &source, &target, &temp.0, &temp.0, std::ffi::OsStr::new("workspace"), &|| Ok(backup.clone()), None,
         ).unwrap();
         assert_eq!(report.replaced_conversations, 1);
         assert_eq!(fs::read(backup.join("recent.json")).unwrap(), truncated);
@@ -1332,11 +1513,26 @@ mod tests {
         }
         drop(conn);
 
-        let report = transfer_codebuddy_history(&extension, &temp.0, "source", "target", &backup).unwrap();
+        let catalog = temp.0.join("codebuddy.db");
+        let conn = Connection::open(&catalog).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+             deleted_at INTEGER, revision INTEGER NOT NULL);
+             CREATE TABLE catalog_metadata (singleton INTEGER PRIMARY KEY, head_revision INTEGER);
+             INSERT INTO catalog_metadata VALUES (1, 15);
+             INSERT INTO conversations VALUES
+                ('original', 'source', NULL, 2), ('blocked', 'source', NULL, 3),
+                ('recovered', 'source', NULL, 4), ('healthy', 'source', NULL, 5),
+                ('existing', 'target', NULL, 15);",
+        ).unwrap();
+        drop(conn);
+
+        let report = transfer_codebuddy_history(&extension, &temp.0, Some(&catalog), "source", "target", &|| Ok(backup.clone())).unwrap();
         assert_eq!(report.scanned_workspaces, 4);
         assert_eq!(report.skipped_empty_index_workspaces, 2);
         assert_eq!(report.added_conversations, 2);
         assert_eq!(report.updated_session_rows, 2);
+        assert_eq!(report.updated_catalog_rows, 2);
         assert_eq!(fs::read(source.join("source-blank/index.json")).unwrap(), b"");
         assert_eq!(fs::read(target.join("target-with-history/index.json")).unwrap(), b"");
         assert_eq!(fs::read(source.join("source-blank/original/messages/message.json")).unwrap(), b"original-body");
@@ -1356,10 +1552,26 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&value).unwrap()["userId"], owner);
         }
         drop(conn);
-        let retry = transfer_codebuddy_history(&extension, &temp.0, "source", "target", &temp.0.join("retry-backup")).unwrap();
+        let conn = Connection::open(&catalog).unwrap();
+        for (id, owner) in [
+            ("original", "source"), ("blocked", "source"), ("recovered", "target"),
+            ("healthy", "target"), ("existing", "target"),
+        ] {
+            let actual: String = conn.query_row(
+                "SELECT user_id FROM conversations WHERE id = ?1", [id], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(actual, owner);
+        }
+        let revision: i64 = conn.query_row(
+            "SELECT head_revision FROM catalog_metadata", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(revision, 17);
+        drop(conn);
+        let retry = transfer_codebuddy_history(&extension, &temp.0, Some(&catalog), "source", "target", &|| panic!("重复迁移无改动时不能要求备份")).unwrap();
         assert_eq!(retry.skipped_empty_index_workspaces, 2);
         assert_eq!(retry.added_conversations, 0);
         assert_eq!(retry.updated_session_rows, 0);
+        assert_eq!(retry.updated_catalog_rows, 0);
     }
 
     #[test]
@@ -1370,10 +1582,38 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("index.json"), b"{").unwrap();
         let error = transfer_codebuddy_history(
-            &extension, &temp.0, "source", "target", &temp.0.join("backup"),
+            &extension, &temp.0, None, "source", "target", &|| Ok(temp.0.join("backup")),
         ).unwrap_err();
         assert!(error.contains("解析 CodeBuddy 工作区索引失败"));
         assert!(!extension.join("target").exists());
+    }
+
+    #[test]
+    fn empty_transfer_skips_backup_and_catalog_changes_require_a_snapshot() {
+        let temp = TestDir::new();
+        let extension = temp.0.join("Data");
+        let catalog = temp.0.join("codebuddy.db");
+        let conn = Connection::open(&catalog).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, deleted_at INTEGER, revision INTEGER);
+             INSERT INTO conversations VALUES ('gone', 'source', 1, 5), ('other', 'other', NULL, 6);",
+        ).unwrap();
+        let db = temp.0.join("codebuddy-sessions.vscdb");
+        Connection::open(&db).unwrap().execute_batch(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);",
+        ).unwrap();
+        let transfer = || {
+            transfer_codebuddy_history(&extension, &temp.0, Some(&catalog), "source", "target", &|| {
+                Err("backup unavailable".into())
+            })
+        };
+        assert_eq!(transfer().unwrap(), CodebuddySessionTransferReport::default());
+        conn.execute("INSERT INTO conversations VALUES ('active', 'source', -1, 7)", []).unwrap();
+        assert_eq!(transfer().unwrap_err(), "backup unavailable");
+        let owner: String = conn.query_row(
+            "SELECT user_id FROM conversations WHERE id = 'active'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(owner, "source");
     }
 
     #[test]
@@ -1435,5 +1675,109 @@ mod tests {
             Some("")
         );
         assert!(temp.0.join("backup/codebuddy-sessions.vscdb").is_file());
+    }
+
+    #[test]
+    fn remaps_catalog_rows_for_codebuddy_5() {
+        let temp = TestDir::new();
+        let db_path = temp.0.join("codebuddy.db");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, \
+                 workspace TEXT, title TEXT, created_at INTEGER, last_message_at INTEGER, \
+                 deleted_at INTEGER, revision INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE conversation_runtime_sources (user_id TEXT NOT NULL, runtime_session_id TEXT NOT NULL);
+                 CREATE TABLE catalog_applied_events (user_id TEXT NOT NULL, event_id TEXT NOT NULL);
+                 CREATE TABLE catalog_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
+                 epoch TEXT NOT NULL, head_revision INTEGER NOT NULL, schema_version INTEGER NOT NULL);
+                 INSERT INTO conversations VALUES ('a', 'source', '/w', 'A', 1, 2, NULL, 5);
+                 INSERT INTO conversations VALUES ('b', 'source', '/w', 'B', 1, 2, 1796040420577, 3);
+                 INSERT INTO conversations VALUES ('c', 'third', '/w', 'C', 1, 2, NULL, 1);
+                 INSERT INTO conversation_runtime_sources VALUES ('source', 'a');
+                 INSERT INTO catalog_applied_events VALUES ('source', 'e1');
+                 INSERT INTO catalog_metadata VALUES (1, 'epoch', 5, 1);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let updated =
+            remap_catalog_database_user_id(&db_path, "source", "target", &|| Ok(temp.0.join("backup")), None)
+                .unwrap();
+        assert_eq!(updated, 1);
+
+        let connection = Connection::open(&db_path).unwrap();
+        let owner: String = connection
+            .query_row(
+                "SELECT user_id FROM conversations WHERE id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, "target");
+        let revision: i64 = connection
+            .query_row(
+                "SELECT revision FROM conversations WHERE id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, 6);
+        let deleted_owner: String = connection
+            .query_row(
+                "SELECT user_id FROM conversations WHERE id = 'b'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_owner, "source");
+        let third_owner: String = connection
+            .query_row(
+                "SELECT user_id FROM conversations WHERE id = 'c'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(third_owner, "third");
+        let head: i64 = connection
+            .query_row("SELECT head_revision FROM catalog_metadata", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(head, 7);
+        let runtime: String = connection
+            .query_row(
+                "SELECT user_id FROM conversation_runtime_sources WHERE runtime_session_id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime, "target");
+        let applied: String = connection
+            .query_row(
+                "SELECT user_id FROM catalog_applied_events WHERE event_id = 'e1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, "target");
+        assert!(temp.0.join("backup/codebuddy-catalog.db").is_file());
+    }
+
+    #[test]
+    fn catalog_remap_is_noop_without_catalog_table() {
+        let temp = TestDir::new();
+        let db_path = temp.0.join("codebuddy.db");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute("CREATE TABLE unrelated (id TEXT)", [])
+            .unwrap();
+        drop(connection);
+
+        let updated =
+            remap_catalog_database_user_id(&db_path, "source", "target", &|| Ok(temp.0.join("backup")), None)
+                .unwrap();
+        assert_eq!(updated, 0);
+        assert!(!temp.0.join("backup/codebuddy-catalog.db").exists());
     }
 }

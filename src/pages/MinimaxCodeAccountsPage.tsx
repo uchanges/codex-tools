@@ -3,11 +3,11 @@ import { MiniMaxCodeQuota } from '../components/minimax/MiniMaxCodeQuota';
 import { PlatformOverviewTabsHeader, PlatformOverviewTab } from '../components/platform/PlatformOverviewTabsHeader';
 import { MinimaxCodeInstancesContent } from './MinimaxCodeInstancesPage';
 import { useMinimaxCodeAccountStore } from '../stores/useMinimaxCodeAccountStore';
+import { getMinimaxCodePlanPresentation } from '../presentation/providerPlanBadge';
 import * as minimaxCodeService from '../services/minimaxCodeService';
 import {
   MinimaxCodeAccount,
   getMinimaxCodeAccountDisplayEmail,
-  getMinimaxCodePlanBadge,
   getMinimaxCodeUsage,
 } from '../types/minimaxCode';
 import { getMiniMaxCodeQuotaGroups, hasMiniMaxCodeQuotaData } from '../utils/minimaxCode/parser';
@@ -15,12 +15,14 @@ import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import { MinimaxCodeCheckinModal } from '../components/codebuddy-suite/CodebuddySuiteCheckinModal';
 import { CodebuddySuiteAccountsSharedView, type CodebuddySuiteAccountsPlatformConfig } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
 import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
+import { isInternationalMinimaxCodeAccount } from '../utils/proxyManagementNavigation';
 
 const MINIMAX_CODE_FLOW_NOTICE_COLLAPSED_KEY = 'agtools.minimaxcode.flow_notice_collapsed';
 
 const minimaxCodePlatformConfig: CodebuddySuiteAccountsPlatformConfig<MinimaxCodeAccount> = {
   pageClassName: 'minimax-code-accounts-page',
   quickSettingsType: 'minimaxcode',
+  canUseAccountProxy: isInternationalMinimaxCodeAccount,
   checkinModalTitleKey: 'minimaxCode.checkin.modalTitle',
   checkinModalTitleDefault: '每日签到',
   searchPlaceholderKey: 'minimaxCode.search',
@@ -61,9 +63,8 @@ const minimaxCodePlatformConfig: CodebuddySuiteAccountsPlatformConfig<MinimaxCod
   importLocalClientKey: 'minimaxCode.import.localClient',
   importLocalClientDefault: '从本机 MiniMax Code 导入',
   getDisplayEmail: (account) => getMinimaxCodeAccountDisplayEmail(account),
-  getPlanBadge: (account) => getMinimaxCodePlanBadge(account),
+  getPlanBadge: getMinimaxCodePlanPresentation,
   getUsage: getMinimaxCodeUsage,
-  getPlanBadgeClass: () => 'free',
   renderQuotaSection: (account, variant) => <MiniMaxCodeQuota account={account} compact={variant === 'table'} />,
   getQuotaGroups: (account, t) => getMiniMaxCodeQuotaGroups(account, t),
   hasQuotaData: (account, groups) => hasMiniMaxCodeQuotaData(account, groups),

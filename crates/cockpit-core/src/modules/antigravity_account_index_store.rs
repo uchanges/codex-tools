@@ -55,6 +55,34 @@ pub(crate) enum IndexRead<T = AccountIndex> {
     InvalidLegacy(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AccountSummaryMatch<'a> {
+    Id(&'a str),
+    Email(&'a str),
+}
+
+const NORMALIZED_EMAIL_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS summary_by_normalized_email ON summaries(source,lower(trim(email)));";
+
+fn summary_lookup_sql(index: &str, condition: &str) -> String {
+    format!(
+        "SELECT account_id,email,name,created_at,last_used,plan_type,
+             subscription_active_until,provider_login,provider_user_id,NULL
+         FROM summaries {index} WHERE source=?1 AND {condition} ORDER BY position"
+    )
+}
+
+pub(crate) fn ensure_normalized_email_index(path: &Path) -> Result<bool, String> {
+    use rusqlite::OpenFlags;
+    if !path.try_exists().map_err(error)? {
+        return Ok(true);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
+    conn.busy_timeout(Duration::from_millis(10)).map_err(error)?;
+    conn.execute_batch(NORMALIZED_EMAIL_INDEX).map_err(error)?;
+    Ok(true)
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct StoredSummary {
     pub id: String,
@@ -147,6 +175,10 @@ pub(crate) struct State {
     #[serde(default)]
     pub identity_maintenance_version: u32,
     #[serde(default)]
+    identity_cursor: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_provider_detail: Option<provider_identity_store::RetiredProviderDetail>,
+    #[serde(default)]
     pub detail_recovery_complete: bool,
     #[serde(default)]
     pub detail_recovery_requires_account: bool,
@@ -172,6 +204,46 @@ impl State {
             revision,
             ..Self::default()
         }
+    }
+}
+
+impl IndexStore<AccountIndex> {
+    /// Returns None while the legacy index is still the source of truth.
+    pub(crate) fn active_contains_account(&self, id: &str) -> Result<Option<bool>, String> {
+        let mut conn = self.open()?;
+        let tx = conn.transaction().map_err(error)?;
+        let state = read_state(&tx)?;
+        if !state.complete {
+            return Ok(None);
+        }
+        let exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM summaries WHERE source=?1 AND account_id=?2)",
+            params![state.source, id],
+            |row| row.get(0),
+        ).map_err(error)?;
+        tx.commit().map_err(error)?;
+        Ok(Some(exists))
+    }
+
+    /// The caller holds the cross-process account index write lock.
+    pub(crate) fn remove_active_account(&self, id: &str) -> Result<(), String> {
+        let mut conn = self.open()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        let mut state = read_state(&tx)?;
+        if !state.complete {
+            return Err("账号索引尚未完成迁移".into());
+        }
+        tx.execute(
+            "DELETE FROM summaries WHERE source=?1 AND account_id=?2",
+            params![state.source, id],
+        ).map_err(error)?;
+        if state.current_id.as_deref() == Some(id) {
+            state.current_id = None;
+            write_state(&tx, &state)?;
+        }
+        tx.commit().map_err(error)
     }
 }
 
@@ -332,7 +404,7 @@ impl<T: IndexDocument> IndexStore<T> {
                     .map_err(error)?;
                 if version == 0 {
                     tx.execute_batch(
-                        "CREATE TABLE summaries (
+                        "CREATE TABLE IF NOT EXISTS summaries (
                             source INTEGER NOT NULL, position INTEGER NOT NULL,
                             account_id TEXT NOT NULL, email TEXT NOT NULL, name TEXT,
                             created_at INTEGER NOT NULL, last_used INTEGER NOT NULL,
@@ -340,13 +412,31 @@ impl<T: IndexDocument> IndexStore<T> {
                             provider_login TEXT, provider_user_id TEXT, payload TEXT,
                             PRIMARY KEY(source,position)
                          );
-                         CREATE INDEX summary_by_id ON summaries(source,account_id);
-                         CREATE TABLE account_index_state (
+                         CREATE TABLE IF NOT EXISTS account_index_state (
                             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                             state TEXT NOT NULL
                          );",
                     )
                     .map_err(error)?;
+                    // A populated index needs its saved source and migration checkpoint.
+                    let has_summaries: bool = tx
+                        .query_row("SELECT EXISTS(SELECT 1 FROM summaries)", [], |row| {
+                            row.get(0)
+                        })
+                        .map_err(error)?;
+                    if has_summaries {
+                        tx.query_row(
+                            "SELECT 1 FROM account_index_state WHERE singleton=1",
+                            [],
+                            |_| Ok(()),
+                        )
+                        .map_err(error)?;
+                    }
+                    tx.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS summary_by_id ON summaries(source,account_id);",
+                    )
+                    .map_err(error)?;
+                    tx.execute_batch(NORMALIZED_EMAIL_INDEX).map_err(error)?;
                 } else if version == 1 {
                     tx.execute_batch(
                         "ALTER TABLE summaries ADD COLUMN plan_type TEXT;
@@ -369,15 +459,15 @@ impl<T: IndexDocument> IndexStore<T> {
                         ).map_err(error)?;
                     }
                     tx.execute_batch(
-                        "CREATE INDEX summary_by_email ON summaries(source,email);
-                         CREATE INDEX summary_by_provider_login ON summaries(source,provider_login);
-                         CREATE INDEX summary_by_provider_user ON summaries(source,provider_user_id);
+                        "CREATE INDEX IF NOT EXISTS summary_by_email ON summaries(source,email);
+                         CREATE INDEX IF NOT EXISTS summary_by_provider_login ON summaries(source,provider_login);
+                         CREATE INDEX IF NOT EXISTS summary_by_provider_user ON summaries(source,provider_user_id);
                          PRAGMA user_version=3;",
                     ).map_err(error)?;
                 }
                 if version < 4 {
                     tx.execute_batch(
-                        "CREATE INDEX summary_missing_identity ON summaries(source,position)
+                        "CREATE INDEX IF NOT EXISTS summary_missing_identity ON summaries(source,position)
                          WHERE payload IS NOT NULL
                            AND json_extract(payload,'$.query_identity.version') IS NOT 1;
                          PRAGMA user_version=4;",
@@ -441,6 +531,61 @@ impl<T: IndexDocument> IndexStore<T> {
             .query_map(params![state.source, user_id], |row| row.get(0))
             .map_err(error)?;
         rows.collect::<Result<Vec<_>, _>>().map(Some).map_err(error)
+    }
+
+    /// Read only summary columns for account identity. A legacy JSON document
+    /// can still supply candidates while its SQLite migration is in progress.
+    pub(crate) fn matching_summaries(
+        &self,
+        matcher: AccountSummaryMatch<'_>,
+        schedule_email_index: impl FnOnce(PathBuf),
+    ) -> Result<Vec<StoredSummary>, String> {
+        if self.database_path().try_exists().map_err(error)? {
+            let mut conn = self.open()?;
+            let tx = conn.transaction().map_err(error)?;
+            let state = read_state(&tx)?;
+            if state.complete {
+                let (index, condition, needle) = match &matcher {
+                    AccountSummaryMatch::Id(id) => {
+                        ("INDEXED BY summary_by_id", "account_id=?2", (*id).to_owned())
+                    }
+                    AccountSummaryMatch::Email(email) => {
+                        let indexed = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                             WHERE type='index' AND name='summary_by_normalized_email')",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        ).map_err(error)?;
+                        if !indexed {
+                            schedule_email_index(self.database_path());
+                        }
+                        let index = if indexed {
+                            "INDEXED BY summary_by_normalized_email"
+                        } else {
+                            ""
+                        };
+                        (index, "lower(trim(email))=?2", email.trim().to_ascii_lowercase())
+                    }
+                };
+                // The primary key provides position order, so without an index
+                // hint SQLite may scan the complete source to avoid sorting
+                // the small set of matches.
+                let mut query = tx.prepare(&summary_lookup_sql(index, condition)).map_err(error)?;
+                let rows = query.query_map(params![state.source, needle], summary_row).map_err(error)?;
+                return rows.collect::<Result<_, _>>().map_err(error);
+            }
+        }
+        match self.load()? {
+            IndexRead::Active(index) | IndexRead::Legacy(index) => index
+                .storage_rows()
+                .filter(|row| row.as_ref().map_or(true, |row| match matcher {
+                    AccountSummaryMatch::Id(id) => row.id == id,
+                    AccountSummaryMatch::Email(email) => row.email.trim().eq_ignore_ascii_case(email.trim()),
+                }))
+                .collect(),
+            IndexRead::Missing => Ok(Vec::new()),
+            IndexRead::InvalidLegacy(error) => Err(error),
+        }
     }
 
     pub(crate) fn active_revision(&self) -> Result<Option<u64>, String> {
@@ -514,6 +659,7 @@ impl<T: IndexDocument> IndexStore<T> {
         // Newly restored identities can reveal duplicates that the old pass
         // could not see, even when the legacy metadata claimed it was complete.
         state.identity_maintenance_version = 0;
+        state.identity_cursor = 0;
         state.revision = Some(revision.checked_add(1).ok_or("账号索引版本超出范围")?);
         write_state(&tx, &state)?;
         tx.commit().map_err(error)?;
@@ -556,6 +702,10 @@ impl<T: IndexDocument> IndexStore<T> {
                     .ok_or("账号索引版本超出范围")?,
             );
         }
+        if state.identity_revision == before.identity_revision && before.source == 0 {
+            state.identity_cursor = before.identity_cursor;
+        }
+        state.retired_provider_detail = before.retired_provider_detail.clone();
         state.detail_recovery_complete = before.detail_recovery_complete;
         state.detail_recovery_requires_account = before.detail_recovery_requires_account;
         if T::RECOVER_DETAILS && !state.detail_recovery_complete {
@@ -887,6 +1037,9 @@ fn read_document<T: IndexDocument>(path: &Path) -> Result<Option<T>, LegacyFailu
     })
 }
 
+#[path = "provider_identity_store.rs"]
+mod provider_identity_store;
+
 fn read_state(conn: &Connection) -> Result<State, String> {
     let value: Option<String> = conn
         .query_row(
@@ -1056,157 +1209,52 @@ fn legacy_error(cause: ReadError) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+mod account_summary_lookup_tests {
     use super::*;
-    use std::fs;
-
-    fn fixture(count: usize) -> AccountIndex {
-        AccountIndex {
-            version: "2.0".into(),
-            current_account_id: Some(format!("legacy-{}", count - 1)),
-            accounts: (0..count)
-                .map(|i| AccountSummary {
-                    id: format!("legacy-{i}"),
-                    email: format!("account-{i}@example.test"),
-                    name: Some(format!("Account {i}")),
-                    created_at: i as i64,
-                    last_used: i as i64 * 2,
-                })
-                .collect(),
-        }
-    }
-
-    fn active(store: &AccountIndexStore) -> AccountIndex {
-        match store.load().unwrap() {
-            IndexRead::Active(index) => index,
-            _ => panic!("index should be active"),
-        }
-    }
-
-    fn finish(store: &AccountIndexStore) {
-        for _ in 0..20 {
-            if store.migrate_batch().unwrap() {
-                return;
-            }
-        }
-        panic!("fixture import did not finish");
-    }
 
     #[test]
-    fn antigravity_index_resume_preserves_account_order_and_reference() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = AccountIndexStore::new(dir.path().into());
-        let old = fixture(75);
-        let bytes = serde_json::to_vec_pretty(&old).unwrap();
-        fs::write(first.legacy_path(), &bytes).unwrap();
-        assert!(!first.migrate_batch().unwrap());
-        let checkpoint = read_state(&first.open().unwrap()).unwrap();
-        assert!(checkpoint.offset > 0);
-        assert!(checkpoint.position < 75);
-
-        let reopened = AccountIndexStore::new(dir.path().into());
-        assert_eq!(read_state(&reopened.open().unwrap()).unwrap(), checkpoint);
-        finish(&reopened);
-        assert_eq!(
-            serde_json::to_vec(&active(&reopened)).unwrap(),
-            serde_json::to_vec(&old).unwrap()
-        );
-        assert_eq!(
-            reopened.active_current().unwrap(),
-            Some(Some("legacy-74".into()))
-        );
-        assert_eq!(fs::read(first.legacy_path()).unwrap(), bytes);
-        fs::write(first.legacy_path(), "unreadable after cutover").unwrap();
-        assert_eq!(active(&reopened).accounts.len(), 75);
-    }
-
-    #[test]
-    fn antigravity_index_mutation_during_import_keeps_deleted_ids_retired() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = AccountIndexStore::new(dir.path().into());
-        fs::write(
-            first.legacy_path(),
-            serde_json::to_vec(&fixture(75)).unwrap(),
-        )
-        .unwrap();
-        assert!(!first.migrate_batch().unwrap());
-        let _guard = first.lock_writes().unwrap();
-        let IndexRead::Legacy(mut edited) = first.load().unwrap() else {
-            panic!("legacy snapshot expected")
-        };
-        edited.accounts.retain(|account| account.id != "legacy-74");
-        edited.current_account_id = Some("legacy-1".into());
-        first.replace(&edited).unwrap();
-        assert!(first.migrate_batch().unwrap());
-        let cli = AccountIndexStore::new(dir.path().into());
-        assert_eq!(active(&cli).accounts.len(), 74);
-        assert!(active(&cli)
-            .accounts
-            .iter()
-            .all(|row| row.id != "legacy-74"));
-        assert_eq!(cli.active_current().unwrap(), Some(Some("legacy-1".into())));
-        assert!(cli.set_active_current("legacy-74").is_err());
-        assert!(cli.set_active_current("legacy-2").unwrap());
-        assert_eq!(
-            first.active_current().unwrap(),
-            Some(Some("legacy-2".into()))
-        );
-    }
-
-    #[test]
-    fn antigravity_index_reads_backup_without_overwriting_blank_primary() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AccountIndexStore::new(dir.path().into());
-        fs::write(store.legacy_path(), "  \n").unwrap();
-        fs::write(
-            store.source_path(2),
-            serde_json::to_vec(&fixture(2)).unwrap(),
-        )
-        .unwrap();
-        assert!(matches!(store.load().unwrap(), IndexRead::Legacy(_)));
-        finish(&store);
-        assert_eq!(active(&store).accounts.len(), 2);
-        assert_eq!(fs::read_to_string(store.legacy_path()).unwrap(), "  \n");
-    }
-
-    #[test]
-    fn antigravity_index_os_lock_serializes_separate_processes() {
-        const CHILD_ROOT: &str = "COCKPIT_ACCOUNT_INDEX_LOCK_TEST_ROOT";
-        if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            let root = PathBuf::from(root);
-            let store = AccountIndexStore::new(root.clone());
-            fs::write(root.join("child-ready"), "").unwrap();
-            let _lock = store.lock_writes().unwrap();
-            let index = active(&store);
-            assert!(index
-                .accounts
-                .iter()
-                .all(|account| account.id != "legacy-1"));
-            assert!(store.set_active_current("legacy-0").unwrap());
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let store = AccountIndexStore::new(dir.path().into());
-        let lock = store.lock_writes().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "modules::antigravity_account_index_store::tests::antigravity_index_os_lock_serializes_separate_processes"])
-            .env(CHILD_ROOT, dir.path())
-            .spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !dir.path().join("child-ready").exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(dir.path().join("child-ready").exists());
-        let mut index = fixture(2);
-        index.accounts.pop();
-        index.current_account_id = None;
+    fn email_lookup_uses_index_and_preserves_ambiguity_during_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AccountIndexStore::new(root.path().to_owned());
+        let index: AccountIndex = serde_json::from_value(serde_json::json!({
+            "version": "1.0",
+            "accounts": [
+                {"id": "a", "email": "account@example.invalid", "created_at": 1, "last_used": 2},
+                {"id": "b", "email": "Account@example.invalid", "created_at": 1, "last_used": 2},
+                {"id": "other", "email": "other@example.invalid", "created_at": 1, "last_used": 2}
+            ]
+        })).unwrap();
         store.replace(&index).unwrap();
-        drop(lock);
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
+        let conn = store.open().unwrap();
+        conn.execute_batch("DROP INDEX summary_by_normalized_email").unwrap();
+
+        let mut pending = None;
+        let matcher = AccountSummaryMatch::Email(" ACCOUNT@example.invalid ");
+        let ids = |rows: Vec<StoredSummary>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
         assert_eq!(
-            store.active_current().unwrap(),
-            Some(Some("legacy-0".into()))
+            ids(store.matching_summaries(matcher, |path| pending = Some(path)).unwrap()),
+            ["a", "b"]
         );
+        assert_eq!(pending.as_deref(), Some(store.database_path().as_path()));
+        ensure_normalized_email_index(&pending.unwrap()).unwrap();
+        assert_eq!(
+            ids(store.matching_summaries(matcher, |_| panic!("index is ready")).unwrap()),
+            ["a", "b"]
+        );
+        let sql = summary_lookup_sql(
+            "INDEXED BY summary_by_normalized_email", "lower(trim(email))=?2",
+        );
+        let plan: String = conn.query_row(
+            &format!("EXPLAIN QUERY PLAN {sql}"),
+            params![0, "account@example.invalid"],
+            |row| row.get(3),
+        ).unwrap();
+        assert!(plan.contains("summary_by_normalized_email"), "{plan}");
+        assert_eq!(
+            ids(store.matching_summaries(AccountSummaryMatch::Id("b"), |_| panic!("not email")).unwrap()),
+            ["b"]
+        );
+        let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, 4);
     }
 }

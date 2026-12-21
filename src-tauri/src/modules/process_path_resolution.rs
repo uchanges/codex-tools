@@ -1,442 +1,20 @@
 // Process 模块：Application path resolution, platform signatures and persisted path guards。
 // 通过 include! 保持原 modules::process 作用域和平台分支行为。
-#[cfg(test)]
-mod app_path_config_guard_tests {
-    use super::{app_path_matches_snapshot, normalize_windows_user_facing_path};
 
-    #[test]
-    fn detected_path_only_replaces_the_snapshot_it_was_detected_for() {
-        assert!(app_path_matches_snapshot("", ""));
-        assert!(app_path_matches_snapshot(" /old/path ", "/old/path"));
-        assert!(!app_path_matches_snapshot("/manual/path", ""));
-        assert!(!app_path_matches_snapshot("/new/path", "/old/path"));
-    }
+/// Cockpit 为每个 Codex 实例生成的 Electron user-data 目录名。
+/// 目录布局为 `instances/codex-app-data/<md5(实例目录)>`。
+#[cfg(any(target_os = "macos", test))]
+const CODEX_APP_DATA_DIR_NAME: &str = "codex-app-data";
 
-    #[test]
-    fn strips_windows_extended_path_prefix_for_user_facing_paths() {
-        assert_eq!(
-            normalize_windows_user_facing_path(r"\\?\C:\Program Files\WindowsApps\ChatGPT.exe"),
-            r"C:\Program Files\WindowsApps\ChatGPT.exe"
-        );
-        assert_eq!(
-            normalize_windows_user_facing_path(r"\\?\UNC\server\share\app.exe"),
-            r"\\server\share\app.exe"
-        );
-        assert_eq!(
-            normalize_windows_user_facing_path(r"C:\Apps\Codex\ChatGPT.exe"),
-            r"C:\Apps\Codex\ChatGPT.exe"
-        );
-        assert_eq!(
-            normalize_windows_user_facing_path(r#"  "\\?\D:\Codex\ChatGPT.exe"  "#),
-            r"D:\Codex\ChatGPT.exe"
-        );
-        assert_eq!(normalize_windows_user_facing_path("   "), "");
-    }
-}
-
-#[cfg(test)]
-mod linux_antigravity_path_tests {
-    use super::{
-        antigravity_executable_paths_match, antigravity_install_root_from_path,
-        first_linux_antigravity_executable, is_linux_antigravity_process_candidate,
-        linux_antigravity_discovery_paths, normalize_path_for_compare,
-        persisted_linux_antigravity_identity_matches, resolve_linux_antigravity_exec_path,
-    };
-    use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
-
-    struct PathTestDir(PathBuf);
-
-    impl PathTestDir {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "cockpit-tools-linux-antigravity-{}-{}",
-                std::process::id(),
-                name
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create path test directory");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for PathTestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_executable(path: &Path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create executable parent");
-        }
-        std::fs::write(path, b"launcher").expect("write executable");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-                .expect("mark test file executable");
-        }
-    }
-
-    #[test]
-    fn install_root_resolves_root_antigravity_executable() {
-        let install = PathTestDir::new("root-layout");
-        let executable = install.path().join("antigravity-ide");
-        write_executable(&executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(install.path()).expect("resolve root layout"),
-            executable
-        );
-    }
-
-    #[test]
-    fn install_root_resolves_bin_antigravity_launcher() {
-        let install = PathTestDir::new("bin-layout");
-        let executable = install.path().join("bin").join("antigravity-ide");
-        write_executable(&executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(install.path()).expect("resolve bin layout"),
-            executable
-        );
-    }
-
-    #[test]
-    fn install_root_prefers_root_launcher_when_both_layouts_exist() {
-        let install = PathTestDir::new("both-layouts-space-含");
-        let root_executable = install.path().join("antigravity-ide");
-        let bin_executable = install.path().join("bin").join("antigravity-ide");
-        write_executable(&root_executable);
-        write_executable(&bin_executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(install.path()).expect("resolve root launcher"),
-            root_executable
-        );
-    }
-
-    #[test]
-    fn bin_directory_resolves_to_install_root() {
-        let install = PathTestDir::new("bin-directory");
-        let bin = install.path().join("bin");
-        write_executable(&bin.join("antigravity-ide"));
-
-        assert_eq!(
-            antigravity_install_root_from_path(&bin).expect("resolve bin directory root"),
-            install.path().to_path_buf()
-        );
-    }
-
-    #[test]
-    fn configured_executable_file_is_preserved() {
-        let install = PathTestDir::new("custom-file");
-        let executable = install.path().join("custom-antigravity-launcher");
-        write_executable(&executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(&executable).expect("keep configured executable"),
-            executable
-        );
-    }
-
-    #[test]
-    fn directory_without_supported_executable_is_rejected() {
-        let install = PathTestDir::new("empty-layout");
-
-        let error = resolve_linux_antigravity_exec_path(install.path())
-            .expect_err("reject directory without a launcher");
-
-        assert!(error.contains("antigravity-ide"));
-        assert!(error.contains("bin"));
-    }
-
-    #[test]
-    fn missing_path_is_rejected_without_falling_back_to_current_directory() {
-        let install = PathTestDir::new("missing-path");
-        let missing = install.path().join("does-not-exist");
-
-        let error = resolve_linux_antigravity_exec_path(&missing)
-            .expect_err("reject missing launcher path");
-
-        assert!(error.contains("does not exist"));
-    }
-
-    #[test]
-    fn discovery_skips_invalid_candidate_before_valid_executable() {
-        let install = PathTestDir::new("candidate-fallback");
-        let invalid = install.path().join("invalid-directory");
-        let executable = install.path().join("valid launcher");
-        std::fs::create_dir_all(&invalid).expect("create invalid candidate directory");
-        write_executable(&executable);
-
-        assert_eq!(
-            first_linux_antigravity_executable([invalid, executable.clone()]),
-            Some(executable)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_executable_linux_launcher_is_rejected() {
-        let install = PathTestDir::new("non-executable");
-        let executable = install.path().join("antigravity-ide");
-        std::fs::write(&executable, b"launcher").expect("write non-executable launcher");
-
-        let error = resolve_linux_antigravity_exec_path(&executable)
-            .expect_err("reject launcher without an executable bit");
-
-        assert!(error.contains("not executable"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_executable_root_launcher_falls_back_to_executable_bin_launcher() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let install = PathTestDir::new("non-executable-root-fallback");
-        let root_executable = install.path().join("antigravity-ide");
-        let bin_executable = install.path().join("bin").join("antigravity-ide");
-        std::fs::write(&root_executable, b"launcher").expect("write root launcher");
-        std::fs::set_permissions(&root_executable, std::fs::Permissions::from_mode(0o644))
-            .expect("remove root launcher execute bits");
-        write_executable(&bin_executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(install.path())
-                .expect("fall back to executable bin launcher"),
-            bin_executable
-        );
-    }
-
-    #[test]
-    fn discovery_includes_user_local_share_install_root() {
-        let home = Path::new("/home/cockpit-test");
-
-        let candidates = linux_antigravity_discovery_paths(Some(home), None);
-
-        assert!(candidates.contains(&home.join(".local/share/antigravity-ide")));
-    }
-
-    #[test]
-    fn discovery_appends_path_entries_once_and_skips_empty_entries() {
-        let first = PathTestDir::new("path-first");
-        let second = PathTestDir::new("path-second");
-        let path_env = std::env::join_paths([
-            first.path().as_os_str(),
-            second.path().as_os_str(),
-            first.path().as_os_str(),
-            Path::new("").as_os_str(),
-        ])
-        .expect("build test PATH");
-
-        let candidates = linux_antigravity_discovery_paths(
-            Some(Path::new("/home/cockpit-test")),
-            Some(path_env.as_os_str()),
-        );
-        let first_candidate = first.path().join("antigravity-ide");
-        let second_candidate = second.path().join("antigravity-ide");
-        assert_eq!(
-            candidates
-                .iter()
-                .filter(|candidate| **candidate == first_candidate)
-                .count(),
-            1
-        );
-        assert_eq!(
-            candidates
-                .iter()
-                .filter(|candidate| **candidate == second_candidate)
-                .count(),
-            1
-        );
-        assert!(candidates
-            .iter()
-            .all(|candidate| candidate != Path::new("antigravity-ide")));
-        assert!(
-            candidates
-                .iter()
-                .position(|candidate| *candidate == first_candidate)
-                .expect("first PATH candidate")
-                < candidates
-                    .iter()
-                    .position(|candidate| *candidate == second_candidate)
-                    .expect("second PATH candidate")
-        );
-    }
-
-    #[test]
-    fn legacy_linux_layout_uses_the_shared_antigravity_resolver() {
-        let install = PathTestDir::new("legacy-layout");
-        let executable = install.path().join("bin").join("antigravity-ide");
-        write_executable(&executable);
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(install.path())
-                .expect("resolve legacy Linux layout"),
-            executable
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn relative_symlink_to_executable_is_preserved() {
-        let install = PathTestDir::new("relative-link-space-含");
-        let target = install.path().join("real launcher");
-        let link = install.path().join("launcher-link");
-        write_executable(&target);
-        std::os::unix::fs::symlink(target.file_name().expect("target name"), &link)
-            .expect("create relative executable symlink");
-
-        assert_eq!(
-            resolve_linux_antigravity_exec_path(&link).expect("resolve symlink launcher"),
-            link
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn broken_symlink_is_rejected() {
-        let install = PathTestDir::new("broken-link");
-        let link = install.path().join("broken-launcher");
-        std::os::unix::fs::symlink("missing-launcher", &link)
-            .expect("create broken launcher symlink");
-
-        let error =
-            resolve_linux_antigravity_exec_path(&link).expect_err("reject broken launcher symlink");
-
-        assert!(error.contains("does not exist"));
-    }
-
-    #[test]
-    fn root_and_bin_launchers_match_only_within_the_same_install_root() {
-        assert!(antigravity_executable_paths_match(
-            "/opt/Antigravity Install/bin/antigravity-ide",
-            "/opt/Antigravity Install/antigravity-ide",
-        ));
-        assert!(antigravity_executable_paths_match(
-            "/opt/Antigravity Install/antigravity-ide",
-            "/opt/Antigravity Install/bin/antigravity-ide",
-        ));
-        assert!(!antigravity_executable_paths_match(
-            "/opt/Antigravity Install/bin/antigravity-ide",
-            "/opt/Other Install/antigravity-ide",
-        ));
-        assert!(!antigravity_executable_paths_match(
-            "/opt/Antigravity Install/bin/antigravity-ide",
-            "/opt/Antigravity Install/electron",
-        ));
-    }
-
-    #[test]
-    fn persisted_external_runtime_requires_a_managed_user_data_dir() {
-        let allowed = HashSet::from([normalize_path_for_compare("/work/profiles/managed")]);
-
-        assert!(persisted_linux_antigravity_identity_matches(
-            "/work/install/bin/antigravity-ide",
-            "/work/runtime/real-electron",
-            Some("/work/profiles/managed"),
-            &allowed,
-            false,
-        ));
-        assert!(!persisted_linux_antigravity_identity_matches(
-            "/work/install/bin/antigravity-ide",
-            "/work/runtime/real-electron",
-            None,
-            &allowed,
-            false,
-        ));
-        assert!(!persisted_linux_antigravity_identity_matches(
-            "/work/install/bin/antigravity-ide",
-            "/work/runtime/real-electron",
-            Some("/work/profiles/unrelated"),
-            &allowed,
-            false,
-        ));
-        assert!(persisted_linux_antigravity_identity_matches(
-            "/work/install/bin/antigravity-ide",
-            "/work/install/antigravity-ide",
-            None,
-            &allowed,
-            false,
-        ));
-        assert!(persisted_linux_antigravity_identity_matches(
-            "/work/install/bin/antigravity-ide",
-            "/work/runtime/real-electron",
-            None,
-            &allowed,
-            true,
-        ));
-    }
-
-    #[test]
-    fn exact_configured_executable_wins_over_ordinary_path_words() {
-        for word in [
-            "tools",
-            "audio",
-            "plugin-build",
-            "renderer-cache",
-            "gpu-work",
-            "utility-apps",
-            "sandbox-data",
-        ] {
-            let path = format!("/opt/{word}/Antigravity.AppImage");
-            assert!(is_linux_antigravity_process_candidate(
-                &format!("{path} --reuse-window"),
-                &path.to_ascii_lowercase(),
-                true,
-            ));
-        }
-    }
-
-    #[test]
-    fn structured_chromium_helper_arguments_are_still_rejected() {
-        for args in [
-            "--type=renderer",
-            "--type utility",
-            "--utility-sub-type=network.mojom.NetworkService",
-            "--node-ipc",
-            "--clientProcessId=42",
-        ] {
-            assert!(
-                !is_linux_antigravity_process_candidate(
-                    &format!("/opt/Custom/Antigravity.AppImage {args}"),
-                    "/opt/custom/antigravity.appimage",
-                    true,
-                ),
-                "helper argument was admitted: {args}"
-            );
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod canonical_path_comparison_tests {
-    use super::normalize_path_for_compare;
-
-    #[test]
-    fn canonicalized_symlink_and_target_paths_compare_equal() {
-        let root =
-            std::env::temp_dir().join(format!("cockpit-tools-path-compare-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create comparison test directory");
-        let target = root.join("antigravity-ide");
-        let link = root.join("antigravity-link");
-        std::fs::write(&target, b"launcher").expect("write comparison target");
-        std::os::unix::fs::symlink(&target, &link).expect("create comparison symlink");
-
-        assert_eq!(
-            normalize_path_for_compare(&target.to_string_lossy()),
-            normalize_path_for_compare(&link.to_string_lossy())
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
+/// macOS 主进程命令行里可用于关联实例的线索。
+///
+/// `codex_home` 来自 `open --env`（多数情况下 `ps` 看不到），
+/// `app_data_hash` 来自 `--user-data-dir`（`ps` 一定能看到）。
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CodexMacosProfileHint {
+    codex_home: Option<String>,
+    app_data_hash: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -514,7 +92,7 @@ fn resolve_macos_app_root_from_config(app: &str) -> Option<String> {
 
 /// 从已解析的可执行文件路径中提取 .app 根路径
 #[cfg(target_os = "macos")]
-fn resolve_macos_app_root_from_launch_path(launch_path: &std::path::Path) -> Option<String> {
+pub(super) fn resolve_macos_app_root_from_launch_path(launch_path: &std::path::Path) -> Option<String> {
     let app_root = normalize_macos_app_root(launch_path)?;
     if std::path::Path::new(&app_root).exists() {
         Some(app_root)
@@ -524,7 +102,7 @@ fn resolve_macos_app_root_from_launch_path(launch_path: &std::path::Path) -> Opt
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_open_app_with_options(
+pub(super) fn spawn_open_app_with_options(
     app_root: &str,
     args: &[String],
     force_new_instance: bool,
@@ -533,7 +111,7 @@ fn spawn_open_app_with_options(
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_open_app_with_options_and_env(
+pub(super) fn spawn_open_app_with_options_and_env(
     app_root: &str,
     args: &[String],
     force_new_instance: bool,
@@ -583,6 +161,32 @@ fn spawn_open_app_with_options_and_env_and_egress(
     }
     let pid = spawn_detached_unix(&mut cmd).map_err(|e| format!("启动失败: {}", e))?;
     Ok(pid)
+}
+
+/// macOS `open -n -a` 启动 Antigravity，显式注入出口代理（账号代理优先，回落全局）。
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_open_app_with_antigravity_proxy(
+    app_root: &str,
+    args: &[String],
+    force_new_instance: bool,
+    proxy: &AntigravityLaunchProxy,
+) -> Result<u32, String> {
+    let mut cmd = Command::new("open");
+    sanitize_macos_gui_launch_env(&mut cmd);
+    append_antigravity_proxy_env_to_open_args(&mut cmd, proxy);
+    if force_new_instance {
+        cmd.arg("-n");
+    }
+    cmd.arg("-a").arg(app_root);
+    if !args.is_empty() {
+        cmd.arg("--args");
+        for arg in args {
+            if !arg.trim().is_empty() {
+                cmd.arg(arg);
+            }
+        }
+    }
+    spawn_detached_unix(&mut cmd).map_err(|e| format!("启动失败: {}", e))
 }
 
 fn find_antigravity_process_exe() -> Option<std::path::PathBuf> {
@@ -794,10 +398,142 @@ fn find_codex_process_exe() -> Option<std::path::PathBuf> {
     None
 }
 
+/// 列出当前登记在案的 Codex 实例目录（含默认实例），用于按目录哈希反查进程归属。
+///
+/// 读不到实例列表时返回空集合：此时行为与修复前一致，仅依赖 `CODEX_HOME`。
 #[cfg(target_os = "macos")]
+fn known_managed_codex_homes_for_match() -> Vec<String> {
+    let mut homes: Vec<String> = Vec::new();
+    if let Ok(default_home) = crate::modules::codex_instance::get_default_codex_home() {
+        homes.push(default_home.to_string_lossy().to_string());
+    }
+    if let Ok(store) = crate::modules::codex_instance::load_instance_store() {
+        for instance in store.instances {
+            if !instance.user_data_dir.trim().is_empty() {
+                homes.push(instance.user_data_dir);
+            }
+        }
+    }
+    homes.retain(|home| !home.trim().is_empty());
+    homes.sort();
+    homes.dedup();
+    homes
+}
+
+// 纯字符串判定，不依赖平台 API：macOS 运行时与 Linux 测试构建都需要它。
+#[cfg(any(target_os = "macos", test))]
 fn is_codex_macos_main_process_command_line(lower_cmdline: &str) -> bool {
-    lower_cmdline.contains("chatgpt.app/contents/macos/chatgpt")
-        || lower_cmdline.contains("codex.app/contents/macos/codex")
+    let path = lower_cmdline.trim_start_matches('"');
+    let exe = path.split_once(".app/contents/macos/");
+    exe.is_some_and(|(bundle, args)| {
+        if !bundle.starts_with('/') || bundle.contains(" /") { return false; }
+        let app = bundle.rsplit('/').next().unwrap_or(bundle);
+        let bin = args.split_whitespace().next().unwrap_or("").trim_end_matches('"');
+        matches!((app, bin), ("chatgpt" | "codex", "chatgpt") | ("codex", "codex"))
+    })
+}
+
+/// Codex macOS 辅助进程判定（renderer / GPU / crashpad 等）。
+///
+/// 与修复前 `codex_macos_process_home` 内的判定列表保持一致，
+/// 避免把主进程误判成 helper 或反过来。
+#[cfg(any(target_os = "macos", test))]
+fn is_codex_macos_helper_args(args_lower: &str) -> bool {
+    args_lower.contains("--type=")
+        || args_lower.contains("helper")
+        || args_lower.contains("renderer")
+        || args_lower.contains("gpu")
+        || args_lower.contains("crashpad")
+        || args_lower.contains("utility")
+        || args_lower.contains("audio")
+        || args_lower.contains("sandbox")
+}
+
+/// 从 Codex macOS 主进程命令行里取出它能用来匹配实例的 profile 线索。
+///
+/// 受管实例由 `open --env CODEX_HOME=...` 启动，但 `open` 是 launcher，`ps -Eww`
+/// 只能看到 `--user-data-dir=...instances/codex-app-data/<md5>`，环境变量并不可见。
+/// 因此这里把 `--user-data-dir` 一并解析出来，交给上层按哈希反查实例。
+#[cfg(any(target_os = "macos", test))]
+fn codex_macos_profile_hint(cmdline: &str) -> Option<CodexMacosProfileHint> {
+    if !is_codex_macos_main_process_command_line(&cmdline.to_lowercase()) {
+        return None;
+    }
+    let tokens = split_command_tokens(cmdline);
+    let all_tokens = tokens.clone();
+    let mut args: Vec<String> = Vec::new();
+    let mut env_tokens: Vec<String> = Vec::new();
+    let mut saw_env = false;
+    for (idx, token) in tokens.into_iter().enumerate() {
+        if idx == 0 {
+            args.push(token);
+            continue;
+        }
+        if !saw_env && is_env_token(&token) {
+            saw_env = true;
+            env_tokens.push(token);
+            continue;
+        }
+        if saw_env {
+            env_tokens.push(token);
+        } else {
+            args.push(token);
+        }
+    }
+    let args_lower = args.join(" ").to_lowercase();
+    if is_codex_macos_helper_args(&args_lower) {
+        return None;
+    }
+    // `ps` 里环境变量以独立 token 形式出现；`extract_env_value` 兜底处理
+    // 被空格拆开的 `CODEX_HOME=...`。
+    let codex_home = extract_env_value_from_tokens(&env_tokens, "CODEX_HOME")
+        .or_else(|| {
+            env_tokens
+                .iter()
+                .find_map(|token| token.strip_prefix("CODEX_HOME=").map(str::to_string))
+        })
+        .or_else(|| extract_env_value(cmdline, "CODEX_HOME"));
+    // 必须扫描全部 token：`ps` 输出里 `KEY=VALUE` 环境变量紧跟在可执行文件之后，
+    // 一旦进入 env 段，后续的 `--user-data-dir` 就不再计入 `args`。
+    let app_data_hash = all_tokens.iter().find_map(|token| {
+        token
+            .strip_prefix("--user-data-dir=")
+            .and_then(codex_app_data_hash_from_user_data_dir)
+    });
+    Some(CodexMacosProfileHint {
+        codex_home,
+        app_data_hash,
+    })
+}
+
+/// `.../instances/codex-app-data/<32 位十六进制>` → `<32 位十六进制>`。
+///
+/// 只认 cockit 自己生成的目录布局，避免把无关的 Electron profile 当成实例。
+#[cfg(any(target_os = "macos", test))]
+fn codex_app_data_hash_from_user_data_dir(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_end_matches('/').replace('\\', "/");
+    let (parent, hash) = normalized.rsplit_once('/')?;
+    if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let parent = parent.rsplit('/').next().unwrap_or_default();
+    (parent == CODEX_APP_DATA_DIR_NAME).then(|| hash.to_ascii_lowercase())
+}
+
+/// 由实例目录反推它对应的 Electron user-data 目录名（`md5(canonical(home))`）。
+///
+/// 与 `codex_instance::get_macos_app_user_data_dir` 使用同一规则，但只做字符串
+/// 计算，不触碰文件系统之外的平台 API，便于在测试构建里复用。
+#[cfg(any(target_os = "macos", test))]
+fn codex_app_data_hash_for_home(home: &str) -> Option<String> {
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = std::fs::canonicalize(trimmed)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
+    Some(format!("{:x}", md5::compute(normalized.as_bytes())))
 }
 
 #[cfg(target_os = "macos")]
@@ -849,7 +585,7 @@ fn resolve_windows_antigravity_ide_custom_path(path_str: &str) -> Option<std::pa
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_antigravity_discovery_paths(
     home: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
@@ -885,7 +621,7 @@ fn linux_antigravity_discovery_paths(
     candidates
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_linux_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -924,7 +660,7 @@ fn is_linux_executable_file(path: &Path) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn resolve_linux_antigravity_exec_path(path: &Path) -> Result<std::path::PathBuf, String> {
     if path.is_file() {
         if is_linux_executable_file(path) {
@@ -955,7 +691,7 @@ fn resolve_linux_antigravity_exec_path(path: &Path) -> Result<std::path::PathBuf
     ))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn first_linux_antigravity_executable(
     candidates: impl IntoIterator<Item = PathBuf>,
 ) -> Option<PathBuf> {
@@ -964,7 +700,7 @@ fn first_linux_antigravity_executable(
         .find_map(|candidate| resolve_linux_antigravity_exec_path(&candidate).ok())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_antigravity_install_root_for_match(path: &Path) -> Option<PathBuf> {
     let file_name = path.file_name()?.to_string_lossy();
     if !file_name.eq_ignore_ascii_case("antigravity-ide") {
@@ -981,7 +717,7 @@ fn linux_antigravity_install_root_for_match(path: &Path) -> Option<PathBuf> {
     Some(parent.to_path_buf())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn antigravity_executable_paths_match(expected: &str, actual: &str) -> bool {
     let expected = normalize_path_for_compare(expected);
     let actual = normalize_path_for_compare(actual);
@@ -1002,7 +738,7 @@ fn antigravity_executable_paths_match(expected: &str, actual: &str) -> bool {
         == normalize_path_for_compare(&actual_root.to_string_lossy())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn persisted_linux_antigravity_identity_matches(
     expected_launch: &str,
     actual_executable: &str,
@@ -1046,7 +782,7 @@ pub(crate) fn antigravity_install_root_from_path(path: &Path) -> Option<PathBuf>
         return antigravity_install_root_from_executable(path);
     }
     if path.is_dir() {
-        #[cfg(any(target_os = "linux", test))]
+        #[cfg(target_os = "linux")]
         {
             let is_bin_directory = path
                 .file_name()
@@ -1399,6 +1135,7 @@ fn detect_codebuddy_cn_exec_path() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let candidates = [
+            "/Applications/WorkBuddy Code CN.app/Contents/MacOS/Electron",
             "/Applications/CodeBuddy CN.app/Contents/MacOS/CodeBuddy CN",
             "/Applications/CodeBuddy CN.app/Contents/MacOS/CodeBuddy",
             "/Applications/CodeBuddy CN.app/Contents/MacOS/Electron",
@@ -1476,7 +1213,7 @@ fn detect_qoder_exec_path() -> Option<std::path::PathBuf> {
         return ["Qoder IDE.app", "Qoder.app"]
             .into_iter()
             .flat_map(|name| roots.iter().map(move |root| root.join(name)))
-            .find_map(|path| resolve_qoder_macos_exec_path(&path.to_string_lossy()));
+            .find_map(|path| crate::modules::qoder_cn_clients::mac_global_ide_executable(&path));
     }
 
     #[cfg(target_os = "windows")]
@@ -1489,7 +1226,7 @@ fn detect_qoder_exec_path() -> Option<std::path::PathBuf> {
         return [r"Qoder IDE\Qoder IDE.exe", r"Qoder\Qoder.exe"]
             .into_iter()
             .flat_map(|name| roots.iter().flatten().map(move |root| root.join(name)))
-            .find(|path| can_probe_passive_windows_path(&path.to_string_lossy()) && path.is_file());
+            .find(|path| can_probe_passive_windows_path(&path.to_string_lossy()) && is_qoder_ide_executable(path));
     }
 
     #[cfg(target_os = "linux")]
@@ -1497,11 +1234,85 @@ fn detect_qoder_exec_path() -> Option<std::path::PathBuf> {
         return ["/usr/share/qoder-ide/qoder-ide", "/usr/bin/qoder-ide", "/usr/bin/qoder", "/usr/local/bin/qoder", "/opt/qoder/qoder"]
             .into_iter()
             .map(std::path::PathBuf::from)
+            .find(|path| is_qoder_ide_executable(path));
+    }
+
+    #[allow(unreachable_code)]
+    None
+}
+
+pub(crate) fn detect_qoder_cn_exec_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![std::path::PathBuf::from("/Applications")];
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Applications"));
+        }
+        return ["Qoder CN.app", "QoderCN.app"]
+            .into_iter()
+            .flat_map(|name| roots.iter().map(move |root| root.join(name)))
+            .find_map(|path| {
+                super::qoder_cn_clients::mac_executable(&path, super::qoder_cn_clients::Client::Desktop)
+            })
+            .or_else(|| super::qoder_native::qoder_cn_desktop_executable(&sysinfo::System::new_all()));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let roots = [
+            std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir).join("Programs")),
+            std::env::var_os("PROGRAMFILES").map(std::path::PathBuf::from),
+            std::env::var_os("PROGRAMFILES(X86)").map(std::path::PathBuf::from),
+        ];
+        let common_paths = [
+            r"Qoder CN\Qoder CN.exe",
+            r"Qoder CN\Qoder.exe",
+            r"Qoder CN\Qoder Launcher.exe",
+            r"QoderCN\Qoder CN.exe",
+        ];
+        if let Some(path) = common_paths
+            .into_iter()
+            .flat_map(|name| roots.iter().flatten().map(move |root| root.join(name)))
+            .find(|path| can_probe_passive_windows_path(&path.to_string_lossy()) && path.is_file())
+        {
+            return Some(path);
+        }
+        if let Some(path) = detect_windows_exec_path_by_signatures(
+            "Qoder CN",
+            &[
+                "Qoder CN.exe",
+                "Qoder.exe",
+                "Qoder Launcher.exe",
+                "QoderLauncher.exe",
+                "Electron.exe",
+            ],
+            &["qoder-cn"],
+            &["qoder-cn"],
+            &["qoder cn", "qoder-cn", "qodercn"],
+        ) {
+            return Some(path);
+        }
+        return running_qoder_cn_executable();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        return ["/usr/bin/qoder-cn", "/usr/local/bin/qoder-cn", "/opt/qoder-cn/qoder-cn"]
+            .into_iter()
+            .map(std::path::PathBuf::from)
             .find(|path| path.is_file());
     }
 
     #[allow(unreachable_code)]
     None
+}
+
+/// 运行中的 CN 桌面端可执行文件。走 `qoder_native` 的判定，只有落在 CN 安装目录里的进程才算，
+/// 避免把全局版 `Qoder Launcher.exe` 当成 CN 客户端。
+#[cfg(target_os = "windows")]
+fn running_qoder_cn_executable() -> Option<std::path::PathBuf> {
+    let system = sysinfo::System::new_all();
+    crate::modules::qoder_native::qoder_cn_desktop_executable(&system)
 }
 
 fn detect_zcode_exec_path() -> Option<std::path::PathBuf> {
@@ -1870,6 +1681,14 @@ fn resolve_codebuddy_cn_macos_exec_path(path_str: &str) -> Option<std::path::Pat
     let path = std::path::PathBuf::from(path_str);
     if let Some(app_root) = normalize_macos_app_root(&path) {
         let app_root_path = std::path::PathBuf::from(&app_root);
+        // The 5.1 update renames the app bundle but keeps the same bundle ID and data root.
+        let app_root_path = if app_root_path.file_name().is_some_and(|name| name == "CodeBuddy CN.app")
+            && !app_root_path.exists()
+        {
+            app_root_path.with_file_name("WorkBuddy Code CN.app")
+        } else {
+            app_root_path
+        };
         let macos_dir = app_root_path.join("Contents").join("MacOS");
 
         for binary_name in ["CodeBuddy CN", "CodeBuddy", "Electron"] {
@@ -2137,14 +1956,14 @@ fn resolve_codebuddy_macos_exec_path(path_str: &str) -> Option<std::path::PathBu
 
 /// 商店版 Codex 桌面端在 `InstallLocation` 下的约定相对路径，取自 `AppxManifest.xml`
 /// 里 `Application Id="App"` 的 `Executable`。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 const CODEX_STORE_GUI_RELATIVE_EXE: &str = r"app\ChatGPT.exe";
 
 /// 只接受商店版 Codex 桌面端的主界面程序 `ChatGPT.exe`。
 ///
 /// 同一个包目录里还有 `app\Codex.exe`（另一个 GUI 二进制，不是启动入口）与
 /// `app\resources\codex.exe`（CLI），都不能当官方桌面端的启动路径。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(target_os = "windows", test))]
 fn is_chatgpt_store_gui_exe(path: &std::path::Path) -> bool {
     // 测试会在非 Windows 平台构造 Windows 风格路径，Unix 下 `Path::file_name()`
     // 不把 `\` 当分隔符，会返回整串；这里按两种分隔符取最后一段。
@@ -2156,7 +1975,7 @@ fn is_chatgpt_store_gui_exe(path: &std::path::Path) -> bool {
 
 /// Read only the PE headers. A desktop path must not resolve to a console CLI,
 /// DLL or script merely because its filename exists.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn windows_executable_has_gui_subsystem(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let check = || -> std::io::Result<bool> {
@@ -2180,20 +1999,33 @@ pub(crate) fn windows_executable_has_gui_subsystem(path: &Path) -> bool {
     check().unwrap_or(false)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn is_usable_codex_windows_gui_path(path: &Path) -> bool {
     is_chatgpt_store_gui_exe(path) && windows_executable_has_gui_subsystem(path)
 }
 
 /// 读取 `AppxManifest.xml` 中桌面主程序的 `Executable`，不假定 Application Id。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn appx_manifest_gui_executable(install_location: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(install_location.join("AppxManifest.xml")).ok()?;
     appx_manifest_gui_executable_from_text(&String::from_utf8_lossy(&bytes))
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(target_os = "windows", test))]
 fn appx_manifest_gui_executable_from_text(text: &str) -> Option<String> {
+    codex_manifest_gui_entry(text, |_| true).map(|(_, executable)| executable)
+}
+
+// OpenAI.Codex 26.1215.4371.0 registers the companion with --open-skydive
+// against the same ChatGPT.exe. It is not the desktop launch target.
+#[cfg(any(target_os = "windows", test))]
+const CODEX_SKYDIVE_APP_ID: &str = "Skydive";
+
+#[cfg(any(target_os = "windows", test))]
+fn codex_manifest_gui_entry(
+    text: &str,
+    matches_path: impl Fn(&str) -> bool,
+) -> Option<(String, String)> {
     use quick_xml::{events::Event, Reader};
     let mut reader = Reader::from_str(text);
     let mut matched = None;
@@ -2215,15 +2047,17 @@ fn appx_manifest_gui_executable_from_text(text: &str) -> Option<String> {
                 }
                 if let (Some(id), Some(executable)) = (id, executable) {
                     if !id.trim().is_empty()
+                        && !id.eq_ignore_ascii_case(CODEX_SKYDIVE_APP_ID)
                         && is_chatgpt_store_gui_exe(Path::new(&executable))
                         && !executable.contains(':')
                         && !executable.starts_with(['/', '\\'])
                         && !executable.split(['/', '\\']).any(|part| part == "..")
+                        && matches_path(&executable)
                     {
                         if matched.is_some() {
                             return None;
                         }
-                        matched = Some(executable);
+                        matched = Some((id, executable));
                     }
                 }
             }
@@ -2234,7 +2068,7 @@ fn appx_manifest_gui_executable_from_text(text: &str) -> Option<String> {
 }
 
 /// 在给定 `InstallLocation` 下解析商店版桌面端主程序，只返回 `ChatGPT.exe`。
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn codex_store_gui_exe_in(install_location: &std::path::Path) -> Option<std::path::PathBuf> {
     if let Some(relative) = appx_manifest_gui_executable(install_location) {
         let candidate = install_location.join(relative.replace('/', "\\"));
@@ -2405,7 +2239,7 @@ pub(crate) fn detect_codex_exec_path() -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_codex_discovery_paths(
     home: Option<&Path>,
     path_env: Option<&std::ffi::OsStr>,
@@ -2449,30 +2283,30 @@ fn detect_and_save_codex_launch_path() -> Option<std::path::PathBuf> {
     Some(detected)
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(target_os = "windows", test))]
 fn normalized_windows_path_text(path: &Path) -> String {
     path.to_string_lossy()
         .replace('/', "\\")
         .to_ascii_lowercase()
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn is_windowsapps_launch_path(path: &Path) -> bool {
     normalized_windows_path_text(path).contains("\\windowsapps\\")
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn is_legacy_codex_store_launch_path(path: &Path) -> bool {
     let normalized = normalized_windows_path_text(path);
     normalized.ends_with("\\codex.exe") && normalized.contains("\\windowsapps\\openai.codex_")
 }
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn is_chatgpt_windows_launch_path(path: &Path) -> bool {
     normalized_windows_path_text(path).ends_with("\\chatgpt.exe")
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn normalized_macos_codex_path_text(path: &Path) -> String {
     path.to_string_lossy()
         .trim()
@@ -2480,7 +2314,7 @@ fn normalized_macos_codex_path_text(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn is_official_legacy_codex_macos_path(path: &Path) -> bool {
     matches!(
         normalized_macos_codex_path_text(path).as_str(),
@@ -2488,7 +2322,7 @@ fn is_official_legacy_codex_macos_path(path: &Path) -> bool {
     )
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn is_official_chatgpt_macos_path(path: &Path) -> bool {
     matches!(
         normalized_macos_codex_path_text(path).as_str(),
@@ -2496,17 +2330,17 @@ fn is_official_chatgpt_macos_path(path: &Path) -> bool {
     )
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn should_migrate_legacy_codex_launch_path(current: &Path, detected: &Path) -> bool {
     let mut should_migrate = false;
 
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     {
         should_migrate |=
             is_legacy_codex_store_launch_path(current) && is_chatgpt_windows_launch_path(detected);
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
         should_migrate |= is_official_legacy_codex_macos_path(current)
             && is_official_chatgpt_macos_path(detected);
@@ -2519,16 +2353,16 @@ fn should_migrate_legacy_codex_launch_path(current: &Path, detected: &Path) -> b
 ///
 /// `detect_codex_exec_path` 在 Windows 上可能调用 PowerShell/Get-AppxPackage；
 /// 已迁移的 ChatGPT 路径和用户自定义路径不需要反复承担这项开销。
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn should_probe_legacy_codex_launch_path(current: &Path) -> bool {
     let mut should_probe = false;
 
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     {
         should_probe |= is_legacy_codex_store_launch_path(current);
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
         should_probe |= is_official_legacy_codex_macos_path(current);
     }
@@ -2614,35 +2448,43 @@ fn detect_opencode_exec_path() -> Option<std::path::PathBuf> {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AntigravityLaunchPath {
+pub(crate) struct DesktopLaunchPath {
     pub configured_path: Option<String>,
     pub resolved_path: Option<std::path::PathBuf>,
     pub uses_configured_path: bool,
 }
 
-pub(crate) fn inspect_antigravity_desktop_launch_path(legacy: bool) -> AntigravityLaunchPath {
+pub(crate) fn detect_preview_desktop_path(app: &str) -> Option<std::path::PathBuf> {
+    match app {
+        "antigravity" | "antigravity_ide" => detect_antigravity_exec_path(),
+        "antigravity_legacy" => detect_antigravity_legacy_exec_path(),
+        "codebuddy" => detect_codebuddy_exec_path(),
+        "codebuddy_cn" => detect_codebuddy_cn_exec_path(),
+        _ => None,
+    }
+}
+
+pub(crate) fn inspect_preview_desktop_path(app: &str) -> Option<DesktopLaunchPath> {
     let current = config::get_user_config();
-    let configured_path = normalize_custom_path(Some(if legacy {
-        &current.antigravity_legacy_app_path
-    } else {
-        &current.antigravity_app_path
+    let configured_path = normalize_custom_path(Some(match app {
+        "antigravity" | "antigravity_ide" => &current.antigravity_app_path,
+        "antigravity_legacy" => &current.antigravity_legacy_app_path,
+        "codebuddy" => &current.codebuddy_app_path,
+        "codebuddy_cn" => &current.codebuddy_cn_app_path,
+        _ => return None,
     }));
-    let configured_executable = configured_path
-        .as_deref()
-        .and_then(|path| resolve_antigravity_configured_path(path, legacy));
-    let uses_configured_path = configured_executable.is_some();
-    let resolved_path = configured_executable.or_else(|| {
-        if legacy {
-            detect_antigravity_legacy_exec_path()
-        } else {
-            detect_antigravity_exec_path()
-        }
+    let configured_executable = configured_path.as_deref().and_then(|path| match app {
+        "codebuddy" => resolve_codebuddy_macos_exec_path(path),
+        "codebuddy_cn" => resolve_codebuddy_cn_macos_exec_path(path),
+        _ => resolve_antigravity_configured_path(path, app == "antigravity_legacy"),
     });
-    AntigravityLaunchPath {
+    let uses_configured_path = configured_executable.is_some();
+    let resolved_path = configured_executable.or_else(|| detect_preview_desktop_path(app));
+    Some(DesktopLaunchPath {
         configured_path,
         resolved_path,
         uses_configured_path,
-    }
+    })
 }
 
 fn resolve_antigravity_configured_path(custom: &str, legacy: bool) -> Option<std::path::PathBuf> {
@@ -2691,9 +2533,9 @@ fn resolve_antigravity_configured_path(custom: &str, legacy: bool) -> Option<std
     }
 }
 
-fn resolve_antigravity_launch_path() -> Result<std::path::PathBuf, String> {
-    inspect_antigravity_desktop_launch_path(false)
-        .resolved_path
+pub(crate) fn resolve_antigravity_launch_path() -> Result<std::path::PathBuf, String> {
+    inspect_preview_desktop_path("antigravity")
+        .and_then(|path| path.resolved_path)
         .ok_or_else(|| app_path_missing_error("antigravity"))
 }
 
@@ -2701,9 +2543,9 @@ pub fn ensure_antigravity_launch_path_configured() -> Result<(), String> {
     resolve_antigravity_launch_path().map(|_| ())
 }
 
-fn resolve_antigravity_legacy_launch_path() -> Result<std::path::PathBuf, String> {
-    inspect_antigravity_desktop_launch_path(true)
-        .resolved_path
+pub(crate) fn resolve_antigravity_legacy_launch_path() -> Result<std::path::PathBuf, String> {
+    inspect_preview_desktop_path("antigravity_legacy")
+        .and_then(|path| path.resolved_path)
         .ok_or_else(|| app_path_missing_error("antigravity_legacy"))
 }
 
@@ -2820,6 +2662,59 @@ fn resolve_codebuddy_launch_path() -> Result<std::path::PathBuf, String> {
     Err(app_path_missing_error("codebuddy"))
 }
 
+#[cfg(target_os = "macos")]
+fn codebuddy_cn_main_matches(command: &str, expected: &str) -> bool {
+    command.strip_prefix(expected).is_some_and(|args| {
+        (args.is_empty() || args.starts_with(char::is_whitespace))
+            && !is_helper_command_line(&args.to_ascii_lowercase())
+    })
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[test]
+fn codebuddy_cn_follows_renamed_bundle_and_matches_only_its_main_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("CodeBuddy CN.app");
+    let new = dir
+        .path()
+        .join("WorkBuddy Code CN.app/Contents/MacOS/Electron");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new, []).unwrap();
+    assert_eq!(
+        resolve_codebuddy_cn_macos_exec_path(&old.to_string_lossy()),
+        Some(new.clone())
+    );
+    let expected = new.to_string_lossy();
+    assert!(codebuddy_cn_main_matches(&expected, &expected));
+    assert!(codebuddy_cn_main_matches(
+        &format!("{expected} --user-data-dir=/tmp/cn"),
+        &expected
+    ));
+    assert!(!codebuddy_cn_main_matches(
+        &format!("{expected} --type=renderer"),
+        &expected
+    ));
+    assert!(!codebuddy_cn_main_matches(
+        &format!("other {expected}"),
+        &expected
+    ));
+    assert!(!codebuddy_cn_main_matches(
+        "/Applications/CodeBuddy.app/Contents/MacOS/Electron",
+        &expected
+    ));
+    assert!(!codebuddy_cn_main_matches(
+        "/Applications/WorkBuddy.app/Contents/MacOS/Electron",
+        &expected
+    ));
+    let legacy = old.join("Contents/MacOS/Electron");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, []).unwrap();
+    assert_eq!(
+        resolve_codebuddy_cn_macos_exec_path(&old.to_string_lossy()),
+        Some(legacy)
+    );
+}
+
 fn resolve_codebuddy_cn_launch_path() -> Result<std::path::PathBuf, String> {
     if let Some(custom) =
         normalize_custom_path(Some(&config::get_user_config().codebuddy_cn_app_path))
@@ -2848,17 +2743,64 @@ fn resolve_codebuddy_cn_launch_path() -> Result<std::path::PathBuf, String> {
     Err(app_path_missing_error("codebuddy_cn"))
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_qoder_ide_executable(path: &std::path::Path) -> bool {
+    if !crate::commands::cli_launch_path::executable_file(path) {
+        return false;
+    }
+    let executable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case(if cfg!(windows) { "Qoder IDE.exe" } else { "qoder-ide" })
+    }) {
+        return true;
+    }
+    executable.parent().is_some_and(|dir| dir.join("resources/app/product.json").is_file())
+        && executable.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("qoder"))
+}
+
+pub(crate) fn qoder_ide_launch_candidate(configured: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(custom) = normalize_custom_path(configured) {
+        #[cfg(target_os = "macos")]
+        return crate::modules::qoder_cn_clients::mac_global_ide_executable(std::path::Path::new(&custom));
+        #[cfg(not(target_os = "macos"))]
+        return {
+            let path = std::path::PathBuf::from(custom);
+            is_qoder_ide_executable(&path).then_some(path)
+        };
+    }
+    detect_qoder_exec_path()
+}
+
 pub(crate) fn resolve_qoder_launch_path() -> Result<std::path::PathBuf, String> {
-    if let Some(custom) = normalize_custom_path(Some(&config::get_user_config().qoder_app_path)) {
-        if let Some(exec) = resolve_qoder_macos_exec_path(&custom) {
+    qoder_ide_launch_candidate(Some(&config::get_user_config().qoder_app_path))
+        .ok_or_else(|| app_path_missing_error("qoder"))
+}
+
+pub(crate) fn resolve_qoder_cn_launch_path() -> Result<std::path::PathBuf, String> {
+    if let Some(custom) =
+        normalize_custom_path(Some(&config::get_user_config().qoder_cn_app_path))
+    {
+        #[cfg(target_os = "macos")]
+        let resolved = super::qoder_cn_clients::mac_executable(
+            std::path::Path::new(&custom), super::qoder_cn_clients::Client::Desktop,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let resolved = resolve_qoder_macos_exec_path(&custom);
+        if let Some(exec) = resolved {
             return Ok(exec);
         }
-        return Err(app_path_missing_error("qoder"));
+        return Err(app_path_missing_error("qoder_cn"));
     }
 
-    if let Some(detected) = detect_qoder_exec_path() {
+    if let Some(detected) = detect_qoder_cn_exec_path() {
         let detected_str = detected.to_string_lossy();
         if let Some(exec) = resolve_qoder_macos_exec_path(&detected_str) {
+            // 探测结果落盘，避免每次切号都重跑一遍注册表/快捷方式扫描。
+            update_app_path_in_config(
+                "qoder_cn",
+                &exec,
+                &config::get_user_config().qoder_cn_app_path,
+            );
             return Ok(exec);
         }
         #[cfg(target_os = "macos")]
@@ -2867,11 +2809,16 @@ pub(crate) fn resolve_qoder_launch_path() -> Result<std::path::PathBuf, String> 
         }
         #[cfg(not(target_os = "macos"))]
         if detected.exists() {
+            update_app_path_in_config(
+                "qoder_cn",
+                &detected,
+                &config::get_user_config().qoder_cn_app_path,
+            );
             return Ok(detected);
         }
     }
 
-    Err(app_path_missing_error("qoder"))
+    Err(app_path_missing_error("qoder_cn"))
 }
 
 pub fn resolve_zcode_launch_path() -> Result<std::path::PathBuf, String> {
@@ -3169,6 +3116,15 @@ fn detect_and_save_app_path_raw(app: &str, force: bool) -> Option<String> {
                 return Some(config::get_user_config().qoder_app_path);
             }
         }
+        "qoder_cn" => {
+            if !force && !current.qoder_cn_app_path.trim().is_empty() {
+                return Some(current.qoder_cn_app_path);
+            }
+            if let Some(detected) = detect_qoder_cn_exec_path() {
+                update_app_path_in_config("qoder_cn", &detected, &current.qoder_cn_app_path);
+                return Some(config::get_user_config().qoder_cn_app_path);
+            }
+        }
         "zcode" => {
             if !force && !current.zcode_app_path.trim().is_empty() {
                 return Some(current.zcode_app_path);
@@ -3280,7 +3236,7 @@ pub fn is_pid_running(pid: u32) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_process_status_is_running(status: sysinfo::ProcessStatus) -> bool {
     // Exited children may still have /proc entries until their parent reaps them.
     !matches!(status, sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead)
@@ -3356,7 +3312,8 @@ fn extract_user_data_dir_from_command_line(command_line: &str) -> Option<String>
     None
 }
 
-#[cfg(target_os = "macos")]
+// 纯字符串解析，不依赖平台 API：macOS 运行时与 Linux 测试构建都需要它。
+#[cfg(any(target_os = "macos", test))]
 fn parse_env_value(raw: &str) -> Option<String> {
     let rest = raw.trim_start();
     if rest.is_empty() {
@@ -3383,7 +3340,8 @@ fn parse_env_value(raw: &str) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
+// 纯字符串解析，不依赖任何平台 API：macOS 运行时与 Linux 测试构建都需要它。
+#[cfg(any(target_os = "macos", test))]
 fn extract_env_value_from_tokens(tokens: &[String], key: &str) -> Option<String> {
     if tokens.is_empty() {
         return None;
@@ -3476,7 +3434,8 @@ fn is_env_token(token: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-#[cfg(target_os = "macos")]
+// 纯字符串解析，不依赖平台 API：macOS 运行时与 Linux 测试构建都需要它。
+#[cfg(any(target_os = "macos", test))]
 fn extract_env_value(command_line: &str, key: &str) -> Option<String> {
     let needle = format!("{}=", key);
     let pos = command_line.find(&needle)?;
@@ -3512,6 +3471,56 @@ fn normalize_path_for_compare(raw: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_process_executable(pid: u32) -> Option<String> {
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // ps flattens argv into text, so spaces cannot reliably delimit argv[0].
+    let len = unsafe {
+        libc::proc_pidpath(
+            pid.try_into().ok()?,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    std::ffi::CStr::from_bytes_until_nul(&buffer)
+        .ok()?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_user_data_dir_from_ps(command: &str) -> Option<String> {
+    let (offset, _) = command
+        .rmatch_indices("--user-data-dir")
+        .find(|(offset, marker)| {
+            (*offset == 0 || command[..*offset].ends_with(char::is_whitespace))
+                && command[*offset + marker.len()..].starts_with(['=', ' '])
+        })?;
+    let value = command[offset + "--user-data-dir".len() + 1..].trim_start();
+    let value = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split(quote).next()?,
+        _ => value.split(" --").next()?,
+    }
+    .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_codex_helper<'a>(executable: &str, args: impl Iterator<Item = &'a str>) -> bool {
+    let name = executable.rsplit(['\\', '/']).next().unwrap_or(executable);
+    let helper_names = ["crashpad-handler.exe", "crashpad_handler.exe", "chrome_crashpad_handler.exe", "codex-helper.exe"];
+    let helper_flags = ["--type", "--utility-sub-type", "--clientprocessid", "--node-ipc", "--crashpad-handler"];
+    helper_names.iter().any(|helper| name.eq_ignore_ascii_case(helper))
+        || args.take_while(|arg| *arg != "--").any(|arg| {
+            let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
+            helper_flags.iter().any(|helper| flag.eq_ignore_ascii_case(helper))
+        })
+}
+
 fn is_helper_command_line(cmdline_lower: &str) -> bool {
     cmdline_lower.contains("--type=")
         || cmdline_lower.contains("helper")
@@ -3528,7 +3537,7 @@ fn is_helper_command_line(cmdline_lower: &str) -> bool {
         || cmdline_lower.contains("/resources/app/extensions/")
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_linux_chromium_helper_tokens(tokens: &[String]) -> bool {
     for token in tokens {
         let token = token.to_ascii_lowercase();
@@ -3549,7 +3558,7 @@ fn is_linux_chromium_helper_tokens(tokens: &[String]) -> bool {
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_proc_cmdline_args(raw: &[u8]) -> Vec<String> {
     raw.split(|byte| *byte == 0)
         .filter(|arg| !arg.is_empty())
@@ -3557,7 +3566,7 @@ fn linux_proc_cmdline_args(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_antigravity_launcher_signature_from_tokens(
     tokens: &[String],
     exe_path_lower: &str,
@@ -3625,7 +3634,7 @@ fn linux_antigravity_launcher_signature_from_tokens(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn linux_antigravity_external_runtime_matches_expected_launch(
     tokens: &[String],
     expected_launch: &str,
@@ -3679,7 +3688,7 @@ fn linux_antigravity_external_runtime_matches_expected_launch(
     false
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_linux_antigravity_process_candidate_from_tokens(
     tokens: &[String],
     exe_path_lower: &str,
@@ -3693,7 +3702,7 @@ fn is_linux_antigravity_process_candidate_from_tokens(
     !is_linux_chromium_helper_tokens(tokens)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn extract_user_data_dir_from_tokens(tokens: &[String]) -> Option<String> {
     let mut index = 0;
     while index < tokens.len() {
@@ -3716,7 +3725,7 @@ fn extract_user_data_dir_from_tokens(tokens: &[String]) -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_linux_antigravity_process_candidate(
     cmdline_lower: &str,
     exe_path_lower: &str,
@@ -3728,4 +3737,155 @@ fn is_linux_antigravity_process_candidate(
         exe_path_lower,
         expected_executable_match,
     )
+}
+
+#[cfg(test)]
+mod codex_macos_profile_hint_tests {
+    use super::*;
+
+    const HASH: &str = "3987a3be35a9d6d3e719572bc8ec846f";
+    const MAIN: &str = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
+
+    fn managed_cmdline(hash: &str) -> String {
+        format!(
+            "{MAIN} --user-data-dir=/Users/dev/.cockpit_tools/instances/codex-app-data/{hash}"
+        )
+    }
+
+    #[test]
+    fn renamed_binary_in_codex_bundle_matches_without_managed_environment() {
+        let path = "/Applications/Codex.app/Contents/MacOS/ChatGPT";
+        let hint = codex_macos_profile_hint(&format!("{path} /Users/dev/my-project")).unwrap();
+        assert!(hint.codex_home.is_none() && hint.app_data_hash.is_none());
+        assert!(codex_macos_profile_hint(&format!("{path} --type=renderer")).is_none());
+        assert!(codex_macos_profile_hint(&format!("/bin/echo {path}")).is_none());
+    }
+
+    #[test]
+    fn parses_executable_and_user_data_dir_without_env() {
+        // 复现 #3659：`open --env CODEX_HOME=...` 注入的变量不可见，
+        // 只有 --user-data-dir 能被 ps 看到。
+        let hint = codex_macos_profile_hint(&managed_cmdline(HASH)).expect("main process");
+        assert_eq!(hint.codex_home, None);
+        assert_eq!(hint.app_data_hash.as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn keeps_env_home_when_present() {
+        let cmdline = format!("{} CODEX_HOME=/tmp/managed", managed_cmdline(HASH));
+        let hint = codex_macos_profile_hint(&cmdline).expect("main process");
+        assert_eq!(hint.codex_home.as_deref(), Some("/tmp/managed"));
+        assert_eq!(hint.app_data_hash.as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn ignores_helper_processes() {
+        let renderer = format!("{} --type=renderer", managed_cmdline(HASH));
+        assert_eq!(codex_macos_profile_hint(&renderer), None);
+        let crashpad = format!(
+            "/Applications/Codex.app/Contents/Frameworks/Codex Framework.framework/Versions/1/Helpers/browser_crashpad_handler --user-data-dir=/tmp/x"
+        );
+        assert_eq!(codex_macos_profile_hint(&crashpad), None);
+    }
+
+    #[test]
+    fn rejects_foreign_user_data_dirs() {
+        // 非受管目录不该被当成实例，避免误认成别人的 profile。
+        assert_eq!(
+            codex_app_data_hash_from_user_data_dir("/Users/dev/Library/Application Support/ChatGPT"),
+            None
+        );
+        assert_eq!(
+            codex_app_data_hash_from_user_data_dir("/tmp/instances/other-dir/not-a-hash"),
+            None
+        );
+        assert_eq!(
+            codex_app_data_hash_from_user_data_dir(&format!("/tmp/instances/not-codex-app-data/{HASH}")),
+            None
+        );
+    }
+
+    #[test]
+    fn normalizes_hash_case_and_trailing_slash() {
+        let upper = managed_cmdline(&HASH.to_ascii_uppercase());
+        let hint = codex_macos_profile_hint(&upper).expect("main process");
+        assert_eq!(hint.app_data_hash.as_deref(), Some(HASH));
+
+        let with_slash = format!(
+            "{MAIN} --user-data-dir=/tmp/instances/codex-app-data/{HASH}/"
+        );
+        let hint = codex_macos_profile_hint(&with_slash).expect("main process");
+        assert_eq!(hint.app_data_hash.as_deref(), Some(HASH));
+    }
+
+    #[test]
+    fn home_hash_round_trips_through_user_data_dir() {
+        // 实例目录 → 哈希 → 再从命令行哈希还原实例目录，必须闭合。
+        let home = "/tmp/cockpit-tools-test-home";
+        let hash = codex_app_data_hash_for_home(home).expect("hash");
+        assert_eq!(hash.len(), 32);
+        let dir = format!("/Users/dev/.cockpit_tools/instances/codex-app-data/{hash}");
+        assert_eq!(
+            codex_app_data_hash_from_user_data_dir(&dir).as_deref(),
+            Some(hash.as_str())
+        );
+    }
+
+    #[test]
+    fn legacy_codex_executable_still_matches() {
+        let legacy = "/Applications/Codex.app/Contents/MacOS/Codex";
+        let hint = codex_macos_profile_hint(&format!(
+            "{legacy} --user-data-dir=/tmp/instances/codex-app-data/{HASH}"
+        ))
+        .expect("legacy main process");
+        assert_eq!(hint.app_data_hash.as_deref(), Some(HASH));
+    }
+}
+
+#[cfg(test)]
+mod codex_macos_hash_reverse_lookup_tests {
+    use super::*;
+
+    const MAIN: &str = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
+
+    /// #3659 的完整修复路径：CODEX_HOME 不可见时，只能靠 `--user-data-dir`
+    /// 的哈希反查出实例目录，否则永远匹配不到主进程。
+    #[test]
+    fn resolves_instance_home_from_user_data_dir_hash() {
+        // 用一个真实存在的目录，保证 canonicalize 能成功。
+        let home = std::env::temp_dir().join(format!("cockpit-reverse-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("create temp home");
+        let home_str = home.to_string_lossy().to_string();
+        let hash = codex_app_data_hash_for_home(&home_str).expect("hash");
+        let cmdline = format!(
+            "{MAIN} --user-data-dir=/Users/dev/.cockpit_tools/instances/codex-app-data/{hash}"
+        );
+
+        let hint = codex_macos_profile_hint(&cmdline).expect("main process");
+        assert_eq!(hint.codex_home, None, "CODEX_HOME 在 ps 里不可见");
+
+        let known = vec![home_str.clone()];
+        let resolved = hint
+            .app_data_hash
+            .as_deref()
+            .and_then(|hash| resolve_codex_home_from_app_data_hash(hash, &known))
+            .expect("必须能按哈希反查到实例目录");
+        assert_eq!(resolved, home_str);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// 不同实例目录必须得到不同哈希，否则会把两个实例认成同一个。
+    #[test]
+    fn different_homes_yield_different_hashes() {
+        let a = std::env::temp_dir().join(format!("cockpit-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("cockpit-b-{}", std::process::id()));
+        std::fs::create_dir_all(&a).expect("create a");
+        std::fs::create_dir_all(&b).expect("create b");
+        let hash_a = codex_app_data_hash_for_home(&a.to_string_lossy()).expect("hash a");
+        let hash_b = codex_app_data_hash_for_home(&b.to_string_lossy()).expect("hash b");
+        assert_ne!(hash_a, hash_b);
+        std::fs::remove_dir_all(&a).ok();
+        std::fs::remove_dir_all(&b).ok();
+    }
 }

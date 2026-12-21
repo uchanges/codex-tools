@@ -1,9 +1,46 @@
-import { Account, QuotaData } from '../types/account';
+import getAntigravityTierBadge, { type AntigravitySubscriptionTier, type AntigravityTierBadge } from './antigravityTier.mjs';
+import type { TFunction } from 'i18next';
+import { Account, AgyCliDiagnostic, QuotaData } from '../types/account';
 import {
   AUTH_RECOMMENDED_LABELS,
   getAntigravityDisplayModelsFromQuota,
   getAntigravityModelDisplayName,
 } from './antigravityModels';
+
+export function getAntigravityQuotaRefreshError(account: Account) {
+  const error = account.quota_error;
+  const check = account.agy_quota_check;
+  if (!error?.message || check?.fallback_succeeded) return undefined;
+
+  // Older versions could save a missing CLI as the account's quota error.
+  if (!check && (
+    error.reason === 'ANTIGRAVITY_QUOTA_CLI_REQUIRED' ||
+    error.reason === 'ANTIGRAVITY_QUOTA_CLI_OUTDATED'
+  )) return undefined;
+
+  if (!check?.error && account.quota?.models?.length && (
+    error.reason === 'SUBSCRIPTION_REQUIRED' || error.message.includes('valid license')
+  )) return undefined;
+
+  return error;
+}
+
+export function isAgyUserinfoConnectionClosed(account: Account): boolean {
+  const error = account.agy_quota_check?.error;
+  return error?.reason === 'ANTIGRAVITY_QUOTA_CLI_USERINFO_CONNECTION_CLOSED' ||
+    (error?.reason === 'ANTIGRAVITY_QUOTA_CLI_FAILED' &&
+      /https:\/\/www\.googleapis\.com\/oauth2\/v2\/userinfo"?: EOF\s*$/im.test(error.detail ?? ''));
+}
+
+export function formatAgyCliDiagnostic(cli: AgyCliDiagnostic, t: TFunction, configuredPath = false): string {
+  const unknown = t('common.unknown');
+  return [
+    t('accounts.agyQuota.diagnosticVersion', { value: cli.version ?? unknown }),
+    t(configuredPath ? 'accounts.agyQuota.diagnosticConfiguredPath' : 'accounts.agyQuota.diagnosticPath',
+      { value: cli.path ?? unknown }),
+    t('accounts.agyQuota.diagnosticProxy', { value: t(`accounts.agyQuota.proxySource.${cli.proxy_source}`) }),
+  ].join('\n');
+}
 
 export const DISPLAY_MODEL_ORDER = [
   ...AUTH_RECOMMENDED_LABELS.map((label) => ({ ids: [label], label })),
@@ -30,34 +67,10 @@ export function matchModelName(modelName: string, target: string): boolean {
   return left === right || left.startsWith(`${right}-`) || right.startsWith(`${left}-`);
 }
 
-export function getSubscriptionTier(quota?: QuotaData): string {
-  const rawTier = quota?.subscription_tier?.trim();
-  if (!rawTier) return 'UNKNOWN';
+export { getAntigravityTierBadge, type AntigravitySubscriptionTier, type AntigravityTierBadge };
 
-  const tier = rawTier.toLowerCase();
-  // 映射等级名称
-  if (tier.includes('ultra')) return 'ULTRA';
-  if (tier.includes('pro')) return 'PRO';
-  return 'FREE';
-}
-
-export function getSubscriptionTierDisplay(quota?: QuotaData): string {
-  const rawTier = quota?.subscription_tier?.trim();
-  if (rawTier) return rawTier;
-  return getSubscriptionTier(quota);
-}
-
-export function getAntigravityTierBadge(quota?: QuotaData): {
-  tier: string;
-  label: string;
-  className: string;
-} {
-  const tier = getSubscriptionTier(quota);
-  return {
-    tier,
-    label: tier,
-    className: tier.toLowerCase(),
-  };
+export function getSubscriptionTier(quota?: Pick<QuotaData, 'subscription_tier'>): AntigravitySubscriptionTier {
+  return getAntigravityTierBadge(quota).tier;
 }
 
 /**
@@ -84,13 +97,12 @@ export function getQuotaClass(percentage: number): string {
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
-export function formatResetTime(resetTime: string, t: Translate): string {
+export function formatResetTime(resetTime: string, t: Translate, nowMs: number = Date.now()): string {
   if (!resetTime) return '';
   try {
     const reset = new Date(resetTime);
     if (Number.isNaN(reset.getTime())) return '';
-    const now = new Date();
-    const diffMs = reset.getTime() - now.getTime();
+    const diffMs = reset.getTime() - nowMs;
     if (diffMs <= 0) return t('common.shared.quota.resetDone');
 
     const totalMinutes = Math.floor(diffMs / (1000 * 60));
@@ -124,9 +136,9 @@ export function formatResetTimeAbsolute(resetTime: string): string {
   return `${month}/${day} ${hours}:${minutes}`;
 }
 
-export function formatResetTimeDisplay(resetTime: string, t: Translate): string {
+export function formatResetTimeDisplay(resetTime: string, t: Translate, nowMs: number = Date.now()): string {
   const resetDone = t('common.shared.quota.resetDone');
-  const relative = formatResetTime(resetTime, t);
+  const relative = formatResetTime(resetTime, t, nowMs);
   const absolute = formatResetTimeAbsolute(resetTime);
   if (!relative && !absolute) return '';
   if (relative === resetDone) return relative;

@@ -20,17 +20,19 @@ pub(crate) fn native_api_running() -> bool {
     NATIVE_API_RUNNING.load(Ordering::Acquire) || NATIVE_PROFILE_RUNNING.load(Ordering::Acquire) > 0
 }
 
+fn native_listener_timeouts(timeouts: &CodexLocalAccessTimeouts) -> (Duration, Duration, Duration) {
+    (
+        Duration::from_millis(timeouts.legacy_request_read_timeout_ms.clamp(1000, LOCAL_ACCESS_TIMEOUT_MAX_MS)),
+        Duration::from_millis(timeouts.legacy_request_read_timeout_ms.clamp(1000, 120_000)),
+        Duration::from_millis(timeouts.legacy_stream_idle_timeout_ms.clamp(1000, 1_800_000)),
+    )
+}
+
 async fn ensure_native_gateway_locked(
     collection: &CodexLocalAccessCollection,
 ) -> Result<(), String> {
     let bind_host = bind_host_for_collection(collection);
-    let fingerprint = format!(
-        "native:{}:{}:{}:{}",
-        bind_host,
-        collection.port,
-        collection.timeouts.legacy_request_read_timeout_ms,
-        collection.timeouts.legacy_stream_idle_timeout_ms
-    );
+    let fingerprint = format!("native:{}:{}", bind_host, collection.port);
     {
         let runtime = gateway_runtime().lock().await;
         if runtime.native_handle.as_ref().is_some_and(|handle| {
@@ -71,27 +73,13 @@ async fn ensure_native_gateway_locked(
         .parse()
         .map_err(|_| "NATIVE_API_INVALID_ADDRESS".to_string())?;
     let path = native_global_identity_path()?;
+    let (body, request_timeout, idle_timeout) = native_listener_timeouts(&collection.timeouts);
     let options = native_api::Options {
         shared_continuation_references: true,
         session_identity_mapping_enabled: collection.session_identity_mapping_enabled,
-        request_body_timeout: Some(Duration::from_millis(
-            collection
-                .timeouts
-                .legacy_request_read_timeout_ms
-                .clamp(1000, LOCAL_ACCESS_TIMEOUT_MAX_MS),
-        )),
-        request_timeout: Duration::from_millis(
-            collection
-                .timeouts
-                .legacy_request_read_timeout_ms
-                .clamp(1000, 120_000),
-        ),
-        idle_timeout: Duration::from_millis(
-            collection
-                .timeouts
-                .legacy_stream_idle_timeout_ms
-                .clamp(1000, 1_800_000),
-        ),
+        request_body_timeout: Some(body),
+        request_timeout,
+        idle_timeout,
         ..Default::default()
     };
     let host = Arc::new(NativeHostBridge::default());
@@ -101,6 +89,10 @@ async fn ensure_native_gateway_locked(
     let mut runtime = gateway_runtime().lock().await;
     runtime.actual_port = Some(handle.addr.port());
     runtime.actual_bind_host = Some(bind_host.to_string());
+    if let Some(latest) = runtime.collection.as_ref() {
+        let (body, request, idle) = native_listener_timeouts(&latest.timeouts);
+        handle.set_timeouts(body, request, idle);
+    }
     runtime.native_handle = Some(handle);
     runtime.native_health_source = Some(Arc::downgrade(&host));
     runtime.sidecar_config_fingerprint = Some(fingerprint);
@@ -127,6 +119,14 @@ fn native_patch_mode(current: &str, mode: CodexLocalAccessGatewayMode) -> Result
     if mode != CodexLocalAccessGatewayMode::Native && native_json_has_chatgpt_plan_reference(&value)
     {
         return Err("CHATGPT_PLAN_NATIVE_REQUIRED".into());
+    }
+    if mode != CodexLocalAccessGatewayMode::Native
+        && value.get("apiKeys").and_then(Value::as_array).is_some_and(|keys| {
+            keys.iter().any(|key| key.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                && key.get("workbuddyDelegate").is_some_and(|value| !value.is_null()))
+        })
+    {
+        return Err("WORKBUDDY_DELEGATE_NATIVE_REQUIRED".into());
     }
     value["gatewayMode"] = serde_json::to_value(mode).map_err(|error| error.to_string())?;
     value["nativeGatewayDefaultMigrated"] = json!(true);
@@ -180,6 +180,11 @@ fn native_validate_chatgpt_plan_mode(
     mode: CodexLocalAccessGatewayMode,
 ) -> Result<(), String> {
     if mode != CodexLocalAccessGatewayMode::Native
+        && collection.api_keys.iter().any(|key| key.enabled && key.workbuddy_delegate.is_some())
+    {
+        return Err("WORKBUDDY_DELEGATE_NATIVE_REQUIRED".into());
+    }
+    if mode != CodexLocalAccessGatewayMode::Native
         && (!collection.official_account_bindings.is_empty()
             || effective_sidecar_account_ids(collection)
                 .iter()
@@ -197,28 +202,22 @@ struct NativeHostBridge {
     collection_override: Option<CodexLocalAccessCollection>,
     profile_dir: Option<PathBuf>,
     account_overrides: HashMap<String, CodexAccount>,
-    bindings: TokioMutex<HashMap<String, (String, i64)>>,
+    bindings: TokioMutex<NativeSoftBindings>,
+    binding_instance: OnceLock<uuid::Uuid>,
     session_affinity_enabled: AtomicBool,
     binding_epoch: AtomicU64,
-    binding_cache_epoch: AtomicU64,
-    binding_lru: Mutex<std::collections::BTreeMap<(i64, String), ()>>,
+    acp_selection: Mutex<()>,
     routing_cursors: Mutex<HashMap<String, (String, u64)>>,
     selection_gates: Mutex<HashMap<String, std::sync::Weak<TokioMutex<()>>>>,
     gates: Mutex<HashMap<String, Arc<Semaphore>>>,
     account_waiters: AtomicU64,
     cooldowns: Mutex<HashMap<NativeCooldownKey, NativeCooldown>>,
+    audio_hints: Mutex<NativeAudioHints>,
     cooling_disabled: AtomicBool,
     clients: Mutex<NativeHttpClientCache>,
     tls_roots: Arc<TokioMutex<Option<(Instant, Arc<rustls::RootCertStore>)>>>,
     system_proxy_cache: TokioMutex<Option<(Instant, Option<String>)>>,
-    #[cfg(test)]
-    routing_sequence: AtomicU64,
-    #[cfg(test)]
-    identity_fixture: Arc<NativeIdentityFixture>,
 }
-
-#[cfg(test)]
-include!("codex_local_access_native_identity_fixture.rs");
 
 include!("codex_local_access_native_cooldown.rs");
 include!("codex_local_access_native_health.rs");
@@ -307,6 +306,7 @@ fn native_recorded_failure_cools_account(report: &native_contract::RequestReport
                 | "upstream_websocket_lost"
                 | "incomplete_upstream_stream"
                 | "upstream_connect_timeout"
+                | "network_recovery_exhausted"
                 | "upstream_idle_timeout"
                 | "upstream_total_timeout"
                 | "upstream_timeout"
@@ -349,28 +349,17 @@ fn native_report_model_unavailable(report: &native_contract::RequestReport) -> b
 
 impl NativeHostBridge {
     fn record_failure_cooldown(&self, report: &native_contract::RequestReport) {
-        if report.official_registration_id.is_some() {
-            return;
-        }
-        if self.cooling_disabled.load(Ordering::Acquire) {
-            return;
-        }
         if report.success {
             if let Ok(mut states) = self.cooldowns.lock() {
-                states.remove(&native_upstream_failure_key(&report.account_id));
-                let credential = native_cooldown_key(&report.account_id, "", true);
-                if !states
-                    .get(&credential)
-                    .is_some_and(|state| state.quota && state.until > Instant::now())
-                {
-                    states.remove(&native_cooldown_key(
-                        &report.account_id,
-                        &report.upstream_model,
-                        false,
-                    ));
-                    states.remove(&credential);
-                }
+                states.retain(|key, state| key.account != report.account_id || state.quota);
             }
+            return;
+        }
+        if report.official_registration_id.is_some()
+            && !report
+                .account_id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+        {
             return;
         }
         if !native_recorded_failure_cools_account(report) {
@@ -416,7 +405,9 @@ impl NativeHostBridge {
                 native_report_credential_scope(report),
                 Instant::now(),
                 !report.diagnostics.as_ref().and_then(|context| context.attempts.last())
-                    .is_some_and(|attempt| attempt.failure_cooldown_recorded),
+                    .is_some_and(|attempt| {
+                        attempt.account_id == report.account_id && attempt.failure_cooldown_recorded
+                    }),
             );
         }
     }
@@ -432,10 +423,11 @@ impl NativeHostBridge {
     async fn collection(
         &self,
     ) -> Result<CodexLocalAccessCollection, native_contract::ServiceError> {
-        match &self.collection_override {
-            Some(collection) => Ok(collection.clone()),
-            None => native_collection().await,
-        }
+        let collection = match &self.collection_override {
+            Some(collection) => collection.clone(),
+            None => native_collection().await?,
+        };
+        Ok(collection)
     }
 }
 
@@ -692,10 +684,12 @@ fn native_device_restriction_applies(account: &CodexAccount) -> bool {
 
 fn native_eligible(account: &CodexAccount) -> bool {
     !account.is_web_session_auth()
-        && !account.requires_reauth
-        && !codex_account::account_has_remote_api_auth_rejection(account)
+        && codex_account::api_account_auth_allows_routing(account)
         && (account.upstream_grok_account_id.is_none()
             || codex_account::is_grok_upstream_provider(account))
+        && !(codex_account::is_workbuddy_upstream_provider(account)
+            && account.workbuddy_model_catalog_scope.is_some()
+            && account.api_model_catalog.is_empty())
         && native_wire_api(account).is_ok()
 }
 
@@ -737,6 +731,7 @@ async fn native_load_accounts(
         let _permit = permit;
         codex_account::load_accounts_for_routing(&ids)
             .map(|mut account| {
+                crate::modules::codex_provider_tool_search::warm(&account);
                 if let Some(remote) = crate::modules::codex_remote_service::for_account(&account) {
                     for model in remote.image_models {
                         if !account.api_model_catalog.contains(&model) { account.api_model_catalog.push(model); }
@@ -777,14 +772,97 @@ fn native_quota(account: &CodexAccount) -> i32 {
 
 include!("codex_local_access_native_scheduler.rs");
 
+fn native_thread_choice_removed(
+    collection: &CodexLocalAccessCollection,
+    caller: &native_contract::Caller,
+    account: &str,
+) -> Result<bool, native_contract::ServiceError> {
+    let key = native_caller_key(collection, caller)?;
+    if caller.id == NATIVE_INTERNAL_CALLER || key.is_some_and(|k|
+        k.provider_gateway.is_some() || k.workbuddy_delegate.is_some() || k.model_routing.is_some()
+    ) {
+        return Ok(false);
+    }
+    let members = key.filter(|k| !api_key_inherits_account_pool(k))
+        .map_or(&collection.account_ids, |k| &k.account_ids);
+    Ok(!members.iter().any(|id| id == account))
+}
+
 impl native_contract::Host for NativeHostBridge {
+    fn thread_choice_removed<'a>(
+        &'a self, caller: &'a native_contract::Caller, account: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, native_contract::ServiceError>> {
+        Box::pin(async move {
+            if self.profile_dir.is_some() {
+                return Ok(false);
+            }
+            if let Some(collection) = &self.collection_override {
+                return native_thread_choice_removed(collection, caller, account);
+            }
+            let runtime = gateway_runtime().lock().await;
+            let collection = runtime.collection.as_ref()
+                .ok_or_else(|| native_error(503, "service_unavailable", "API service is not configured"))?;
+            native_thread_choice_removed(collection, caller, account)
+        })
+    }
+
+    fn switch_notice<'a>(&'a self, caller: &'a native_contract::Caller, from: &'a str, to: &'a str,
+        model: &'a str, reason: String) -> futures_util::future::BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            // Dedicated instance gateways have their own bindings and keep
+            // their existing platform-only notices.
+            if self.profile_dir.is_some() { return Some(reason); }
+            let collection = self.collection().await.ok()?;
+            let key = native_caller_key(&collection, caller).ok()?;
+            switch_notices::render(&collection, key, from, to, model, reason).await
+        })
+    }
+    fn permits_acp_profile(&self, home: &Path) -> bool {
+        match self.profile_dir.as_deref() {
+            Some(profile) => profile == home,
+            None => self.collection_override.is_none(),
+        }
+    }
+
     fn observe_official_failure<'a>(
         &'a self,
         route: &'a native_contract::Route,
         model: &'a str,
         failure: &'a native_contract::OfficialFallbackFailure,
     ) -> futures_util::future::BoxFuture<'a, ()> {
-        Box::pin(native_observe_official_rejection(route, model, failure))
+        Box::pin(async move {
+            if route
+                .account_id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+            {
+                if failure.trigger_stage == "upstream" {
+                    if failure.status == 429
+                        && matches!(
+                            failure.code.as_str(),
+                            "subscription_sharing_usage_limit_exceeded"
+                                | "usage_limit_reached"
+                                | "insufficient_quota"
+                                | "quota_exceeded"
+                        )
+                    {
+                        self.route_quota_exhausted(route, failure.status, failure.retry_after)
+                            .await;
+                    } else {
+                        self.route_failed_with_context(
+                            &route.account_id,
+                            model,
+                            failure.status,
+                            failure.retry_after,
+                            matches!(failure.status, 401 | 403),
+                            failure.message.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            native_observe_official_rejection(route, model, failure).await;
+        })
     }
     fn fallback_to_local<'a>(
         &'a self,
@@ -901,7 +979,7 @@ impl native_contract::Host for NativeHostBridge {
             let caller = collection
                 .api_keys
                 .iter()
-                .find(|key| native_key_matches(&key.key, bearer))
+                .find(|key| key.enabled && native_key_matches(&key.key, bearer))
                 .map(|key| native_contract::Caller {
                     id: key.id.clone(),
                     label: key.label.clone(),
@@ -1032,7 +1110,11 @@ impl native_contract::Host for NativeHostBridge {
         message: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, ()> {
         Box::pin(async move {
-            if route.official_registration_id.is_some() {
+            if route.official_registration_id.is_some()
+                && !route
+                    .account_id
+                    .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+            {
                 native_observe_official_failure(route, model, status, message, retry_after).await;
                 return;
             }
@@ -1131,17 +1213,20 @@ impl native_contract::Host for NativeHostBridge {
         Box::pin(async {
             let collection = self.collection().await?;
             let limits = &collection.timeouts;
+            let open_timeout = Duration::from_millis(
+                limits.sidecar_stream_open_timeout_ms.max(1000),
+            );
             Ok(native_contract::ExecutionPolicy {
                 // Rebuilding is native protocol behavior, not a persisted user setting.
                 account_switch_rebuild: true,
-                open_timeout: Duration::from_millis(
-                    limits.sidecar_stream_open_timeout_ms.max(1000),
-                ),
+                open_timeout,
                 idle_timeout: Duration::from_millis(
                     limits.sidecar_stream_idle_timeout_ms.max(1000),
                 ),
                 // Go ordinary requests have no total deadline, including active streams.
                 total_timeout: Duration::ZERO,
+                network_recovery_timeout: Duration::from_secs(120).max(open_timeout),
+                network_recovery_max_failures: 12,
                 image_open_timeout: Duration::from_millis(
                     limits.sidecar_image_stream_open_timeout_ms.max(1000),
                 ),
@@ -1151,7 +1236,7 @@ impl native_contract::Host for NativeHostBridge {
                 stream_open_max_attempts: limits.sidecar_stream_open_max_attempts.clamp(1, 3),
                 credential_retries: collection.max_retry_credentials,
                 retry_max_delay: Duration::from_millis(collection.max_retry_interval_ms),
-                continuous_overload_retry: self.collection_override.is_none() && collection.continuous_overload_retry,
+                continuous_overload_retry: false,
                 send_retries: limits.upstream_send_retry_attempts,
                 send_retry_max_delay: Duration::from_millis(
                     limits.upstream_send_retry_max_delay_ms,
@@ -1184,6 +1269,21 @@ impl native_contract::Host for NativeHostBridge {
         })
     }
 
+    fn route_audio_candidate<'a>(
+        &'a self, caller: &'a native_contract::Caller, request: native_contract::RouteRequest,
+    ) -> futures_util::future::BoxFuture<'a, Result<(native_contract::Route, Option<native_contract::RouteCommit<'a>>), native_contract::ServiceError>> {
+        Box::pin(async move {
+            let (route, commit) = native_select_candidate(self, caller, request, false).await?;
+            Ok((route, Some(commit)))
+        })
+    }
+
+    fn note_astra_audio_rejection(&self, caller: &native_contract::Caller, route: &native_contract::Route) {
+        if let Ok(mut hints) = self.audio_hints.lock() {
+            hints.note(&caller.id, &route.account_id, Instant::now());
+        }
+    }
+
     fn capability_fallback_decision<'a>(
         &'a self,
         caller: &'a native_contract::Caller,
@@ -1204,6 +1304,38 @@ impl native_contract::Host for NativeHostBridge {
         request: native_contract::RouteRequest,
     ) -> futures_util::future::BoxFuture<'a, Result<native_contract::Route, native_contract::ServiceError>> {
         Box::pin(native_select_route_with_owner_wait(self, caller, request, true))
+    }
+
+    fn workbuddy_delegate_route<'a>(
+        &'a self,
+        caller: &'a native_contract::Caller,
+        public_model: &'a str,
+        member: Option<&'a str>,
+        member_required: bool,
+        effort: Option<&'a str>,
+        excluded_members: &'a [String],
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<native_contract::WorkbuddyDelegateSelection>, native_contract::ServiceError>> {
+        Box::pin(async move {
+            let collection = self.collection().await?;
+            let key = native_caller_key(&collection, caller)?;
+            if let Some(key) = key {
+                if let Some(config) = &key.workbuddy_delegate {
+                    if excluded_members.contains(&config.provider_account_id) {
+                        return Ok(None);
+                    }
+                    let mut selection = native_workbuddy_delegate_selection(&collection, key, config, public_model, effort).await?;
+                    selection.image_generation = self.profile_dir.is_some() && !collection.image_generation_account_ids.is_empty()
+                        && collection.image_generation_mode == CodexLocalAccessImageGenerationMode::Enabled;
+                    return Ok(Some(selection));
+                }
+            }
+            let mut selected = native_acp_pool_selection(self, caller, &collection, key, public_model, member, member_required, effort, excluded_members).await.transpose()?;
+            if let Some(route) = &mut selected {
+                route.image_generation = !collection.image_generation_account_ids.is_empty()
+                    && collection.image_generation_mode == CodexLocalAccessImageGenerationMode::Enabled;
+            }
+            Ok(selected)
+        })
     }
 
     fn route<'a>(
@@ -1260,7 +1392,22 @@ impl native_contract::Host for NativeHostBridge {
         &'a self,
         caller: &'a native_contract::Caller,
     ) -> futures_util::future::BoxFuture<'a, Result<Value, native_contract::ServiceError>> {
-        Box::pin(native_models(self, caller))
+        Box::pin(async move {
+            let collection = self.collection().await?;
+            let key = native_caller_key(&collection, caller)?;
+            if let Some((key, config)) = key.and_then(|key| key.workbuddy_delegate.as_ref().map(|config| (key, config))) {
+                if key.acp_desktop_catalog.is_some() {
+                    acp_windows::warm().await;
+                    let models = acp_desktop_visible_models(&collection, key, config)?;
+                    return Ok(acp_desktop_api_catalog(config, &models));
+                }
+                workbuddy_delegate_validate_key_scope(&collection, key, config, &config.public_model)?;
+                return Ok(workbuddy_delegate_catalog(config));
+            }
+            native_model_catalog_snapshot(self, caller, &collection, key)
+                .await
+                .map(|(catalog, _)| catalog)
+        })
     }
 
     fn token_count_model<'a>(
@@ -1339,18 +1486,25 @@ impl native_contract::Host for NativeHostBridge {
         Box::pin(async move {
             let collection = self.collection().await?;
             let key = native_caller_key(&collection, caller)?;
-            if route
-                .authorization_scope_fingerprint
-                .as_deref()
-                .is_some_and(|scope| {
-                    native_official_scope_fingerprint(&collection, caller) != scope
-                })
+            // WorkBuddy stores its tenant scope on the same route field but
+            // validates it independently in the ACP adapter before sending.
+            if (route.chatgpt_plan || route.official_fallback_registration_id.is_some())
+                && route
+                    .authorization_scope_fingerprint
+                    .as_deref()
+                    .is_some_and(|scope| {
+                        native_official_scope_fingerprint(&collection, caller) != scope
+                    })
             {
+                // Nothing reached upstream and the rejected route names its
+                // account: carry that identity for attribution and for the
+                // re-route helpers instead of a bare opaque 409.
                 return Err(native_error(
                     409,
                     "official_fallback_authorization_changed",
                     "API key or model authorization changed before sending",
-                ));
+                )
+                .with_local_rejected_account(route.account_id.clone()));
             }
             let account = self.load_route_account(route).await?.ok_or_else(|| {
                 native_error(
@@ -1402,14 +1556,19 @@ impl native_contract::Host for NativeHostBridge {
                 "other" => CodexLocalAccessRequestKind::Other,
                 _ => CodexLocalAccessRequestKind::Text,
             };
+            let timestamp = context.started_at_ms;
+            let request_id = context.request_id.clone();
+            let client_instance_id = context.client_instance_id.clone().unwrap_or_default();
+            let rejection_diagnostics = Some(Box::new(native_rejection_diagnostic(context)));
             let event = CodexLocalAccessUsageEvent {
                 local_rejection: true,
+                rejection_diagnostics,
                 connection_source: Some(classify_native_request_peer(peer).await),
-                timestamp: context.started_at_ms,
-                request_id: context.request_id,
+                timestamp,
+                request_id,
                 api_key_id: report.caller.id,
                 api_key_label: report.caller.label,
-                client_instance_id: context.client_instance_id.unwrap_or_default(),
+                client_instance_id,
                 requested_model: report.requested_model,
                 request_kind,
                 http_status: Some(report.status),
@@ -1568,10 +1727,19 @@ impl native_contract::Host for NativeHostBridge {
                     })
                     .unwrap_or(CodexLocalAccessRequestKind::Text),
             };
+            if let Some(measured) = report.usage.as_ref().filter(|_| report.success) {
+                acp_windows::observe(&report.account_id, &report.upstream_model, measured);
+            }
             let usage = report.usage.as_ref().filter(|usage| {
-                ["input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens"].iter()
+                usage["acp"].is_object() || ["input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens"].iter()
                     .any(|field| usage.get(*field).is_some_and(|value| !value.is_null()))
             }).map(native_usage_capture);
+            // A delegated prompt may span several HTTP/WS requests. The last
+            // request's diagnostics measure only the final handoff.
+            let output_generation_ms = crate::modules::codex_request_summary::paired_generation_ms(
+                Some(&report.account_id), diagnostics.and_then(|d| d.output_generation_ms),
+                usage.as_ref().and_then(|u| u.token_breakdown.as_ref()?.acp.as_ref()?.generation_ms),
+            );
             let connection_source = match report.peer_ip {
                 Some(peer) => Some(classify_native_request_peer(peer).await),
                 None => None,
@@ -1600,12 +1768,12 @@ impl native_contract::Host for NativeHostBridge {
                     request_id: diagnostics.map(|d| d.request_id.as_str()),
                     client_instance_id: diagnostics.and_then(|d| d.client_instance_id.as_deref()),
                     first_response_ms: diagnostics.and_then(|d| d.first_response_ms),
-                    output_generation_ms: diagnostics.and_then(|d| d.output_generation_ms),
+                    output_generation_ms,
                     input_text_characters: report.input_text_characters,
-                    service_tier: report
-                        .response_service_tier
-                        .as_deref()
-                        .or(report.requested_service_tier.as_deref()),
+                    service_tier: effective_billing_service_tier(
+                        report.requested_service_tier.as_deref(),
+                        report.response_service_tier.as_deref(),
+                    ),
                     requested_service_tier: report.requested_service_tier.as_deref(),
                     response_service_tier: report.response_service_tier.as_deref(),
                     reasoning_effort: report.reasoning_effort.as_deref(),
@@ -1625,6 +1793,67 @@ impl native_contract::Host for NativeHostBridge {
     }
 }
 
+fn native_oauth_refresh_error(reason: &str) -> native_contract::ServiceError {
+    if codex_account::api_refresh_requires_reauth(reason) {
+        native_error(
+            401,
+            "reauthorization_required",
+            "Unable to refresh account credentials; check account authorization",
+        )
+    } else {
+        native_error(
+            503,
+            "credential_refresh_failed",
+            "Unable to refresh account credentials",
+        )
+    }
+}
+
+// Network renewals must not consume the workers that read other accounts.
+// An observed generation and a forced 401 refresh have different semantics.
+static NATIVE_RENEWAL_IO: std::sync::LazyLock<Semaphore> =
+    std::sync::LazyLock::new(|| Semaphore::new(4));
+
+type NativeRenewalResult = Result<CodexAccount, native_contract::ServiceError>;
+
+fn native_join_renewal(
+    key: (String, u64, bool),
+    refresh: impl FnOnce() -> Result<CodexAccount, String> + Send + 'static,
+) -> watch::Receiver<Option<NativeRenewalResult>> {
+    type Pending = std::sync::Weak<watch::Sender<Option<NativeRenewalResult>>>;
+    static ACTIVE: OnceLock<Mutex<HashMap<(String, u64, bool), Pending>>> = OnceLock::new();
+    let mut active = ACTIVE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sender) = active.get(&key).and_then(Pending::upgrade) {
+        return sender.subscribe();
+    }
+    active.retain(|_, sender| sender.strong_count() > 0);
+    let (sender, receiver) = watch::channel(None);
+    let sender = Arc::new(sender);
+    active.insert(key, Arc::downgrade(&sender));
+    tokio::spawn(async move {
+        // Cancel unstarted work when the last caller leaves. Once a refresh has
+        // started it owns the slot through the final credential write, even if
+        // its caller timed out. New waiters can still join the same operation.
+        let permit = tokio::select! {
+            _ = sender.closed() => return,
+            permit = NATIVE_RENEWAL_IO.acquire() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return,
+            },
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            refresh()
+        }).await;
+        let result = match result {
+            Ok(result) => result.map_err(|reason| native_oauth_refresh_error(&reason)),
+            Err(_) => Err(native_error(500, "credential_refresh_failed", "Credential worker failed")),
+        };
+        let _ = sender.send(Some(result));
+    });
+    receiver
+}
+
 async fn native_prepare_account(
     account: CodexAccount,
     force: bool,
@@ -1637,105 +1866,27 @@ async fn native_prepare_account(
     {
         return Ok(account);
     }
-    let permit = NATIVE_ACCOUNT_IO
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            native_error(
-                503,
-                "service_unavailable",
-                "Credential worker is unavailable",
-            )
-        })?;
     let runtime = tokio::runtime::Handle::current();
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let key = (account.id.clone(), account.token_generation, force);
+    let mut result = native_join_renewal(key, move || {
         runtime.block_on(async move {
             if force {
                 codex_account::force_refresh_managed_account_after_observed(
-                    &account.id,
-                    account.token_generation,
-                    "native-api",
-                )
-                .await
+                    &account.id, account.token_generation, "native-api",
+                ).await
             } else {
                 codex_account::prepare_account_for_quota_query(&account.id).await
             }
         })
     });
-    timeout(Duration::from_secs(60), task)
+    let value = timeout(Duration::from_secs(60), result.wait_for(Option::is_some))
         .await
-        .map_err(|_| {
-            native_error(
-                504,
-                "credential_refresh_timeout",
-                "Credential refresh timed out",
-            )
-        })?
-        .map_err(|_| native_error(500, "credential_refresh_failed", "Credential worker failed"))?
-        .map_err(|_| {
-            native_error(
-                401,
-                "reauthorization_required",
-                "Unable to refresh account credentials; check account authorization",
-            )
-        })
+        .map_err(|_| native_error(504, "credential_refresh_timeout", "Credential refresh timed out"))?
+        .map_err(|_| native_error(500, "credential_refresh_failed", "Credential worker failed"))?;
+    value.as_ref().expect("renewal result is present").clone()
 }
 
 include!("codex_local_access_native_parity.rs");
-
-#[cfg(test)]
-#[path = "codex_local_access_native_official_fallback_tests.rs"]
-mod native_official_fallback_tests;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_acceptance.rs"]
-mod native_live_acceptance;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_protocol.rs"]
-mod native_live_protocol;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_pool.rs"]
-mod native_live_pool;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_images.rs"]
-mod native_live_images;
-
-#[cfg(test)]
-mod native_host_tests {
-    use super::*;
-    include!("codex_local_access_tests_native.rs");
-    include!("codex_local_access_tests_quota_protection.rs");
-    include!("codex_local_access_native_identity_fixture_tests.rs");
-    include!("codex_local_access_native_paused_member_tests.rs");
-    include!("codex_local_access_tests_native_cooldown.rs");
-    include!("codex_local_access_tests_native_health.rs");
-    include!("codex_local_access_tests_native_cooling_continuation.rs");
-    include!("codex_local_access_tests_native_quota_continuation.rs");
-    include!("codex_local_access_tests_native_quota_http.rs");
-    include!("codex_local_access_tests_native_pool_timing.rs");
-    include!("codex_local_access_tests_native_reserve.rs");
-    include!("codex_local_access_tests_native_automatic.rs");
-    include!("codex_local_access_tests_native_parity22.rs");
-    #[test]
-    fn bearer_keys_are_exact_and_nonempty() {
-        assert!(native_key_matches("secret", "secret"));
-        assert!(!native_key_matches("", ""));
-        assert!(!native_key_matches("secret", "secret-more"));
-        assert!(!native_key_matches("secret", "secreu"));
-    }
-    #[test]
-    fn model_scopes_match_without_regex_or_substring_expansion() {
-        assert!(native_pattern_matches("gpt-*", "gpt-6"));
-        assert!(native_pattern_matches("gpt-*-codex", "gpt-6-codex"));
-        assert!(!native_pattern_matches("gpt-*", "evil/gpt-6"));
-        assert!(!native_pattern_matches("gpt-6", "gpt-6-mini"));
-    }
-}
 
 fn native_bound_quota_reserve_allows(
     collection: &CodexLocalAccessCollection,

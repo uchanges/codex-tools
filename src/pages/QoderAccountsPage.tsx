@@ -1,3 +1,11 @@
+import { guideAdded, guideUsed } from '../components/account-guide/model';
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
+import { AccountCard } from '../components/platform/AccountAppearance';
+import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
+import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
+import { ProviderAccountProxyButton } from '../components/codex/ProviderAccountProxyButton';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
+import { containsWithScrollbar } from '../utils/scrollbarContainment';
 import { useDurableUiBooleanSetting } from '../hooks/useDurableUiSetting';
 import { useAccountsOverviewFilterState } from '../hooks/useAccountsOverviewFilterState';
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -5,6 +13,7 @@ import {
   ArrowDown,
   ArrowDownWideNarrow,
   ArrowUp,
+  CalendarCheck,
   ChevronDown,
   CircleAlert,
   Copy,
@@ -29,8 +38,8 @@ import {
 } from 'lucide-react';
 import { AccountLastUsed } from '../components/AccountLastUsed';
 import { confirm as confirmDialog } from '@tauri-apps/plugin-dialog';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
+import i18n from '../i18n';
 import { TagEditModal } from '../components/TagEditModal';
 import { ExportJsonModal } from '../components/ExportJsonModal';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
@@ -38,8 +47,11 @@ import { MfaQuickCodeSelect } from '../components/MfaQuickCodeSelect';
 import { PaginationControls } from '../components/PaginationControls';
 import { AccountSelectionToolbar } from '../components/AccountSelectionToolbar';
 import { usePlatformAccountGroups } from '../hooks/usePlatformAccountGroups';
+import { QoderCheckinModal } from '../components/QoderCheckinModal';
+import { QoderClientLaunchDialog, type QoderCnLaunchOptions } from '../components/QoderCnLaunchDialog';
 import { QuickSettingsPopover } from '../components/QuickSettingsPopover';
 import { MultiSelectFilterDropdown, type MultiSelectFilterOption } from '../components/MultiSelectFilterDropdown';
+import { SingleSelectDropdown } from '../components/SingleSelectDropdown';
 import { SingleSelectFilterDropdown } from '../components/SingleSelectFilterDropdown';
 import { useEscClose } from '../hooks/useEscClose';
 import { useEnterConfirm } from '../hooks/useEnterConfirm';
@@ -50,12 +62,23 @@ import {
 import { QoderInstancesContent } from './QoderInstancesPage';
 import { useQoderAccountStore } from '../stores/useQoderAccountStore';
 import * as qoderService from '../services/qoderService';
-import { formatQoderError } from '../utils/qoderErrors';
+import * as qoderCnService from '../services/qoderCnService';
+import { useQoderCnAccountStore } from '../stores/useQoderCnAccountStore';
+import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
+import {
+  defaultQoderClient,
+  getQoderRegion,
+  isQoderClientAvailable,
+  qoderRegionLabel,
+  type QoderRegion,
+  type QoderClient,
+} from '../utils/qoderRegion';
+import { formatQoderError, isQoderInitializationRequired } from '../utils/qoderErrors';
+import { getQoderPlanPresentation } from '../presentation/providerPlanBadge';
 import {
   QoderAccount,
   getQoderAccountDisplayEmail,
   getQoderPlanBadge,
-  resolveQoderPlanBadgeClass,
   getQoderSubscriptionInfo,
   getQoderUsage,
   hasQoderQuotaData,
@@ -119,8 +142,6 @@ type QoderQuotaDisplayItem = {
 };
 
 type QoderQuotaDisplay = {
-  planTag: string;
-  planClass: string;
   items: QoderQuotaDisplayItem[];
   resetText: string | null;
 };
@@ -156,7 +177,7 @@ function formatDateTime(value: number): string {
   // 绕开 WebView 默认/ICU 时区库回退 UTC 的问题（#时区）。
   const offsetMin = getLocalOffsetMinutes();
   const date = new Date(value * 1000 + offsetMin * 60000);
-  return date.toLocaleString(undefined, {
+  return date.toLocaleString(i18n.language, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -167,7 +188,7 @@ function formatDateTime(value: number): string {
 }
 
 function formatDisplayDate(value: number): string {
-  return new Date(value).toLocaleDateString(undefined, {
+  return new Date(value).toLocaleDateString(i18n.language, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -221,18 +242,29 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutCode: str
   });
 }
 
-export function QoderAccountsPage() {
+export function QoderAccountsPage({ region = 'global' }: { region?: QoderRegion }) {
   const { t } = useTranslation();
-  const store = useQoderAccountStore();
+  const globalStore = useQoderAccountStore();
+  const cnStore = useQoderCnAccountStore();
+  const store = region === 'cn' ? cnStore : globalStore;
+  // store 是 hook 返回值（state），拿不到 getState；异步回调里读最新状态必须用 store API 本身。
+  const storeApi = region === 'cn' ? useQoderCnAccountStore : useQoderAccountStore;
+  const service = region === 'cn' ? qoderCnService : qoderService;
+  const platformId = region === 'cn' ? 'qoder_cn' : 'qoder';
+  const persistenceScope = region === 'cn' ? normalizeAccountsOverviewScope('qoder_cn') : QODER_FILTER_PERSISTENCE_SCOPE;
+  const isWindows = usePlatformRuntimeSupport('windows-only');
+  const isMac = usePlatformRuntimeSupport('macos-only');
+  const [importClient, setImportClient] = useState<QoderClient>(() => defaultQoderClient(region, isWindows, isMac));
+  const [switchAccount, setSwitchAccount] = useState<QoderAccount | null>(null);
   const initialFilterPersistenceEnabled =
-    readAccountsOverviewFilterPersistenceEnabled(QODER_FILTER_PERSISTENCE_SCOPE);
+    readAccountsOverviewFilterPersistenceEnabled(persistenceScope);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
-  const [viewMode, setViewMode] = useAccountsOverviewFilterState<ViewMode>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_VIEW_MODE, () =>
+  const [viewMode, setViewMode] = useAccountsOverviewFilterState<ViewMode>(persistenceScope, QODER_FILTER_FIELD_VIEW_MODE, () =>
     initialFilterPersistenceEnabled
       ? normalizeQoderViewMode(
           readAccountsOverviewFilterField<unknown>(
-            QODER_FILTER_PERSISTENCE_SCOPE,
+            persistenceScope,
             QODER_FILTER_FIELD_VIEW_MODE,
             'grid',
           ),
@@ -240,30 +272,30 @@ export function QoderAccountsPage() {
       : 'grid',
   );
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterTypes, setFilterTypes] = useAccountsOverviewFilterState<string[]>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_FILTER_TYPES, () =>
+  const [filterTypes, setFilterTypes] = useAccountsOverviewFilterState<string[]>(persistenceScope, QODER_FILTER_FIELD_FILTER_TYPES, () =>
     initialFilterPersistenceEnabled
       ? readAccountsOverviewFilterStringArray(
-          QODER_FILTER_PERSISTENCE_SCOPE,
+          persistenceScope,
           QODER_FILTER_FIELD_FILTER_TYPES,
         )
       : [],
   );
-  const [sortBy, setSortBy] = useAccountsOverviewFilterState<SortBy>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_SORT_BY, () =>
+  const [sortBy, setSortBy] = useAccountsOverviewFilterState<SortBy>(persistenceScope, QODER_FILTER_FIELD_SORT_BY, () =>
     initialFilterPersistenceEnabled
       ? normalizeQoderSortBy(
           readAccountsOverviewFilterField<unknown>(
-            QODER_FILTER_PERSISTENCE_SCOPE,
+            persistenceScope,
             QODER_FILTER_FIELD_SORT_BY,
             'created_at',
           ),
         )
       : 'created_at',
   );
-  const [sortDirection, setSortDirection] = useAccountsOverviewFilterState<SortDirection>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_SORT_DIRECTION, () =>
+  const [sortDirection, setSortDirection] = useAccountsOverviewFilterState<SortDirection>(persistenceScope, QODER_FILTER_FIELD_SORT_DIRECTION, () =>
     initialFilterPersistenceEnabled
       ? normalizeQoderSortDirection(
           readAccountsOverviewFilterField<unknown>(
-            QODER_FILTER_PERSISTENCE_SCOPE,
+            persistenceScope,
             QODER_FILTER_FIELD_SORT_DIRECTION,
             'desc',
           ),
@@ -271,13 +303,14 @@ export function QoderAccountsPage() {
       : 'desc',
   );
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const grouping = usePlatformAccountGroups('qoder', () => setSelected(new Set()));
+  const grouping = usePlatformAccountGroups(platformId, () => setSelected(new Set()));
   const [showAddModal, setShowAddModal] = useState(false);
   const [addTab, setAddTab] = useState<'oauth' | 'token' | 'import'>('import');
 
   useEscClose(showAddModal, () => setShowAddModal(false));
   const [addStatus, setAddStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [addMessage, setAddMessage] = useState<string | null>(null);
+  const [importNeedsOpen, setImportNeedsOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
   const [oauthLoginId, setOauthLoginId] = useState<string | null>(null);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
@@ -288,6 +321,7 @@ export function QoderAccountsPage() {
   const oauthSessionRef = useRef<string | null>(null);
   const oauthCompletingLoginIdRef = useRef<string | null>(null);
   const oauthAttemptSeqRef = useRef(0);
+  const oauthUrlCopiedTimerRef = useRef<number | null>(null);
   const handlePrepareOauthRef = useRef<(() => Promise<void>) | undefined>(undefined);
   const [message, setMessage] = useState<{ text: string; tone?: 'error' } | null>(null);
   const [refreshing, setRefreshing] = useState<string | null>(null);
@@ -295,11 +329,12 @@ export function QoderAccountsPage() {
   const [injecting, setInjecting] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [showTagModal, setShowTagModal] = useState<string | null>(null);
+  const [showCheckinModal, setShowCheckinModal] = useState(false);
   const [showTagFilter, setShowTagFilter] = useState(false);
-  const [tagFilter, setTagFilter] = useAccountsOverviewFilterState<string[]>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_TAG_FILTER, () =>
+  const [tagFilter, setTagFilter] = useAccountsOverviewFilterState<string[]>(persistenceScope, QODER_FILTER_FIELD_TAG_FILTER, () =>
     initialFilterPersistenceEnabled
       ? readAccountsOverviewFilterStringArray(
-          QODER_FILTER_PERSISTENCE_SCOPE,
+          persistenceScope,
           QODER_FILTER_FIELD_TAG_FILTER,
         )
       : [],
@@ -312,11 +347,11 @@ export function QoderAccountsPage() {
   } = useModalErrorState();
   const [deletingTag, setDeletingTag] = useState(false);
   const tagFilterRef = useRef<HTMLDivElement | null>(null);
-  const [groupByTag, setGroupByTag] = useAccountsOverviewFilterState<boolean>(QODER_FILTER_PERSISTENCE_SCOPE, QODER_FILTER_FIELD_GROUP_BY_TAG, () =>
+  const [groupByTag, setGroupByTag] = useAccountsOverviewFilterState<boolean>(persistenceScope, QODER_FILTER_FIELD_GROUP_BY_TAG, () =>
     initialFilterPersistenceEnabled
       ? Boolean(
           readAccountsOverviewFilterField<unknown>(
-            QODER_FILTER_PERSISTENCE_SCOPE,
+            persistenceScope,
             QODER_FILTER_FIELD_GROUP_BY_TAG,
             false,
           ),
@@ -367,8 +402,8 @@ export function QoderAccountsPage() {
   const fetchAccounts = store.fetchAccounts;
 
   const exportModal = useExportJsonModal({
-    exportFilePrefix: 'qoder_accounts',
-    exportJsonByIds: qoderService.exportQoderAccounts,
+    exportFilePrefix: region === 'cn' ? 'qoder_cn_accounts' : 'qoder_accounts',
+    exportJsonByIds: service.exportQoderAccounts,
     onError: (error) =>
       setMessage({
         tone: 'error',
@@ -397,19 +432,28 @@ export function QoderAccountsPage() {
     setOauthUrlCopied(false);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (oauthUrlCopiedTimerRef.current !== null) {
+        window.clearTimeout(oauthUrlCopiedTimerRef.current);
+        oauthUrlCopiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const openAddModal = useCallback((tab: 'oauth' | 'token' | 'import' = 'oauth') => {
     setAddTab(tab);
     setShowAddModal(true);
   }, []);
 
   const consumeExternalProviderImport = useCallback(() => {
-    const request = consumeQueuedExternalProviderImportForPlatform('qoder');
+    const request = consumeQueuedExternalProviderImportForPlatform(platformId);
     if (!request) return;
     openAddModal('token');
     setTokenInput(request.token);
     setAddStatus('idle');
     setAddMessage(null);
-  }, [openAddModal]);
+  }, [openAddModal, platformId]);
 
   useEffect(() => {
     const handleExternalImportEvent = () => {
@@ -438,8 +482,9 @@ export function QoderAccountsPage() {
     };
   }, [syncPrivacyMode]);
 
+  const [guideLoaded, setGuideLoaded] = useState(false);
   useEffect(() => {
-    void fetchAccounts();
+    void fetchAccounts().then(() => setGuideLoaded(true));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -451,10 +496,11 @@ export function QoderAccountsPage() {
       const loginId = oauthSessionRef.current ?? oauthLoginId ?? undefined;
       if (loginId) {
         logQoderOauthUi('session:cancel-on-modal-close', { loginId });
-        void qoderService.qoderOauthLoginCancel(loginId).catch(() => {});
+        void service.qoderOauthLoginCancel(loginId).catch(() => {});
       }
       setAddStatus('idle');
       setAddMessage(null);
+      setImportNeedsOpen(false);
       setAddTab('import');
       setTokenInput('');
       resetOauthState();
@@ -467,7 +513,7 @@ export function QoderAccountsPage() {
     const loginId = oauthSessionRef.current ?? oauthLoginId ?? undefined;
     if (loginId) {
       logQoderOauthUi('session:cancel-on-tab-change', { loginId, addTab });
-      void qoderService.qoderOauthLoginCancel(loginId).catch(() => {});
+      void service.qoderOauthLoginCancel(loginId).catch(() => {});
     }
     resetOauthState();
   }, [addTab, oauthLoginId, resetOauthState, showAddModal]);
@@ -478,7 +524,7 @@ export function QoderAccountsPage() {
       const loginId = oauthSessionRef.current ?? undefined;
       if (loginId) {
         logQoderOauthUi('session:cancel-on-unmount', { loginId });
-        void qoderService.qoderOauthLoginCancel(loginId).catch(() => {});
+        void service.qoderOauthLoginCancel(loginId).catch(() => {});
       }
       oauthSessionRef.current = null;
       oauthCompletingLoginIdRef.current = null;
@@ -491,7 +537,7 @@ export function QoderAccountsPage() {
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
-      if (tagFilterRef.current?.contains(target)) return;
+      if (containsWithScrollbar(tagFilterRef.current, target)) return;
       setShowTagFilter(false);
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -590,8 +636,16 @@ export function QoderAccountsPage() {
     [currentAccountId, sortBy, sortDirection],
   );
 
+  // A store should only hold its own realm's sessions, but a legacy import can
+  // leave the other one behind: filter once, so the refresh count and the list
+  // that renders can never disagree.
+  const regionAccounts = useMemo(
+    () => accounts.filter((account) => getQoderRegion(account) === region).sort(compareAccountsBySort),
+    [accounts, region, compareAccountsBySort],
+  );
+
   const filteredAccounts = useMemo(() => {
-    let result = [...accounts];
+    let result = regionAccounts;
 
     const query = searchQuery.trim().toLowerCase();
     if (query) {
@@ -622,9 +676,8 @@ export function QoderAccountsPage() {
       result = grouping.filterAccountsByGroup(result);
     }
 
-    result.sort(compareAccountsBySort);
     return result;
-  }, [accounts, compareAccountsBySort, filterTypes, grouping, isAbnormalAccount, searchQuery, tagFilter]);
+  }, [regionAccounts, filterTypes, grouping, isAbnormalAccount, searchQuery, tagFilter]);
 
   const groupedAccounts = useMemo(() => {
     if (!groupByTag) return [] as Array<[string, QoderAccount[]]>;
@@ -657,7 +710,7 @@ export function QoderAccountsPage() {
   const filteredIds = useMemo(() => filteredAccounts.map((item) => item.id), [filteredAccounts]);
   const pagination = usePagination({
     items: filteredAccounts,
-    storageKey: buildPaginationPageSizeStorageKey('Qoder'),
+    storageKey: buildPaginationPageSizeStorageKey(region === 'cn' ? 'Qoder CN' : 'Qoder'),
   });
   const paginatedAccounts = pagination.pageItems;
   const paginatedIds = useMemo(() => paginatedAccounts.map((item) => item.id), [paginatedAccounts]);
@@ -712,21 +765,21 @@ export function QoderAccountsPage() {
       } catch (error) {
         setMessage({
           tone: 'error',
-          text: t('accounts.refreshFailed', '刷新失败：{{error}}', { error: formatQoderError(error) }),
+          text: t('accounts.refreshFailed', '刷新失败：{{error}}', { error: formatQoderError(error, region) }),
         });
       } finally {
         setRefreshing(null);
       }
     },
-    [refreshing, store, t],
+    [refreshing, region, store, t],
   );
 
   const handleRefreshAll = useCallback(async () => {
     if (refreshingAll) return;
     setRefreshingAll(true);
     try {
-      const total = accounts.length;
-      const count = await qoderService.refreshAllQoderTokens();
+      const total = regionAccounts.length;
+      const count = await service.refreshAllQoderTokens();
       await store.fetchAccounts();
       setMessage(count === total
         ? { text: t('accounts.refreshAllSuccess', '已刷新全部账号') }
@@ -734,34 +787,44 @@ export function QoderAccountsPage() {
     } catch (error) {
       setMessage({
         tone: 'error',
-        text: t('accounts.refreshAllFailed', '批量刷新失败：{{error}}', { error: formatQoderError(error) }),
+        text: t('accounts.refreshAllFailed', '批量刷新失败：{{error}}', { error: formatQoderError(error, region) }),
       });
     } finally {
       setRefreshingAll(false);
     }
-  }, [accounts.length, refreshingAll, store, t]);
+  }, [regionAccounts.length, refreshingAll, region, service, store, t]);
 
-  const handleSwitch = useCallback(
-    async (accountId: string) => {
-      if (injecting === accountId) return;
-      setInjecting(accountId);
-      try {
-        await store.switchAccount(accountId);
-        setMessage({ text: t('accounts.switchSuccess', '切换成功') });
-      } catch (error) {
-        if (String(error).startsWith('QODER_SWITCH_LAUNCH_FAILED:')) {
-          await store.fetchAccounts();
-        }
-        setMessage({
-          tone: 'error',
-          text: t('accounts.switchFailed', '切换失败：{{error}}', { error: formatQoderError(error) }),
-        });
-      } finally {
-        setInjecting(null);
+  const handleSwitch = useCallback((accountId: string) => {
+    setSwitchAccount(accounts.find((account) => account.id === accountId) ?? null);
+  }, [accounts]);
+
+  async function submitSwitch(client: QoderClient, options: QoderCnLaunchOptions) {
+    if (!switchAccount) return;
+    const id = switchAccount.id;
+    setInjecting(id);
+    try {
+      if (region === 'cn') {
+        await qoderCnService.injectQoderNative(id, client, options);
+        void cnStore.fetchAccounts();
+      } else {
+        await qoderService.injectQoderNative(id, client, options);
+        void globalStore.fetchAccounts();
       }
-    },
-    [injecting, store, t],
-  );
+      guideUsed(platformId, id);
+      setMessage({
+        text: options.launch
+          ? t('accounts.switchSuccess', '切换成功')
+          : t('qoder.clientTarget.switchSuccess', '账号已切换，请重新打开对应客户端。'),
+      });
+    } catch (error) {
+      if (String(error).startsWith('QODER_CN_RELAUNCH_FAILED:') || String(error).startsWith('QODER_DESKTOP_RELAUNCH_FAILED:') || String(error).startsWith('QODER_SWITCH_LAUNCH_FAILED:')) {
+        void store.fetchAccounts();
+      }
+      throw error;
+    } finally {
+      setInjecting(null);
+    }
+  }
 
   const handleDeleteAccounts = useCallback(
     async (ids: string[]) => {
@@ -878,18 +941,47 @@ export function QoderAccountsPage() {
     if (addStatus === 'loading') return;
     setAddStatus('loading');
     setAddMessage(null);
+    setImportNeedsOpen(false);
     try {
-      await qoderService.importQoderFromLocal();
+      let imported: QoderAccount[];
+      if (importClient === 'ide') {
+        if (region === 'cn') throw new Error(t('qoder.cn.nativeOnly', '国内账号请选择桌面端或 CLI。'));
+        imported = await service.importQoderFromLocal();
+      } else {
+        imported = await service.importQoderNative(region, importClient);
+      }
       await store.fetchAccounts();
       await new Promise((resolve) => setTimeout(resolve, 180));
       await store.fetchAccounts();
+      guideAdded(platformId, imported, true);
       setAddStatus('success');
-      setAddMessage(t('qoder.import.localSuccess', '已从本机 Qoder 导入账号。'));
+      setAddMessage(
+        region === 'cn'
+          ? t('qoder.cn.importLocalSuccess', '已从本机 Qoder CN 导入账号。')
+          : t('qoder.import.localSuccess', '已从本机 Qoder 导入账号。'),
+      );
+    } catch (error) {
+      const needsInitialization = isQoderInitializationRequired(error);
+      setImportNeedsOpen(needsInitialization);
+      setAddStatus('error');
+      if (!needsInitialization) {
+        setAddMessage(t('qoder.import.localFailed', '本机导入失败：{{error}}', { error: formatQoderError(error, region) }));
+      }
+    }
+  }, [addStatus, store, service, t, region, importClient]);
+
+  async function openImportClient() {
+    if (addStatus === 'loading') return;
+    setAddStatus('loading');
+    setAddMessage(null);
+    try {
+      await qoderService.openQoderClient(region, importClient);
+      setAddStatus('idle');
     } catch (error) {
       setAddStatus('error');
-      setAddMessage(t('qoder.import.localFailed', '本机导入失败：{{error}}', { error: formatQoderError(error) }));
+      setAddMessage(t('messages.actionFailed', { action: t('common.open'), error: formatQoderError(error, region) }));
     }
-  }, [addStatus, store, t]);
+  }
 
   const handleImportJsonFile = useCallback(
     async (file: File) => {
@@ -898,8 +990,9 @@ export function QoderAccountsPage() {
       setAddMessage(null);
       try {
         const content = await file.text();
-        await store.importFromJson(content);
+        const imported = await service.importQoderFromJson(content, region);
         await store.fetchAccounts();
+        guideAdded(platformId, imported, true);
         setAddStatus('success');
         setAddMessage(t('accounts.importJsonSuccess', 'JSON 导入成功'));
       } catch (error) {
@@ -907,7 +1000,7 @@ export function QoderAccountsPage() {
         setAddMessage(t('accounts.importJsonFailed', 'JSON 导入失败：{{error}}', { error: String(error) }));
       }
     },
-    [addStatus, store, t],
+    [addStatus, store, t, region],
   );
 
   const handleTokenImport = useCallback(async () => {
@@ -921,8 +1014,9 @@ export function QoderAccountsPage() {
     setAddStatus('loading');
     setAddMessage(null);
     try {
-      const imported = await store.importFromJson(payload);
+      const imported = await service.importQoderFromJson(payload, region);
       await store.fetchAccounts();
+      guideAdded(platformId, imported, true);
       setAddStatus('success');
       setAddMessage(
         t('common.shared.token.importSuccessMsg', '成功导入 {{count}} 个账号', {
@@ -937,7 +1031,7 @@ export function QoderAccountsPage() {
         }),
       );
     }
-  }, [addStatus, store, t, tokenInput]);
+  }, [addStatus, store, t, tokenInput, region]);
 
   const handlePrepareOauth = useCallback(async () => {
     if (oauthPreparing || oauthCompleting) return;
@@ -951,7 +1045,7 @@ export function QoderAccountsPage() {
     const previousLoginId = oauthSessionRef.current ?? oauthLoginId ?? undefined;
     if (previousLoginId) {
       logQoderOauthUi('prepare:cancel-previous', { loginId: previousLoginId });
-      await qoderService.qoderOauthLoginCancel(previousLoginId).catch(() => {});
+      await service.qoderOauthLoginCancel(previousLoginId).catch(() => {});
     }
 
     oauthSessionRef.current = null;
@@ -969,7 +1063,7 @@ export function QoderAccountsPage() {
         if (oauthCompletingLoginIdRef.current === loginId) return;
         oauthCompletingLoginIdRef.current = loginId;
         setOauthCompleting(true);
-        void qoderService
+        void service
           .qoderOauthLoginComplete(loginId)
           .then(async (completedAccount) => {
             logQoderOauthUi('complete:resolved', { loginId });
@@ -982,7 +1076,7 @@ export function QoderAccountsPage() {
             let listError: string | null = null;
             for (let attempt = 0; attempt < 3; attempt += 1) {
               await store.fetchAccounts();
-              const state = useQoderAccountStore.getState();
+              const state = storeApi.getState();
               listError = state.error;
               accountVisible = state.accounts.some(
                 (account) =>
@@ -1006,6 +1100,7 @@ export function QoderAccountsPage() {
               return;
             }
 
+            guideAdded(platformId, completedAccount);
             setAddStatus('success');
             setAddMessage(t('common.shared.oauth.success', '授权成功'));
             setOauthError(null);
@@ -1035,12 +1130,12 @@ export function QoderAccountsPage() {
       try {
         logQoderOauthUi('prepare:invoke-start', { timeoutMs: QODER_OAUTH_START_TIMEOUT_MS });
         response = await withTimeout(
-          qoderService.qoderOauthLoginStart(),
+          service.qoderOauthLoginStart(region),
           QODER_OAUTH_START_TIMEOUT_MS,
           QODER_OAUTH_START_TIMEOUT_ERROR,
         );
         if (attemptSeq !== oauthAttemptSeqRef.current) {
-          void qoderService.qoderOauthLoginCancel(response.loginId).catch(() => {});
+          void service.qoderOauthLoginCancel(response.loginId).catch(() => {});
           logQoderOauthUi('prepare:start-stale-after-start', {
             loginId: response.loginId,
             attemptSeq,
@@ -1070,7 +1165,7 @@ export function QoderAccountsPage() {
         for (let attempt = 1; attempt <= QODER_OAUTH_PEEK_RETRY_MAX; attempt += 1) {
           if (attemptSeq !== oauthAttemptSeqRef.current) return;
           const pending = await withTimeout(
-            qoderService.qoderOauthLoginPeek(),
+            service.qoderOauthLoginPeek(),
             QODER_OAUTH_PEEK_TIMEOUT_MS,
             QODER_OAUTH_PEEK_TIMEOUT_ERROR,
           ).catch((peekError) => {
@@ -1084,7 +1179,7 @@ export function QoderAccountsPage() {
           });
           if (attemptSeq !== oauthAttemptSeqRef.current) {
             if (pending?.loginId) {
-              void qoderService.qoderOauthLoginCancel(pending.loginId).catch(() => {});
+              void service.qoderOauthLoginCancel(pending.loginId).catch(() => {});
             }
             return;
           }
@@ -1107,7 +1202,7 @@ export function QoderAccountsPage() {
       }
 
       if (attemptSeq !== oauthAttemptSeqRef.current) {
-        void qoderService.qoderOauthLoginCancel(response.loginId).catch(() => {});
+        void service.qoderOauthLoginCancel(response.loginId).catch(() => {});
         logQoderOauthUi('prepare:start-stale-before-apply', {
           loginId: response.loginId,
           attemptSeq,
@@ -1127,7 +1222,7 @@ export function QoderAccountsPage() {
           responseKeyCount: responseKeys.length,
           responseKeys: responseKeys.slice(0, 12),
         });
-        throw new Error('Qoder OAuth 授权链接为空');
+        throw new Error(t('qoder.diagnostics.oauthUrlEmpty', 'Qoder OAuth 授权链接为空'));
       }
       logQoderOauthUi('prepare:will-set-state', {
         loginId,
@@ -1151,31 +1246,23 @@ export function QoderAccountsPage() {
       setAddStatus('error');
       setAddMessage(t('common.shared.oauth.failed', '授权失败') + ': ' + msg);
     }
-  }, [oauthCompleting, oauthLoginId, oauthPreparing, store, t]);
+  }, [oauthCompleting, oauthLoginId, oauthPreparing, store, t, region]);
 
   // Keep a stable ref to avoid putting handlePrepareOauth in useEffect deps
   handlePrepareOauthRef.current = handlePrepareOauth;
-
-  const handleOpenOauthUrl = useCallback(async () => {
-    if (!oauthUrl) return;
-    try {
-      logQoderOauthUi('link:open-browser', { urlLength: oauthUrl.length });
-      await openUrl(oauthUrl);
-    } catch (error) {
-      logQoderOauthUi('link:open-browser-failed', { error: String(error) });
-      const msg = String(error);
-      setOauthError(msg);
-      setAddStatus('error');
-      setAddMessage(t('common.shared.oauth.failed', '授权失败') + ': ' + msg);
-    }
-  }, [oauthUrl, t]);
 
   const handleCopyOauthUrl = useCallback(async () => {
     if (!oauthUrl) return;
     try {
       await navigator.clipboard.writeText(oauthUrl);
       setOauthUrlCopied(true);
-      window.setTimeout(() => setOauthUrlCopied(false), 1200);
+      if (oauthUrlCopiedTimerRef.current !== null) {
+        window.clearTimeout(oauthUrlCopiedTimerRef.current);
+      }
+      oauthUrlCopiedTimerRef.current = window.setTimeout(() => {
+        oauthUrlCopiedTimerRef.current = null;
+        setOauthUrlCopied(false);
+      }, 1200);
     } catch {
       // ignore
     }
@@ -1194,7 +1281,7 @@ export function QoderAccountsPage() {
 
     let cancelled = false;
     const adoptPendingSession = async () => {
-      const pending = await qoderService.qoderOauthLoginPeek().catch(() => null);
+      const pending = await service.qoderOauthLoginPeek().catch(() => null);
       if (cancelled || !pending?.loginId) return;
       const verificationUri =
         pending.verificationUri ||
@@ -1250,8 +1337,8 @@ export function QoderAccountsPage() {
     const visibleIdSet = new Set(filteredIds);
     const selectedVisibleIds = Array.from(selected).filter((id) => visibleIdSet.has(id));
     const ids = selectedVisibleIds.length > 0 ? selectedVisibleIds : filteredIds;
-    await handleExportByIds(ids, 'qoder_accounts');
-  }, [filteredIds, handleExportByIds, selected]);
+    await handleExportByIds(ids, region === 'cn' ? 'qoder_cn_accounts' : 'qoder_accounts');
+  }, [filteredIds, handleExportByIds, region, selected]);
 
   const formatRelativeDuration = useCallback(
     (seconds: number) => {
@@ -1289,7 +1376,10 @@ export function QoderAccountsPage() {
 
   const resolveUpdatedText = useCallback(
     (account: QoderAccount) => {
-      const updatedAt = account.last_used || account.created_at || 0;
+      // `usage_updated_at` is stamped whenever a quota fetch succeeds, so it is the
+      // only field that moves when the user hits refresh. `last_used` only moves on
+      // import/tag/switch, which made a freshly refreshed card keep its old time.
+      const updatedAt = account.usage_updated_at || account.last_used || account.created_at || 0;
       const secondsAgo = Math.max(0, Math.floor(Date.now() / 1000) - updatedAt);
       return t('common.shared.updated.label', '更新于 {{relative}}前', {
         relative: formatRelativeDuration(secondsAgo),
@@ -1331,8 +1421,6 @@ export function QoderAccountsPage() {
       };
 
       return {
-        planTag: subscription.planTag,
-        planClass: resolveQoderPlanBadgeClass(subscription.planTag),
         items: [
           buildQuotaItem(
             'included',
@@ -1432,18 +1520,17 @@ export function QoderAccountsPage() {
         const accountTags = (account.tags || []).map((tag) => tag.trim()).filter(Boolean);
         const visibleTags = accountTags.slice(0, 2);
         const moreTagCount = Math.max(0, accountTags.length - visibleTags.length);
-        const plan = getQoderPlanBadge(account);
-        const planClass = resolveQoderPlanBadgeClass(plan);
+        const { label: plan, className: planClass } = getQoderPlanPresentation(account);
         const updatedText = resolveUpdatedText(account);
         const createdAtText = formatDateTime(account.created_at);
         const isRefreshing = refreshing === account.id;
         const isInjecting = injecting === account.id;
         const quotaError = account.quota_query_last_error?.trim();
-        const quotaErrorTitle = quotaError ? formatQoderError(quotaError) : undefined;
+        const quotaErrorTitle = quotaError ? formatQoderError(quotaError, region) : undefined;
         const needsReauthorization = quotaError === 'QODER_REAUTH_REQUIRED';
 
         return (
-          <div
+          <AccountCard
             key={groupKey ? `${groupKey}-${account.id}` : account.id}
             className={`ghcp-account-card ${isCurrent ? 'current' : ''} ${isSelected ? 'selected' : ''}`}
           >
@@ -1464,9 +1551,14 @@ export function QoderAccountsPage() {
                   {needsReauthorization ? t('common.reauthorize') : t('common.shared.quota.queryFailed', '配额查询失败')}
                 </span>
               )}
-              <span className={`tier-badge ${planClass} raw-value`}>{plan}</span>
+              <span className={`tier-badge ${planClass} raw-value`} title={plan}>{plan}</span>
               {isCurrent && <span className="current-tag">{t('accounts.status.current', '当前')}</span>}
             </div>
+            {platformId === 'qoder' && (
+              <div className="provider-account-proxy-row">
+                <ProviderAccountProxyButton platform={platformId} accountId={account.id} />
+              </div>
+            )}
 
             <div className="account-sub-line qoder-account-subline">
               <span className="kiro-table-subline" title={createdAtText}>
@@ -1488,11 +1580,11 @@ export function QoderAccountsPage() {
             {renderQuotaSection(account)}
 
             <div className="card-footer">
-              <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDateTime} />
+              <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} refreshAt={account.usage_updated_at} createdAt={account.created_at} formatDate={formatDateTime} />
               <div className="card-actions">
                 <button
                   className="card-action-btn success"
-                  onClick={() => void handleSwitch(account.id)}
+                  data-guide-use={account.id} onClick={() => void handleSwitch(account.id)}
                   title={t('dashboard.switch', '切换')}
                   disabled={isInjecting || deleting}
                 >
@@ -1532,7 +1624,7 @@ export function QoderAccountsPage() {
                 </button>
               </div>
             </div>
-          </div>
+          </AccountCard>
         );
       }),
     [
@@ -1558,15 +1650,14 @@ export function QoderAccountsPage() {
   const renderListRows = useCallback(
     (items: QoderAccount[], groupKey?: string) =>
       items.map((account) => {
-        const plan = getQoderPlanBadge(account);
-        const planClass = resolveQoderPlanBadgeClass(plan);
+        const { label: plan, className: planClass } = getQoderPlanPresentation(account);
         const quota = hasQoderQuotaData(account) ? resolveQuotaDisplay(account) : null;
         const isCurrent = currentAccountId === account.id;
         const isSelected = selected.has(account.id);
         const isRefreshing = refreshing === account.id;
         const isInjecting = injecting === account.id;
         const quotaError = account.quota_query_last_error?.trim();
-        const quotaErrorTitle = quotaError ? formatQoderError(quotaError) : undefined;
+        const quotaErrorTitle = quotaError ? formatQoderError(quotaError, region) : undefined;
         const needsReauthorization = quotaError === 'QODER_REAUTH_REQUIRED';
         const accountTags = (account.tags || []).map((tag) => tag.trim()).filter(Boolean);
         const visibleTags = accountTags.slice(0, 3);
@@ -1608,7 +1699,7 @@ export function QoderAccountsPage() {
             </td>
             <td>{maskAccountText(account.user_id || '--')}</td>
             <td>
-              <span className={`tier-badge raw-value ${planClass}`}>{plan}</span>
+              <span className={`tier-badge raw-value ${planClass}`} title={plan}>{plan}</span>
             </td>
             <td>
               <div className="qoder-table-quota">
@@ -1643,25 +1734,17 @@ export function QoderAccountsPage() {
               </div>
             </td>
             <td>
-              <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} createdAt={account.created_at} formatDate={formatDateTime} />
+              <AccountLastUsed accountId={account.id} lastSwitchedAt={account.last_switched_at} refreshAt={account.usage_updated_at} createdAt={account.created_at} formatDate={formatDateTime} />
             </td>
             <td className="sticky-action-cell table-action-cell">
               <div className="action-buttons">
                 <button
                   className="action-btn success"
-                  onClick={() => void handleSwitch(account.id)}
+                  data-guide-use={account.id} onClick={() => void handleSwitch(account.id)}
                   title={t('dashboard.switch', '切换')}
                   disabled={isInjecting || deleting}
                 >
                   {isInjecting ? <RotateCw size={14} className="loading-spinner" /> : <Play size={14} />}
-                </button>
-                <button
-                  className="action-btn"
-                  onClick={() => setShowTagModal(account.id)}
-                  title={t('accounts.tagButton', '编辑标签')}
-                  disabled={isInjecting || deleting}
-                >
-                  <Tag size={14} />
                 </button>
                 <button
                   className="action-btn"
@@ -1671,22 +1754,32 @@ export function QoderAccountsPage() {
                 >
                   <RefreshCw size={14} className={isRefreshing ? 'loading-spinner' : ''} />
                 </button>
-                <button
-                  className="action-btn"
-                  onClick={() => void handleExportByIds([account.id], getQoderAccountDisplayEmail(account))}
-                  title={t('accounts.actions.export', '导出')}
-                  disabled={exportModal.preparing || exportModal.saving}
-                >
-                  <Upload size={14} />
-                </button>
-                <button
-                  className="action-btn danger"
-                  onClick={() => void handleDeleteAccounts([account.id])}
-                  title={t('accounts.actions.delete', '删除')}
-                  disabled={deleting}
-                >
-                  <Trash2 size={14} />
-                </button>
+                <ResponsiveDisclosure variant="row">
+                  <button
+                    className="action-btn"
+                    onClick={() => setShowTagModal(account.id)}
+                    title={t('accounts.tagButton', '编辑标签')}
+                    disabled={isInjecting || deleting}
+                  >
+                    <Tag size={14} />
+                  </button>
+                  <button
+                    className="action-btn"
+                    onClick={() => void handleExportByIds([account.id], getQoderAccountDisplayEmail(account))}
+                    title={t('accounts.actions.export', '导出')}
+                    disabled={exportModal.preparing || exportModal.saving}
+                  >
+                    <Upload size={14} />
+                  </button>
+                  <button
+                    className="action-btn danger"
+                    onClick={() => void handleDeleteAccounts([account.id])}
+                    title={t('accounts.actions.delete', '删除')}
+                    disabled={deleting}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </ResponsiveDisclosure>
               </div>
             </td>
           </tr>
@@ -1796,10 +1889,10 @@ export function QoderAccountsPage() {
 
   return (
     <div className="ghcp-accounts-page qoder-accounts-page">
-      <PlatformOverviewTabsHeader platform="qoder" active={activeTab} onTabChange={setActiveTab} />
+      <PlatformOverviewTabsHeader platform={platformId} active={activeTab} onTabChange={setActiveTab} tabs={region === 'cn' ? ['overview'] : undefined} />
 
       {activeTab === 'instances' ? (
-        <QoderInstancesContent accountsForSelect={filteredAccounts} />
+        region === 'global' ? <QoderInstancesContent accountsForSelect={regionAccounts} /> : <div className="ghcp-flow-notice">{t('qoder.cn.instancesUnsupported', '国内版桌面端与 CLI 支持默认客户端账号切换，当前暂不支持应用多开。')}</div>
       ) : (
         <>
           <div className={`ghcp-flow-notice ${isFlowNoticeCollapsed ? 'collapsed' : ''}`} role="note" aria-live="polite">
@@ -1811,21 +1904,29 @@ export function QoderAccountsPage() {
             >
               <div className="ghcp-flow-notice-title">
                 <CircleAlert size={16} />
-                <span>{t('qoder.flowNotice.title', 'Qoder 账号接入说明（点击展开/收起）')}</span>
+                <span>
+                  {region === 'cn'
+                    ? t('qoder.cn.flowNoticeTitle', 'Qoder CN 账号接入说明（点击展开/收起）')
+                    : t('qoder.flowNotice.title', 'Qoder 账号接入说明（点击展开/收起）')}
+                </span>
               </div>
               <ChevronDown size={16} className={`ghcp-flow-notice-arrow ${isFlowNoticeCollapsed ? 'collapsed' : ''}`} />
             </button>
             {!isFlowNoticeCollapsed && (
               <div className="ghcp-flow-notice-body">
                 <div className="ghcp-flow-notice-desc">
-                  {t(
+                  {region === 'cn' ? t('qoder.cn.flowNoticeDesc', '支持 Qoder CN 官方授权登录、本机桌面端／CLI 导入、JSON 导入、账号切换和配额查询。切换前请退出目标客户端，切换后重新打开。') : t(
                     'qoder.flowNotice.desc',
                     '当前支持官方授权登录（回调）、本地导入、JSON 导入、切号注入、应用多开绑定与配额概览。登录流程沿用 Qoder 客户端真实落盘数据。',
                   )}
                 </div>
                 <ul className="ghcp-flow-notice-list">
-                  <li>{t('qoder.flowNotice.permission', '权限范围：读取 Qoder 本地认证存储（auth 凭据与用户信息），用于账号切换与会话注入；所有数据仅在本机处理。')}</li>
-                  <li>{t('qoder.flowNotice.network', '网络范围：OAuth 授权登录需联网请求 Qoder 官方服务完成回调；配额查询通过 Qoder API 获取用量数据。不上传本地密钥或凭证。')}</li>
+                  <li>{region === 'cn'
+                    ? t('qoder.cn.flowNoticePermission', '权限范围：读取 Qoder CN 桌面端或 CLI 的本机认证存储（auth 凭据与用户信息），用于账号切换与会话注入；所有数据仅在本机处理。')
+                    : t('qoder.flowNotice.permission', '权限范围：读取 Qoder 本地认证存储（auth 凭据与用户信息），用于账号切换与会话注入；所有数据仅在本机处理。')}</li>
+                  <li>{region === 'cn'
+                    ? t('qoder.cn.flowNoticeNetwork', '网络范围：官方授权登录需联网请求 Qoder CN 官方服务完成回调；配额查询通过 Qoder CN API 获取用量数据。不上传本地密钥或凭证。')
+                    : t('qoder.flowNotice.network', '网络范围：OAuth 授权登录需联网请求 Qoder 官方服务完成回调；配额查询通过 Qoder API 获取用量数据。不上传本地密钥或凭证。')}</li>
                 </ul>
               </div>
             )}
@@ -1840,7 +1941,7 @@ export function QoderAccountsPage() {
             </div>
           )}
 
-          <div className="toolbar">
+          <AccountOverviewToolbar>
             <div className="toolbar-left">
               <div className="search-box">
                 <Search size={16} className="search-icon" />
@@ -1867,113 +1968,132 @@ export function QoderAccountsPage() {
                   <LayoutGrid size={16} />
                 </button>
               </div>
-              <MultiSelectFilterDropdown
-                options={tierFilterOptions}
-                selectedValues={filterTypes}
-                allLabel={allFilterLabel}
-                filterLabel={t('common.shared.filterLabel', '筛选')}
-                clearLabel={t('accounts.clearFilter', '清空筛选')}
-                emptyLabel={t('common.none', '暂无')}
-                ariaLabel={t('common.shared.filterLabel', '筛选')}
-                onToggleValue={toggleFilterTypeValue}
-                onClear={clearFilterTypes}
-              />
-              <div className="tag-filter" ref={tagFilterRef}>
-                <button
-                  type="button"
-                  className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`}
-                  onClick={() => setShowTagFilter((prev) => !prev)}
-                >
-                  <Tag size={14} />
-                  {tagFilter.length > 0
-                    ? `${t('accounts.filterTags', '标签筛选')} (${tagFilter.length})`
-                    : t('accounts.filterTags', '标签筛选')}
-                </button>
-                {showTagFilter && (
-                  <div
-                    ref={tagFilterPanelRef}
-                    className={`tag-filter-panel ${tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
+              <ResponsiveDisclosure variant="filters" label={(filterTypes.length + tagFilter.length) ? t('common.activeFilters', { count: filterTypes.length + tagFilter.length }) : t('accounts.filterLabel')} showLabel>
+                <MultiSelectFilterDropdown
+                  options={tierFilterOptions}
+                  selectedValues={filterTypes}
+                  allLabel={allFilterLabel}
+                  filterLabel={t('common.shared.filterLabel', '筛选')}
+                  clearLabel={t('accounts.clearFilter', '清空筛选')}
+                  emptyLabel={t('common.none', '暂无')}
+                  ariaLabel={t('common.shared.filterLabel', '筛选')}
+                  onToggleValue={toggleFilterTypeValue}
+                  onClear={clearFilterTypes}
+                />
+                <div className="tag-filter" ref={tagFilterRef}>
+                  <button
+                    type="button"
+                    className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`}
+                    onClick={() => setShowTagFilter((prev) => !prev)}
                   >
-                    {availableTags.length === 0 ? (
-                      <div className="tag-filter-empty">{t('accounts.noTags', '暂无标签')}</div>
-                    ) : (
-                      <div className="tag-filter-options" style={tagFilterScrollContainerStyle}>
-                        {availableTags.map((tag) => (
-                          <label key={tag} className={`tag-filter-option ${tagFilter.includes(tag) ? 'selected' : ''}`}>
-                            <input
-                              type="checkbox"
-                              checked={tagFilter.includes(tag)}
-                              onChange={() => toggleTagFilterValue(tag)}
-                            />
-                            <span className="tag-filter-name">{tag}</span>
+                    <Tag size={14} />
+                    {tagFilter.length > 0
+                      ? `${t('accounts.filterTags', '标签筛选')} (${tagFilter.length})`
+                      : t('accounts.filterTags', '标签筛选')}
+                  </button>
+                  {showTagFilter && (
+                    <div
+                      ref={tagFilterPanelRef}
+                      className={`tag-filter-panel ${tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
+                    >
+                      {availableTags.length === 0 ? (
+                        <div className="tag-filter-empty">{t('accounts.noTags', '暂无标签')}</div>
+                      ) : (
+                        <div className="tag-filter-options" style={tagFilterScrollContainerStyle}>
+                          {availableTags.map((tag) => (
+                            <label key={tag} className={`tag-filter-option ${tagFilter.includes(tag) ? 'selected' : ''}`}>
+                              <input
+                                type="checkbox"
+                                checked={tagFilter.includes(tag)}
+                                onChange={() => toggleTagFilterValue(tag)}
+                              />
+                              <span className="tag-filter-name">{tag}</span>
+                              <button
+                                type="button"
+                                className="tag-filter-delete"
+                                onClick={(event) => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  requestDeleteTag(tag);
+                                }}
+                                aria-label={t('accounts.deleteTagAria', {
+                                  tag,
+                                  defaultValue: '删除标签 {{tag}}',
+                                })}
+                              >
+                                <X size={12} />
+                              </button>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                      <div className="tag-filter-divider" />
+                      <label className="tag-filter-group-toggle">
+                        <input
+                          type="checkbox"
+                          checked={groupByTag}
+                          onChange={(event) => setGroupByTag(event.target.checked)}
+                        />
+                        <span>{t('accounts.groupByTag', '按标签分组展示')}</span>
+                      </label>
+                      {(availableTags.length > 0 || tagFilter.length > 0) && (
+                        <div className="tag-filter-actions">
+                          {availableTags.length > 0 && (
                             <button
                               type="button"
-                              className="tag-filter-delete"
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                requestDeleteTag(tag);
-                              }}
-                              aria-label={t('accounts.deleteTagAria', {
-                                tag,
-                                defaultValue: '删除标签 {{tag}}',
-                              })}
+                              className="tag-filter-action-btn"
+                              disabled={availableTags.every((tag) => tagFilter.includes(tag))}
+                              onClick={() => availableTags.forEach((tag) => { if (!tagFilter.includes(tag)) toggleTagFilterValue(tag); })}
                             >
-                              <X size={12} />
+                              {t('common.selectAll', '全选')}
                             </button>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                    <div className="tag-filter-divider" />
-                    <label className="tag-filter-group-toggle">
-                      <input
-                        type="checkbox"
-                        checked={groupByTag}
-                        onChange={(event) => setGroupByTag(event.target.checked)}
-                      />
-                      <span>{t('accounts.groupByTag', '按标签分组展示')}</span>
-                    </label>
-                    {tagFilter.length > 0 && (
-                      <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
-                        {t('accounts.clearTagFilter', '清空标签')}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-              <SingleSelectFilterDropdown
-                value={sortBy}
-                options={[
-                  { value: 'created_at', label: t('accounts.sort.createdAt') },
-                  { value: 'plan', label: t('accounts.sort.plan') },
-                  { value: 'quota', label: t('accounts.sort.quota') },
-                ]}
-                ariaLabel={t('common.shared.sortLabel', '排序')}
-                icon={<ArrowDownWideNarrow size={14} />}
-                onChange={(value) => setSortBy(value as SortBy)}
-              />
-              <button
-                className="sort-direction-btn"
-                onClick={() => setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
-                title={
-                  sortDirection === 'desc'
-                    ? t('common.shared.sort.descTooltip', '当前：降序，点击切换为升序')
-                    : t('common.shared.sort.ascTooltip', '当前：升序，点击切换为降序')
-                }
-                aria-label={t('common.shared.sort.toggleDirection', '切换排序方向')}
-              >
-                {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
-              </button>
+                          )}
+                          {tagFilter.length > 0 && (
+                            <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
+                              {t('accounts.clearTagFilter', '清空标签')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <SingleSelectFilterDropdown
+                  value={sortBy}
+                  options={[
+                    { value: 'created_at', label: t('accounts.sort.createdAt') },
+                    { value: 'plan', label: t('accounts.sort.plan') },
+                    { value: 'quota', label: t('accounts.sort.quota') },
+                  ]}
+                  ariaLabel={t('common.shared.sortLabel', '排序')}
+                  icon={<ArrowDownWideNarrow size={14} />}
+                  onChange={(value) => setSortBy(value as SortBy)}
+                />
+                <button
+                  className="sort-direction-btn"
+                  onClick={() => setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+                  title={
+                    sortDirection === 'desc'
+                      ? t('common.shared.sort.descTooltip', '当前：降序，点击切换为升序')
+                      : t('common.shared.sort.ascTooltip', '当前：升序，点击切换为降序')
+                  }
+                  aria-label={t('common.shared.sort.toggleDirection', '切换排序方向')}
+                >
+                  {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+                </button>
+              </ResponsiveDisclosure>
             </div>
             <div className="toolbar-right">
-              <button
+              <button data-guide-add
                 className="btn btn-primary icon-only"
                 onClick={() => openAddModal('oauth')}
                 title={t('common.shared.addAccount')}
               >
                 <Plus size={14} />
               </button>
+              <AccountGuide platform={platformId} ready={guideLoaded && !loading && !store.error}
+                accounts={accounts} currentId={currentAccountId} items={filteredAccounts} pagination={pagination}
+                open={showAddModal} close={() => setShowAddModal(false)} busy={addStatus === 'loading'} />
               <button
                 className="btn btn-secondary icon-only"
                 onClick={() => void handleRefreshAll()}
@@ -1982,44 +2102,58 @@ export function QoderAccountsPage() {
               >
                 <RefreshCw size={14} className={refreshingAll ? 'loading-spinner' : ''} />
               </button>
-              <button
-                className="btn btn-secondary icon-only"
-                onClick={togglePrivacyMode}
-                title={
-                  privacyModeEnabled
-                    ? t('accounts.privacy.disable', '关闭隐私模式')
-                    : t('accounts.privacy.enable', '开启隐私模式')
-                }
-              >
-                {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
-              <button
-                className="btn btn-secondary icon-only"
-                onClick={() => openAddModal('token')}
-                title={t('common.shared.import.label', '导入')}
-              >
-                <Download size={14} />
-              </button>
-              <button
-                className="btn btn-secondary export-btn icon-only"
-                onClick={() => void handleExportSelected()}
-                disabled={exportModal.preparing || exportModal.saving || filteredAccounts.length === 0}
-                title={
-                  visibleSelectedCount > 0
-                    ? `${t('accounts.actions.export', '导出')} (${visibleSelectedCount})`
-                    : t('accounts.actions.export', '导出')
-                }
-              >
-                <Upload size={14} />
-              </button>
-              <QuickSettingsPopover type="qoder" />
+              <ResponsiveDisclosure>
+                {region === 'cn' && (
+                  <button
+                    className="btn btn-secondary icon-only"
+                    onClick={() => setShowCheckinModal(true)}
+                    disabled={accounts.length === 0}
+                    title={t('workbuddy.checkin.modalTitle', '每日签到')}
+                    aria-label={t('workbuddy.checkin.modalTitle', '每日签到')}
+                  >
+                    <CalendarCheck size={14} />
+                  </button>
+                )}
+                <button
+                  className="btn btn-secondary icon-only"
+                  onClick={togglePrivacyMode}
+                  title={
+                    privacyModeEnabled
+                      ? t('accounts.privacy.disable', '关闭隐私模式')
+                      : t('accounts.privacy.enable', '开启隐私模式')
+                  }
+                >
+                  {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+                <button
+                  className="btn btn-secondary icon-only"
+                  onClick={() => openAddModal('token')}
+                  title={t('common.shared.import.label', '导入')}
+                >
+                  <Download size={14} />
+                </button>
+                <button
+                  className="btn btn-secondary export-btn icon-only"
+                  onClick={() => void handleExportSelected()}
+                  disabled={exportModal.preparing || exportModal.saving || filteredAccounts.length === 0}
+                  title={
+                    visibleSelectedCount > 0
+                      ? `${t('accounts.actions.export', '导出')} (${visibleSelectedCount})`
+                      : t('accounts.actions.export', '导出')
+                  }
+                >
+                  <Upload size={14} />
+                </button>
+                <QuickSettingsPopover type={region === 'cn' ? 'qoder_cn' : 'qoder'} />
+              </ResponsiveDisclosure>
             </div>
-          </div>
+          </AccountOverviewToolbar>
 
           {(accounts.length > 0 || grouping.groups.length > 0) && (
             <AccountSelectionToolbar
               selectedCount={selected.size}
               allSelected={allSelected}
+              hasSelectedInScope={paginatedIds.some((id) => selected.has(id))}
               disabled={paginatedIds.length === 0}
               onToggleSelectAll={toggleSelectAll}
               onClearSelection={() => setSelected(new Set())}
@@ -2056,6 +2190,7 @@ export function QoderAccountsPage() {
                 <Plus size={16} />
                 {t('common.shared.addAccount')}
               </button>
+              <EmptyGuide platform={platformId} />
             </div>
           ) : filteredAccounts.length === 0 ? (
             <div className="empty-state">
@@ -2088,12 +2223,12 @@ export function QoderAccountsPage() {
         <div className="modal-overlay">
           <div className="modal-content codex-add-modal platform-account-add-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
-              <h2>{t('qoder.addModal.title')}</h2>
+              <h2>{t('qoder.addModal.title')} · {qoderRegionLabel(region, t)}</h2>
               <button className="modal-close" onClick={() => setShowAddModal(false)} aria-label={t('common.close', '关闭')}>
                 <X />
               </button>
             </div>
-            <div className="modal-tabs">
+            <div data-guide-methods className="modal-tabs">
               <button
                 className={`modal-tab ${addTab === 'oauth' ? 'active' : ''}`}
                 onClick={() => openAddModal('oauth')}
@@ -2121,7 +2256,9 @@ export function QoderAccountsPage() {
               {addTab === 'oauth' ? (
                 <div className="add-section">
                   <p className="section-desc">
-                    {t('qoder.oauth.hint', '点击下方按钮，在浏览器中完成 Qoder 账号 OAuth 授权。')}
+                    {region === 'cn'
+                      ? t('qoder.cn.oauthHint', '点击下方按钮，在浏览器中完成 Qoder CN 账号 OAuth 授权。')
+                      : t('qoder.oauth.hint', '点击下方按钮，在浏览器中完成 Qoder 账号 OAuth 授权。')}
                   </p>
                   {oauthError ? (
                     <div className="add-status error">
@@ -2144,10 +2281,7 @@ export function QoderAccountsPage() {
                           {oauthUrlCopied ? <Check size={16} /> : <Copy size={16} />}
                         </button>
                       </div>
-                      <button className="btn btn-primary btn-full" onClick={() => void handleOpenOauthUrl()}>
-                        <Globe size={16} />
-                        {t('common.shared.oauth.openBrowser', '在浏览器中打开')}
-                      </button>
+                      <ExternalAuthorizationAction platform={platformId} url={oauthUrl} />
                       {oauthCompleting && (
                         <div className="add-status loading">
                           <RefreshCw size={16} className="loading-spinner" />
@@ -2169,7 +2303,11 @@ export function QoderAccountsPage() {
                 </div>
               ) : addTab === 'token' ? (
                 <div className="add-section">
-                  <p className="section-desc">{t('accounts.importJsonHint', '导入由本工具导出的 Qoder JSON 文件。')}</p>
+                  <p className="section-desc">
+                    {region === 'cn'
+                      ? t('qoder.cn.importJsonHint', '导入由本工具导出的 Qoder CN JSON 文件。')
+                      : t('accounts.importJsonHint', '导入由本工具导出的 Qoder JSON 文件。')}
+                  </p>
                   <textarea
                     className="token-input"
                     value={tokenInput}
@@ -2184,12 +2322,52 @@ export function QoderAccountsPage() {
               ) : (
                 <div className="add-section">
                   <p className="section-desc">
-                    {t('qoder.import.localDesc')}
+                    {region === 'cn' ? t('qoder.cn.importLocalDesc', '从当前已登录的本机 Qoder CN 客户端导入账号。') : t('qoder.import.localDesc')}
                   </p>
+                  <div className="qoder-import-source">
+                    <span className="qoder-import-source-label">
+                      {t('qoder.clientTarget.importSource')}
+                    </span>
+                    <SingleSelectDropdown
+                      className="qoder-import-source-select"
+                      ariaLabel={t('qoder.clientTarget.importSource')}
+                      value={importClient}
+                      disabled={addStatus === 'loading'}
+                      onChange={(value) => {
+                        setImportClient(value as QoderClient);
+                        setImportNeedsOpen(false);
+                        setAddStatus('idle');
+                        setAddMessage(null);
+                      }}
+                      options={[
+                        {
+                          value: 'desktop',
+                          disabled: !isQoderClientAvailable(region, 'desktop', isWindows, isMac),
+                          label: region === 'cn'
+                            ? t('qoder.clientTarget.desktopCn', 'Qoder CN 桌面端')
+                            : t('qoder.clientTarget.desktop', 'Qoder 桌面端'),
+                        },
+                        {
+                          value: 'cli',
+                          label: region === 'cn' ? t('qoder.clientTarget.cliCn', 'Qoder CN CLI') : t('qoder.clientTarget.cli', 'Qoder CLI'),
+                        },
+                        ...(region === 'global'
+                          ? [{ value: 'ide', label: t('qoder.clientTarget.ide', 'Qoder IDE') }]
+                          : []),
+                      ]}
+                    />
+                  </div>
                   <button className="btn btn-secondary btn-full" onClick={() => void handleImportLocal()} disabled={addStatus === 'loading'}>
                     {addStatus === 'loading' ? <RefreshCw size={16} className="loading-spinner" /> : <Database size={16} />}
                     {t('common.shared.addModal.import')}
                   </button>
+                  {importNeedsOpen && <div className="qoder-import-initialization">
+                    <p className="section-desc" role="status">{t('qoder.clientTarget.initializeHint')}</p>
+                    <button type="button" className="btn btn-secondary" disabled={addStatus === 'loading'}
+                      onClick={() => void openImportClient()}>
+                      <Play size={16} />{t('common.open')}
+                    </button>
+                  </div>}
                   <div className="oauth-hint" style={{ margin: '8px 0 4px' }}>
                     {t('common.shared.import.orJson', '或从 JSON 文件导入')}
                   </div>
@@ -2273,6 +2451,30 @@ export function QoderAccountsPage() {
           onClose={() => setShowTagModal(null)}
           onSave={async (tags) => {
             await handleSaveTags(showTagModal!, tags);
+          }}
+        />
+      )}
+
+      {switchAccount && (
+        <QoderClientLaunchDialog
+          region={region}
+          account={switchAccount}
+          accountLabel={maskAccountText(getQoderAccountDisplayEmail(switchAccount))}
+          onClose={() => setSwitchAccount(null)}
+          onSubmit={submitSwitch}
+          formatError={(error) => formatQoderError(error, region)}
+        />
+      )}
+
+      {region === 'cn' && showCheckinModal && (
+        <QoderCheckinModal
+          accounts={accounts}
+          platformLabel={qoderRegionLabel(region, t)}
+          onClose={() => setShowCheckinModal(false)}
+          onCheckinComplete={(accountId) => {
+            void store.refreshToken(accountId).catch((error) => {
+              console.warn('[QoderCheckin] 领取后刷新额度失败:', error);
+            });
           }}
         />
       )}

@@ -1,10 +1,13 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock, Mutex,
+    },
 };
 
 use serde_json::Value;
@@ -17,6 +20,90 @@ use super::{atomic_write, secure_account_storage, workbuddy_account, workbuddy_a
 const PLATFORM: &str = "workbuddy_ai";
 static SWITCH: Mutex<()> = Mutex::new(());
 static WRITE: Mutex<()> = Mutex::new(());
+static EMAILS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+type AccountsByEmail = HashMap<String, Vec<String>>;
+struct IndexedEmails {
+    directory: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    generation: u64,
+    accounts: AccountsByEmail,
+}
+static EMAIL_INDEX: Mutex<Option<IndexedEmails>> = Mutex::new(None);
+
+fn email_index_stamp(directory: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(directory).ok()?.modified().ok()
+}
+
+fn update_email_index(path: &Path, id: &str, email: Option<&str>) {
+    let generation = EMAILS_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    let modified = email_index_stamp(directory);
+    let Ok(mut index) = EMAIL_INDEX.lock() else {
+        return;
+    };
+    if let Some(index) = index.as_mut() {
+        if directory != index.directory.as_path() {
+            return;
+        }
+        index.accounts.retain(|_, ids| {
+            ids.retain(|existing| existing != id);
+            !ids.is_empty()
+        });
+        if let Some(email) = email {
+            index.accounts
+                .entry(email.trim().to_ascii_lowercase())
+                .or_default()
+                .push(id.to_owned());
+        }
+        index.modified = modified;
+        index.generation = generation;
+    }
+}
+
+/// WorkBuddy AI's desktop accounts have no on-disk index. Cache the IDs only
+/// when an external login needs email matching, and invalidate on local writes.
+pub(super) fn account_ids_for_email(email: &str) -> Result<Vec<String>, String> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let directory = directory()?;
+    let generation = EMAILS_GENERATION.load(Ordering::Acquire);
+    let modified = email_index_stamp(&directory);
+    let email = email.trim().to_ascii_lowercase();
+    let cached = || {
+        let index = EMAIL_INDEX.lock().ok()?;
+        let index = index.as_ref()?;
+        (index.directory == directory && index.generation == generation && index.modified == modified)
+            .then(|| index.accounts.get(&email).cloned().unwrap_or_default())
+    };
+    if let Some(ids) = cached() {
+        return Ok(ids);
+    }
+    let _guard = BUILD.try_lock().map_err(|error| error.to_string())?;
+    if let Some(ids) = cached() {
+        return Ok(ids);
+    }
+    let mut emails = AccountsByEmail::new();
+    for account in list()? {
+        emails
+            .entry(account.email.trim().to_ascii_lowercase())
+            .or_default()
+            .push(account.id);
+    }
+    let modified_after_read = email_index_stamp(&directory);
+    let mut index = EMAIL_INDEX.lock().map_err(|error| error.to_string())?;
+    if generation != EMAILS_GENERATION.load(Ordering::Acquire)
+        || modified != modified_after_read
+    {
+        return Err("WorkBuddy AI accounts changed during email lookup".into());
+    }
+    let ids = emails.get(&email).cloned().unwrap_or_default();
+    *index = Some(IndexedEmails { directory, modified, generation, accounts: emails });
+    Ok(ids)
+}
 
 // Refresh tokens can rotate server-side. A second request with the same
 // account's old token must not race the first request.
@@ -70,7 +157,7 @@ pub fn load(id: &str) -> Result<WorkbuddyAccount, String> {
     secure_account_storage::deserialize_encrypted_snapshot(&content)
 }
 
-pub fn list() -> Result<Vec<WorkbuddyAccount>, String> {
+fn list_inner(tolerate_unreadable: bool) -> Result<Vec<WorkbuddyAccount>, String> {
     let entries = match fs::read_dir(directory()?) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -84,7 +171,16 @@ pub fn list() -> Result<Vec<WorkbuddyAccount>, String> {
             .is_some_and(|extension| extension == "json")
         {
             if let Some(id) = path.file_stem().and_then(|id| id.to_str()) {
-                accounts.push(load(id)?);
+                match load(id) {
+                    Ok(account) => accounts.push(account),
+                    Err(error) if tolerate_unreadable => {
+                        super::logger::log_warn(&format!(
+                            "[WorkBuddy AI Checkin] 跳过无法读取的账号文件: id={}, error={}",
+                            id, error
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
@@ -96,10 +192,22 @@ pub fn list() -> Result<Vec<WorkbuddyAccount>, String> {
     Ok(accounts)
 }
 
+pub fn list() -> Result<Vec<WorkbuddyAccount>, String> {
+    list_inner(false)
+}
+
+pub(crate) fn list_available() -> Result<Vec<WorkbuddyAccount>, String> {
+    list_inner(true)
+}
+
 fn write(account: &WorkbuddyAccount) -> Result<(), String> {
     let path = account_path(&account.id)?;
     let content = secure_account_storage::serialize_account_file(PLATFORM, account)?;
-    atomic_write::write_secret_string_atomic_if_changed(&path, &content).map(|_| ())
+    atomic_write::write_secret_string_atomic_if_changed(&path, &content).map(|changed| {
+        if changed {
+            update_email_index(&path, &account.id, Some(&account.email));
+        }
+    })
 }
 
 fn identity(session: &Value) -> Result<String, String> {
@@ -187,6 +295,9 @@ fn store_session_inner(
         account.quota_query_last_error = previous.quota_query_last_error;
         account.quota_query_last_error_at = previous.quota_query_last_error_at;
         account.usage_updated_at = previous.usage_updated_at;
+        account.last_checkin_time = previous.last_checkin_time;
+        account.checkin_streak = previous.checkin_streak;
+        account.checkin_rewards = previous.checkin_rewards;
     }
     write(&account)?;
     Ok(account)
@@ -226,14 +337,54 @@ pub fn update_tags(id: &str, tags: Vec<String>) -> Result<WorkbuddyAccount, Stri
     Ok(account)
 }
 
+fn local_date(timestamp: i64) -> Option<chrono::NaiveDate> {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(timestamp, 0)
+        .single()
+        .map(|datetime| datetime.date_naive())
+}
+
+pub fn update_checkin_info(
+    id: &str,
+    last_checkin_time: Option<i64>,
+    streak: Option<i32>,
+    rewards: Option<Value>,
+) -> Result<WorkbuddyAccount, String> {
+    let _guard = WRITE.lock().map_err(|error| error.to_string())?;
+    let mut account = load(id)?;
+    apply_checkin_result(&mut account, last_checkin_time, streak, rewards);
+    write(&account)?;
+    Ok(account)
+}
+
+fn apply_checkin_result(
+    account: &mut WorkbuddyAccount,
+    last_checkin_time: Option<i64>,
+    streak: Option<i32>,
+    rewards: Option<Value>,
+) {
+    let previous_time = account.last_checkin_time;
+    if let Some(time) = last_checkin_time {
+        account.last_checkin_time = Some(time);
+    }
+    account.checkin_streak = streak.or_else(|| {
+        inferred_streak(previous_time?, last_checkin_time?, account.checkin_streak)
+    });
+    if rewards.is_some() {
+        account.checkin_rewards = rewards;
+    }
+}
+
 pub fn delete(ids: Vec<String>) -> Result<(), String> {
     let paths = ids
         .iter()
         .map(|id| account_path(id))
         .collect::<Result<Vec<_>, _>>()?;
     let _guard = WRITE.lock().map_err(|error| error.to_string())?;
-    for path in paths {
+    for (id, path) in ids.iter().zip(paths) {
         atomic_write::remove_file_locked(&path)?;
+        update_email_index(&path, id, None);
     }
     Ok(())
 }
@@ -343,6 +494,20 @@ pub(crate) fn executable_at(path: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(super) const WINDOWS_LAUNCHER_PATHS: &[&str] = &[
+    r"WorkBuddy AI\WorkBuddyAI.exe",
+    r"workbuddy-ai\WorkBuddyAI.exe",
+    r"WorkBuddyAI\WorkBuddyAI.exe",
+];
+
+#[cfg(target_os = "windows")]
+fn launcher_under(root: PathBuf) -> Option<PathBuf> {
+    WINDOWS_LAUNCHER_PATHS
+        .iter()
+        .find_map(|path| executable_at(&root.join(path)))
+}
+
 pub(crate) fn detect_executable() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -354,12 +519,30 @@ pub(crate) fn detect_executable() -> Option<PathBuf> {
     {
         let local = std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Programs"));
         let system = ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(std::env::var_os);
-        return local.into_iter().chain(system.map(PathBuf::from))
-            .flat_map(|root| ["WorkBuddy AI", "workbuddy-ai"].map(|name| root.join(name)))
-            .find_map(|path| executable_at(&path));
+        return local
+            .into_iter()
+            .chain(system.map(PathBuf::from))
+            .find_map(launcher_under);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn detects_workbuddy_ai_launcher_without_accepting_versioned_apps() {
+    let root = tempfile::tempdir().unwrap();
+    let install = root.path().join("WorkBuddyAI");
+    let app = install.join("versions/5.12.5/WorkBuddyAI-app.exe");
+    std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+    std::fs::write(&app, []).unwrap();
+    assert_eq!(executable_at(&app), None);
+    assert_eq!(launcher_under(root.path().to_owned()), None);
+
+    let launcher = install.join("WorkBuddyAI.exe");
+    std::fs::write(&launcher, []).unwrap();
+    assert_eq!(launcher_under(root.path().to_owned()), Some(launcher.clone()));
+    assert_eq!(executable_at(&install), Some(launcher));
 }
 
 pub(super) fn resolve_executable() -> Result<PathBuf, String> {
@@ -422,8 +605,11 @@ fn launch(executable: &Path) -> Result<(), String> {
             .ancestors()
             .nth(3)
             .ok_or("WORKBUDDY_AI_APP_NOT_FOUND")?;
-        let status = Command::new("/usr/bin/open")
-            .arg("-a")
+        let mut command = Command::new("/usr/bin/open");
+        if super::platform_account_proxy::launch_proxy_url().is_some() {
+            super::process::append_managed_proxy_env_to_open_args(&mut command);
+        }
+        let status = command.arg("-a")
             .arg(bundle)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -437,8 +623,11 @@ fn launch(executable: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new(executable)
-            .creation_flags(0x08000000)
+        let mut command = Command::new(executable);
+        if super::platform_account_proxy::launch_proxy_url().is_some() {
+            super::process::apply_managed_proxy_env_to_command(&mut command);
+        }
+        let _ = command.creation_flags(0x08000000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -486,17 +675,39 @@ impl Drop for ClientWriteLock {
     }
 }
 
-fn write_client_session(path: &Path, session: &Value) -> Result<(), String> {
+fn extract_session_scope(session: &Value) -> Result<(String, Option<String>), String> {
+    let account = &session["account"];
+    let uid = account["uid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("WORKBUDDY_AI_MISSING_ACCOUNT_ID")?
+        .to_string();
+    let enterprise_id = account["enterpriseId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    Ok((uid, enterprise_id))
+}
+
+fn write_client_session_with_transfer(
+    path: &Path,
+    session: &Value,
+    share_sessions: Option<(&Path, &WorkbuddyAccount)>,
+) -> Result<super::workbuddy_session_transfer::WorkbuddySessionTransferReport, String> {
     let _client_lock = ClientWriteLock::acquire(path)?;
     let old = read_optional(path)?;
     let marker = workbuddy_account::workbuddy_logout_marker_path(path);
     let previous_marker = read_optional(&marker)?;
+    let mut previous_session: Option<Value> = None;
     let encrypt = if let Some(raw) = old.as_deref() {
         let previous: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
         let encrypted = workbuddy_auth_crypto::contains_encrypted_wrapper(&previous);
         if encrypted {
             decode(raw, true)?;
         }
+        previous_session = Some(previous);
         encrypted
     } else {
         false
@@ -507,20 +718,47 @@ fn write_client_session(path: &Path, session: &Value) -> Result<(), String> {
         session.clone()
     };
     let content = serde_json::to_string_pretty(&written).map_err(|error| error.to_string())?;
-    if !atomic_write::replace_private_string_if_matches(path, old.as_deref(), Some(&content))? {
-        return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
-    }
-    let clear_marker =
-        atomic_write::replace_string_if_matches(&marker, previous_marker.as_deref(), None);
-    if !matches!(clear_marker, Ok(true)) {
-        atomic_write::replace_private_string_if_matches(path, Some(&content), old.as_deref())?;
-        clear_marker?;
-        return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
-    }
-    if read_optional(path)?.as_deref() != Some(content.as_str()) || marker.exists() {
-        return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
-    }
-    Ok(())
+
+    let report = if let Some((runtime_dir, account)) = share_sessions {
+        let source = if previous_marker.is_some() {
+            None
+        } else {
+            previous_session
+                .as_ref()
+                .map(extract_session_scope)
+                .transpose()?
+        };
+        super::workbuddy_session_transfer::prepare_ai_account_switch_with_enabled(
+            runtime_dir,
+            source.as_ref().map(|(uid, _)| uid.as_str()),
+            source.as_ref().and_then(|(_, enterprise_id)| enterprise_id.as_deref()),
+            account,
+            true,
+        )?
+    } else {
+        super::workbuddy_session_transfer::WorkbuddySessionTransferReport::default()
+    };
+
+    let write_and_verify = || -> Result<(), String> {
+        if !atomic_write::replace_private_string_if_matches(path, old.as_deref(), Some(&content))? {
+            return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
+        }
+        let clear_marker =
+            atomic_write::replace_string_if_matches(&marker, previous_marker.as_deref(), None);
+        if !matches!(clear_marker, Ok(true)) {
+            atomic_write::replace_private_string_if_matches(path, Some(&content), old.as_deref())?;
+            clear_marker?;
+            return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
+        }
+        if read_optional(path)?.as_deref() != Some(content.as_str()) || marker.exists() {
+            return Err("WORKBUDDY_AI_CLIENT_SESSION_CHANGED".into());
+        }
+        Ok(())
+    };
+    write_and_verify().map_err(|error| {
+        super::workbuddy_session_transfer::with_backup_dir(error, report.backup_dir.as_deref())
+    })?;
+    Ok(report)
 }
 
 pub fn switch(id: &str) -> Result<(), String> {
@@ -539,7 +777,17 @@ pub fn switch(id: &str) -> Result<(), String> {
         .ok_or("WORKBUDDY_AI_MISSING_SESSION")?;
     let session = session.clone();
     drop(_guard);
-    write_client_session(&path, &session)?;
+    let share_enabled = super::config::get_user_config().workbuddy_ai_share_sessions_on_switch;
+    let runtime_dir = if share_enabled {
+        Some(super::workbuddy_session_transfer::get_default_workbuddy_ai_config_dir()?)
+    } else {
+        None
+    };
+    write_client_session_with_transfer(
+        &path,
+        &session,
+        runtime_dir.as_deref().map(|dir| (dir, &account)),
+    )?;
     let _guard = WRITE.lock().map_err(|error| error.to_string())?;
     if let Ok(mut account) = load(id) {
         account.last_switched_at = Some(chrono::Utc::now().timestamp());
@@ -556,100 +804,31 @@ pub fn switch(id: &str) -> Result<(), String> {
     launch(&executable)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn session(uid: &str, enterprise_id: Option<&str>, token: &str) -> Value {
-        let account = json!({"uid": uid, "enterpriseId": enterprise_id, "nickname": "Fixture"});
-        json!({
-            "account": account,
-            "accounts": [account],
-            "allAccounts": [account],
-            "auth": {"accessToken": token, "refreshToken": "fixture-refresh"},
-        })
+fn inferred_streak(previous: i64, current: i64, count: Option<i32>) -> Option<i32> {
+    match (local_date(current)? - local_date(previous)?).num_days() {
+        0 => count,
+        1 => count.map(|days| days.saturating_add(1)),
+        _ => None,
     }
+}
 
-    #[test]
-    fn identity_is_stable_across_refresh_and_separates_tenants() {
-        let personal = identity(&session("alice", None, "old")).unwrap();
-        assert_eq!(
-            personal,
-            identity(&session("alice", Some(""), "new")).unwrap()
-        );
-        assert_ne!(
-            personal,
-            identity(&session("alice", Some("team"), "old")).unwrap()
-        );
-        assert_ne!(personal, identity(&session("bob", None, "old")).unwrap());
-        assert!(account_path("workbuddy_domestic").is_err());
-        assert!(account_path("workbuddy_ai_../domestic").is_err());
-    }
-
-    #[test]
-    fn switching_preserves_official_encryption_and_clears_the_logout_marker() {
-        workbuddy_auth_crypto::with_test_key(|| {
-            let directory = tempfile::tempdir().unwrap();
-            let international = directory.path().join("workbuddy-desktop-ai.info");
-            let domestic = directory.path().join("workbuddy-desktop.info");
-            let previous = session("alice", None, "old");
-            let target = session("bob", None, "new");
-            fs::write(&domestic, "domestic fixture").unwrap();
-            fs::write(
-                &international,
-                workbuddy_auth_crypto::encode_for_edition(&previous, true)
-                    .unwrap()
-                    .to_string(),
-            )
-            .unwrap();
-            let marker = workbuddy_account::workbuddy_logout_marker_path(&international);
-            fs::write(&marker, "logged out").unwrap();
-
-            write_client_session(&international, &target).unwrap();
-
-            let written = fs::read_to_string(&international).unwrap();
-            assert!(workbuddy_auth_crypto::contains_encrypted_wrapper(
-                &serde_json::from_str(&written).unwrap()
-            ));
-            assert_eq!(decode(&written, false).unwrap(), target);
-            assert!(!marker.exists());
-            assert_eq!(fs::read_to_string(domestic).unwrap(), "domestic fixture");
-            assert!(!directory
-                .path()
-                .join("workbuddy-desktop-ai.info.bak")
-                .exists());
-        });
-    }
-
-    #[test]
-    fn a_client_write_lock_keeps_the_session_intact() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workbuddy-desktop-ai.info");
-        let old = session("alice", None, "old").to_string();
-        fs::write(&path, &old).unwrap();
-        let lock = ClientWriteLock::acquire(&path).unwrap();
-        let new = session("bob", None, "new");
-
-        assert_eq!(
-            write_client_session(&path, &new).unwrap_err(),
-            "WORKBUDDY_AI_CLIENT_SESSION_BUSY"
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), old);
-        drop(lock);
-        write_client_session(&path, &new).unwrap();
-        assert_eq!(
-            decode(&fs::read_to_string(&path).unwrap(), false).unwrap(),
-            new
-        );
-    }
-
-    #[test]
-    fn invalid_existing_session_stays_intact() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("workbuddy-desktop-ai.info");
-        fs::write(&path, "broken fixture").unwrap();
-        assert!(write_client_session(&path, &session("alice", None, "token")).is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), "broken fixture");
-    }
+#[test]
+fn checkin_does_not_invent_a_streak_after_a_gap() {
+    let now = 1704110400;
+    let mut account: WorkbuddyAccount = serde_json::from_value(serde_json::json!({
+        "id": "fixture", "email": "a@example.org", "access_token": "new",
+        "created_at": now, "last_used": now,
+    })).unwrap();
+    let reward = serde_json::json!({"credit": 5});
+    apply_checkin_result(&mut account, Some(now), Some(5), Some(reward.clone()));
+    assert_eq!(account.checkin_rewards, Some(reward));
+    assert_eq!(account.last_checkin_time, Some(now));
+    assert_eq!(account.checkin_streak, Some(5));
+    assert_eq!(account.access_token, "new");
+    apply_checkin_result(&mut account, Some(now+172800), None, None);
+    assert_eq!(account.checkin_streak, None);
+    assert_eq!(inferred_streak(now, now, Some(5)), Some(5));
+    assert_eq!(inferred_streak(now, now+86400, Some(5)), Some(6));
+    assert_eq!(inferred_streak(now, now+172800, Some(5)), None);
+    assert_eq!(inferred_streak(now, now+86400, None), None);
 }

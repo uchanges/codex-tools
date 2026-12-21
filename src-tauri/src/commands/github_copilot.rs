@@ -5,26 +5,14 @@ use crate::modules::{
     config, github_copilot_account, github_copilot_oauth, logger, opencode_auth, process,
 };
 
-async fn refresh_github_copilot_account_after_login(
-    account: GitHubCopilotAccount,
-) -> GitHubCopilotAccount {
-    let account_id = account.id.clone();
-    match github_copilot_account::refresh_account_token(&account_id).await {
-        Ok(refreshed) => refreshed,
-        Err(e) => {
-            logger::log_warn(&format!(
-                "[GitHub Copilot OAuth] 登录后自动刷新失败: account_id={}, error={}",
-                account_id, e
-            ));
-            account
-        }
-    }
-}
+use crate::modules::login_quota_refresh::{schedule, Login};
 
 /// 列出所有 GitHub Copilot 账号
 #[tauri::command]
-pub fn list_github_copilot_accounts() -> Result<Vec<GitHubCopilotAccount>, String> {
-    github_copilot_account::list_accounts_checked()
+pub async fn list_github_copilot_accounts() -> Result<Vec<GitHubCopilotAccount>, String> {
+    tokio::task::spawn_blocking(github_copilot_account::list_accounts_checked)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// 删除 GitHub Copilot 账号
@@ -124,7 +112,7 @@ pub async fn github_copilot_oauth_login_complete(
     ));
     let payload = github_copilot_oauth::complete_login(&login_id).await?;
     let account = github_copilot_account::upsert_account(payload)?;
-    let account = refresh_github_copilot_account_after_login(account).await;
+    schedule(Login::GithubCopilot, &account.id, false);
     logger::log_info(&format!(
         "GitHub Copilot OAuth complete 成功: account_id={}, login={}",
         account.id, account.github_login
@@ -177,6 +165,15 @@ pub async fn inject_github_copilot_to_vscode(
     app: AppHandle,
     account_id: String,
 ) -> Result<String, String> {
+    switch_github_copilot(app, account_id, false, false).await
+}
+
+pub(crate) async fn switch_github_copilot(
+    app: AppHandle,
+    account_id: String,
+    write_without_launch: bool,
+    force_launch: bool,
+) -> Result<String, String> {
     logger::log_info(&format!("开始切换 GitHub Copilot 账号: {}", account_id));
     let account = github_copilot_account::load_account(&account_id)
         .ok_or_else(|| format!("GitHub Copilot account not found: {}", account_id))?;
@@ -185,12 +182,31 @@ pub async fn inject_github_copilot_to_vscode(
         account.github_login, account.id
     ));
 
+    let user_config = config::get_user_config();
+    let launch_on_switch = force_launch || user_config.ghcp_launch_on_switch;
+    if write_without_launch && !launch_on_switch {
+        let target_id = account_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let dir = crate::modules::github_copilot_instance::get_default_vscode_user_data_dir()?;
+            super::github_copilot_instance::inject_bound_account_for_instance_start(
+                &dir.to_string_lossy(),
+                Some(&target_id),
+            )
+        }).await.map_err(|error| error.to_string())??;
+    }
+
     // 同步更新 VS Code 默认实例绑定账号，确保后续走默认实例启动链路时注入目标明确。
+    let launch = if launch_on_switch {
+        Some(crate::modules::platform_account_proxy::PreparedLaunch::prepare("github-copilot", Some(&account_id)).await?)
+    } else { None };
     if let Err(e) = crate::modules::github_copilot_instance::update_default_settings(
         Some(Some(account_id.clone())),
         None,
         Some(false),
     ) {
+        if write_without_launch {
+            return Err(e);
+        }
         logger::log_warn(&format!("更新 GitHub Copilot 默认实例绑定账号失败: {}", e));
     } else {
         logger::log_info(&format!(
@@ -198,12 +214,7 @@ pub async fn inject_github_copilot_to_vscode(
             account_id
         ));
     }
-    crate::modules::provider_current_state::set_current_account_id(
-        "github_copilot",
-        Some(account_id.as_str()),
-    )?;
 
-    let user_config = config::get_user_config();
     let mut opencode_updated = false;
     if user_config.ghcp_opencode_auth_overwrite_on_switch {
         match opencode_auth::replace_github_copilot_entry_from_account(&account) {
@@ -237,10 +248,8 @@ pub async fn inject_github_copilot_to_vscode(
         logger::log_info("已关闭 OpenCode 自动重启");
     }
 
-    let launch_warning = if user_config.ghcp_launch_on_switch {
-        match crate::commands::github_copilot_instance::github_copilot_start_instance(
-            "__default__".to_string(),
-        )
+    let launch_warning = if let Some(launch) = launch {
+        match crate::commands::github_copilot_instance::start_prepared_instance("__default__".to_string(), Some(launch))
         .await
         {
             Ok(_) => None,
@@ -264,12 +273,21 @@ pub async fn inject_github_copilot_to_vscode(
         None
     };
 
+    crate::modules::provider_current_state::set_current_account_id(
+        "github_copilot",
+        Some(account_id.as_str()),
+    )?;
+
     logger::log_info(&format!(
         "GitHub Copilot 账号切换完成: {}",
         account.github_login
     ));
     if opencode_updated {
-    github_copilot_account::touch_last_used(&account_id)?;
+        crate::modules::provider_current_state::record_switch_time(
+            "GitHub Copilot",
+            &account_id,
+            github_copilot_account::touch_last_used,
+        );
     }
 
     let _ = crate::modules::tray::update_tray_menu(&app);

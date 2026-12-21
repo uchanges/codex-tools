@@ -1,3 +1,9 @@
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
+import { AccountCard } from '../components/platform/AccountAppearance';
+import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
+import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
+import { ProviderAccountProxyButton } from '../components/codex/ProviderAccountProxyButton';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
 import { useAccountsOverviewFilterState } from '../hooks/useAccountsOverviewFilterState';
 import { useState, useMemo, useCallback, Fragment } from 'react';
 import {
@@ -48,7 +54,7 @@ import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import { MultiSelectFilterDropdown, type MultiSelectFilterOption } from '../components/MultiSelectFilterDropdown';
 import { SingleSelectFilterDropdown } from '../components/SingleSelectFilterDropdown';
 import type { GitHubCopilotAccount } from '../types/githubCopilot';
-import { getGitHubCopilotPlanBadge, hasGitHubCopilotQuotaData } from '../types/githubCopilot';
+import { getGitHubCopilotPlanBadge, getGitHubCopilotPlanBadgeLabel, hasGitHubCopilotQuotaData } from '../types/githubCopilot';
 import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
 import {
   buildValidAccountsFilterOption,
@@ -150,7 +156,7 @@ export function GitHubCopilotAccountsPage() {
     handleTokenImport, handleImportJsonFile, handleImportFromLocal, handlePickImportFile, importFileInputRef,
     oauthUrl, oauthUrlCopied, oauthUserCode, oauthUserCodeCopied, oauthMeta,
     oauthPrepareError, oauthCompleteError, oauthPolling, oauthTimedOut,
-    handleCopyOauthUrl, handleCopyOauthUserCode, handleRetryOauth, handleOpenOauthUrl,
+    handleCopyOauthUrl, handleCopyOauthUserCode, handleRetryOauth,
     handleInjectToVSCode,
     isFlowNoticeCollapsed, setIsFlowNoticeCollapsed,
     currentAccountId,
@@ -259,12 +265,10 @@ export function GitHubCopilotAccountsPage() {
   }, [accounts, isAbnormalAccount, resolvePlanKey]);
 
   const tierFilterOptions = useMemo<MultiSelectFilterOption[]>(() => [
-    { value: 'FREE', label: `FREE (${tierCounts.FREE})` },
-    { value: 'PRO', label: `PRO (${tierCounts.PRO})` },
-    { value: 'PRO_PLUS', label: `PRO+ (${tierCounts.PRO_PLUS})` },
-    { value: 'BUSINESS', label: `BUSINESS (${tierCounts.BUSINESS})` },
-    { value: 'ENTERPRISE', label: `ENTERPRISE (${tierCounts.ENTERPRISE})` },
-    { value: 'UNKNOWN', label: `UNKNOWN (${tierCounts.UNKNOWN})` },
+    ...(['FREE', 'PRO', 'PRO_PLUS', 'BUSINESS', 'ENTERPRISE', 'UNKNOWN'] as const).map((value) => ({
+      value,
+      label: `${getGitHubCopilotPlanBadgeLabel(value)} (${tierCounts[value]})`,
+    })),
     buildValidAccountsFilterOption(t, tierCounts.VALID),
   ], [t, tierCounts]);
 
@@ -420,7 +424,7 @@ export function GitHubCopilotAccountsPage() {
       const hasQuotaData = hasGitHubCopilotQuotaData(account);
 
       return (
-        <div
+        <AccountCard
           key={groupKey ? `${groupKey}-${account.id}` : account.id}
           className={`ghcp-account-card ${isCurrent ? 'current' : ''} ${isSelected ? 'selected' : ''}`}
         >
@@ -447,6 +451,9 @@ export function GitHubCopilotAccountsPage() {
               </span>
             )}
             <span className={`tier-badge ${presentation.planClass}`}>{presentation.planLabel}</span>
+          </div>
+          <div className="provider-account-proxy-row">
+            <ProviderAccountProxyButton platform={'github-copilot'} accountId={account.id} />
           </div>
 
           {accountTags.length > 0 && (
@@ -531,7 +538,7 @@ export function GitHubCopilotAccountsPage() {
             <div className="card-actions">
               <button
                 className="card-action-btn success"
-                onClick={() => handleInjectToVSCode?.(account.id)}
+                data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                 disabled={!!injecting}
                 title={t('githubCopilot.injectToVSCode', 'Switch to VS Code')}
               >
@@ -575,7 +582,7 @@ export function GitHubCopilotAccountsPage() {
               </button>
             </div>
           </div>
-        </div>
+        </AccountCard>
       );
     });
 
@@ -697,18 +704,11 @@ export function GitHubCopilotAccountsPage() {
             <div className="action-buttons">
               <button
                 className="action-btn success"
-                onClick={() => handleInjectToVSCode?.(account.id)}
+                data-guide-use={account.id} onClick={() => handleInjectToVSCode?.(account.id)}
                 disabled={!!injecting}
                 title={t('githubCopilot.injectToVSCode', 'Switch to VS Code')}
               >
                 {injecting === account.id ? <RefreshCw size={14} className="loading-spinner" /> : <Play size={14} />}
-              </button>
-              <button
-                className="action-btn"
-                onClick={() => openTagModal(account.id)}
-                title={t('accounts.editTags', '编辑标签')}
-              >
-                <Tag size={14} />
               </button>
               <button
                 className="action-btn"
@@ -718,20 +718,29 @@ export function GitHubCopilotAccountsPage() {
               >
                 <RotateCw size={14} className={refreshing === account.id ? 'loading-spinner' : ''} />
               </button>
-              <button
-                className="action-btn"
-                onClick={() => handleExportByIds([account.id], resolveSingleExportBaseName(account))}
-                title={t('common.shared.export.title', '导出')}
-              >
-                <Upload size={14} />
-              </button>
-              <button
-                className="action-btn danger"
-                onClick={() => handleDelete(account.id)}
-                title={t('common.delete', '删除')}
-              >
-                <Trash2 size={14} />
-              </button>
+              <ResponsiveDisclosure variant="row">
+                <button
+                  className="action-btn"
+                  onClick={() => openTagModal(account.id)}
+                  title={t('accounts.editTags', '编辑标签')}
+                >
+                  <Tag size={14} />
+                </button>
+                <button
+                  className="action-btn"
+                  onClick={() => handleExportByIds([account.id], resolveSingleExportBaseName(account))}
+                  title={t('common.shared.export.title', '导出')}
+                >
+                  <Upload size={14} />
+                </button>
+                <button
+                  className="action-btn danger"
+                  onClick={() => handleDelete(account.id)}
+                  title={t('common.delete', '删除')}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </ResponsiveDisclosure>
             </div>
           </td>
         </tr>
@@ -792,7 +801,7 @@ export function GitHubCopilotAccountsPage() {
         </div>
       )}
 
-      <div className="toolbar">
+      <AccountOverviewToolbar>
         <div className="toolbar-left">
           <div className="search-box">
             <Search size={16} className="search-icon" />
@@ -821,112 +830,128 @@ export function GitHubCopilotAccountsPage() {
             </button>
           </div>
 
-          <MultiSelectFilterDropdown
-            options={tierFilterOptions}
-            selectedValues={filterTypes}
-            allLabel={t('common.shared.filter.all', { count: tierCounts.all })}
-            filterLabel={t('common.shared.filterLabel', '筛选')}
-            clearLabel={t('accounts.clearFilter', '清空筛选')}
-            emptyLabel={t('common.none', '暂无')}
-            ariaLabel={t('common.shared.filterLabel', '筛选')}
-            onToggleValue={toggleFilterTypeValue}
-            onClear={clearFilterTypes}
-          />
+          <ResponsiveDisclosure variant="filters" label={(filterTypes.length + tagFilter.length) ? t('common.activeFilters', { count: filterTypes.length + tagFilter.length }) : t('accounts.filterLabel')} showLabel>
+            <MultiSelectFilterDropdown
+              options={tierFilterOptions}
+              selectedValues={filterTypes}
+              allLabel={t('common.shared.filter.all', { count: tierCounts.all })}
+              filterLabel={t('common.shared.filterLabel', '筛选')}
+              clearLabel={t('accounts.clearFilter', '清空筛选')}
+              emptyLabel={t('common.none', '暂无')}
+              ariaLabel={t('common.shared.filterLabel', '筛选')}
+              onToggleValue={toggleFilterTypeValue}
+              onClear={clearFilterTypes}
+            />
 
-          <div className="tag-filter" ref={tagFilterRef}>
-            <button
-              type="button"
-              className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`}
-              onClick={() => setShowTagFilter((prev) => !prev)}
-              aria-label={t('accounts.filterTags', '标签筛选')}
-            >
-              <Tag size={14} />
-              {tagFilter.length > 0 ? `${t('accounts.filterTagsCount', '标签')}(${tagFilter.length})` : t('accounts.filterTags', '标签筛选')}
-            </button>
-            {showTagFilter && (
-              <div
-                ref={page.tagFilterPanelRef}
-                className={`tag-filter-panel ${page.tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
+            <div className="tag-filter" ref={tagFilterRef}>
+              <button
+                type="button"
+                className={`tag-filter-btn ${tagFilter.length > 0 ? 'active' : ''}`}
+                onClick={() => setShowTagFilter((prev) => !prev)}
+                aria-label={t('accounts.filterTags', '标签筛选')}
               >
-                {availableTags.length === 0 ? (
-                  <div className="tag-filter-empty">{t('accounts.noAvailableTags', '暂无可用标签')}</div>
-                ) : (
-                  <div className="tag-filter-options" style={page.tagFilterScrollContainerStyle}>
-                    {availableTags.map((tag) => (
-                      <label key={tag} className={`tag-filter-option ${tagFilter.includes(tag) ? 'selected' : ''}`}>
-                        <input
-                          type="checkbox"
-                          checked={tagFilter.includes(tag)}
-                          onChange={() => toggleTagFilterValue(tag)}
-                        />
-                        <span className="tag-filter-name">{tag}</span>
+                <Tag size={14} />
+                {tagFilter.length > 0 ? `${t('accounts.filterTagsCount', '标签')}(${tagFilter.length})` : t('accounts.filterTags', '标签筛选')}
+              </button>
+              {showTagFilter && (
+                <div
+                  ref={page.tagFilterPanelRef}
+                  className={`tag-filter-panel ${page.tagFilterPanelPlacement === 'top' ? 'open-top' : ''}`}
+                >
+                  {availableTags.length === 0 ? (
+                    <div className="tag-filter-empty">{t('accounts.noAvailableTags', '暂无可用标签')}</div>
+                  ) : (
+                    <div className="tag-filter-options" style={page.tagFilterScrollContainerStyle}>
+                      {availableTags.map((tag) => (
+                        <label key={tag} className={`tag-filter-option ${tagFilter.includes(tag) ? 'selected' : ''}`}>
+                          <input
+                            type="checkbox"
+                            checked={tagFilter.includes(tag)}
+                            onChange={() => toggleTagFilterValue(tag)}
+                          />
+                          <span className="tag-filter-name">{tag}</span>
+                          <button
+                            type="button"
+                            className="tag-filter-delete"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              requestDeleteTag(tag);
+                            }}
+                            aria-label={t('accounts.deleteTagAria', {
+                              tag,
+                              defaultValue: '删除标签 {{tag}}',
+                            })}
+                          >
+                            <X size={12} />
+                          </button>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  <div className="tag-filter-divider" />
+                  <label className="tag-filter-group-toggle">
+                    <input
+                      type="checkbox"
+                      checked={groupByTag}
+                      onChange={(e) => setGroupByTag(e.target.checked)}
+                    />
+                    <span>{t('accounts.groupByTag', '按标签分组展示')}</span>
+                  </label>
+                  {(availableTags.length > 0 || tagFilter.length > 0) && (
+                    <div className="tag-filter-actions">
+                      {availableTags.length > 0 && (
                         <button
                           type="button"
-                          className="tag-filter-delete"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            requestDeleteTag(tag);
-                          }}
-                          aria-label={t('accounts.deleteTagAria', {
-                            tag,
-                            defaultValue: '删除标签 {{tag}}',
-                          })}
+                          className="tag-filter-action-btn"
+                          disabled={availableTags.every((tag) => tagFilter.includes(tag))}
+                          onClick={() => availableTags.forEach((tag) => { if (!tagFilter.includes(tag)) toggleTagFilterValue(tag); })}
                         >
-                          <X size={12} />
+                          {t('common.selectAll', '全选')}
                         </button>
-                      </label>
-                    ))}
-                  </div>
-                )}
-                <div className="tag-filter-divider" />
-                <label className="tag-filter-group-toggle">
-                  <input
-                    type="checkbox"
-                    checked={groupByTag}
-                    onChange={(e) => setGroupByTag(e.target.checked)}
-                  />
-                  <span>{t('accounts.groupByTag', '按标签分组展示')}</span>
-                </label>
-                {tagFilter.length > 0 && (
-                  <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
-                    {t('accounts.clearFilter', '清空筛选')}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+                      )}
+                      {tagFilter.length > 0 && (
+                        <button type="button" className="tag-filter-clear" onClick={clearTagFilter}>
+                          {t('accounts.clearFilter', '清空筛选')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
-          <SingleSelectFilterDropdown
-            value={sortBy}
-            options={[
-              { value: 'created_at', label: t('common.shared.sort.createdAt', '按创建时间') },
-              { value: 'weekly', label: t('githubCopilot.sort.weekly', '按 Chat messages 使用量') },
-              { value: 'hourly', label: t('githubCopilot.sort.hourly', '按 Inline Suggestions 使用量') },
-              { value: 'premium', label: t('common.shared.quota.usage') },
-              { value: 'weekly_reset', label: t('githubCopilot.sort.weeklyReset', '按 Chat messages 重置时间') },
-              { value: 'hourly_reset', label: t('githubCopilot.sort.hourlyReset', '按 Inline Suggestions 重置时间') },
-            ]}
-            ariaLabel={t('common.shared.sortLabel', '排序')}
-            icon={<ArrowDownWideNarrow size={14} />}
-            onChange={setSortBy}
-          />
+            <SingleSelectFilterDropdown
+              value={sortBy}
+              options={[
+                { value: 'created_at', label: t('common.shared.sort.createdAt', '按创建时间') },
+                { value: 'weekly', label: t('githubCopilot.sort.weekly', '按 Chat messages 使用量') },
+                { value: 'hourly', label: t('githubCopilot.sort.hourly', '按 Inline Suggestions 使用量') },
+                { value: 'premium', label: t('common.shared.quota.usage') },
+                { value: 'weekly_reset', label: t('githubCopilot.sort.weeklyReset', '按 Chat messages 重置时间') },
+                { value: 'hourly_reset', label: t('githubCopilot.sort.hourlyReset', '按 Inline Suggestions 重置时间') },
+              ]}
+              ariaLabel={t('common.shared.sortLabel', '排序')}
+              icon={<ArrowDownWideNarrow size={14} />}
+              onChange={setSortBy}
+            />
 
-          <button
-            className="sort-direction-btn"
-            onClick={() => setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
-            title={
-              sortDirection === 'desc'
-                ? t('common.shared.sort.descTooltip', '当前：降序，点击切换为升序')
-                : t('common.shared.sort.ascTooltip', '当前：升序，点击切换为降序')
-            }
-            aria-label={t('common.shared.sort.toggleDirection', '切换排序方向')}
-          >
-            {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
-          </button>
+            <button
+              className="sort-direction-btn"
+              onClick={() => setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))}
+              title={
+                sortDirection === 'desc'
+                  ? t('common.shared.sort.descTooltip', '当前：降序，点击切换为升序')
+                  : t('common.shared.sort.ascTooltip', '当前：升序，点击切换为降序')
+              }
+              aria-label={t('common.shared.sort.toggleDirection', '切换排序方向')}
+            >
+              {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+            </button>
+          </ResponsiveDisclosure>
         </div>
         <div className="toolbar-right">
-          <button
+          <button data-guide-add
             className="btn btn-primary icon-only"
             onClick={() => openAddModal('oauth')}
             title={t('common.shared.addAccount', '添加账号')}
@@ -934,6 +959,9 @@ export function GitHubCopilotAccountsPage() {
           >
             <Plus size={14} />
           </button>
+          <AccountGuide platform="github-copilot" ready={page.guideReady}
+            accounts={accounts} currentId={currentAccountId} items={filteredAccounts} pagination={pagination}
+            open={showAddModal} close={closeAddModal} busy={addStatus === 'loading'} />
           <button
             className="btn btn-secondary icon-only"
             onClick={handleRefreshAll}
@@ -943,48 +971,51 @@ export function GitHubCopilotAccountsPage() {
           >
             <RefreshCw size={14} className={refreshingAll ? 'loading-spinner' : ''} />
           </button>
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={togglePrivacyMode}
-            title={
-              privacyModeEnabled
-                ? t('privacy.showSensitive', '显示邮箱')
-                : t('privacy.hideSensitive', '隐藏邮箱')
-            }
-            aria-label={
-              privacyModeEnabled
-                ? t('privacy.showSensitive', '显示邮箱')
-                : t('privacy.hideSensitive', '隐藏邮箱')
-            }
-          >
-            {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-          <button
-            className="btn btn-secondary icon-only"
-            onClick={() => openAddModal('token')}
-            disabled={importing}
-            title={t('common.shared.import.label', '导入')}
-            aria-label={t('common.shared.import.label', '导入')}
-          >
-            <Download size={14} />
-          </button>
-          <button
-            className="btn btn-secondary export-btn icon-only"
-            onClick={() => void handleExport(filteredIds)}
-            disabled={exporting || filteredIds.length === 0}
-            title={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}
-            aria-label={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}
-          >
-            <Upload size={14} />
-          </button>
-            <QuickSettingsPopover type="github_copilot" />
+          <ResponsiveDisclosure>
+            <button
+              className="btn btn-secondary icon-only"
+              onClick={togglePrivacyMode}
+              title={
+                privacyModeEnabled
+                  ? t('privacy.showSensitive', '显示邮箱')
+                  : t('privacy.hideSensitive', '隐藏邮箱')
+              }
+              aria-label={
+                privacyModeEnabled
+                  ? t('privacy.showSensitive', '显示邮箱')
+                  : t('privacy.hideSensitive', '隐藏邮箱')
+              }
+            >
+              {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+            <button
+              className="btn btn-secondary icon-only"
+              onClick={() => openAddModal('token')}
+              disabled={importing}
+              title={t('common.shared.import.label', '导入')}
+              aria-label={t('common.shared.import.label', '导入')}
+            >
+              <Download size={14} />
+            </button>
+            <button
+              className="btn btn-secondary export-btn icon-only"
+              onClick={() => void handleExport(filteredIds)}
+              disabled={exporting || filteredIds.length === 0}
+              title={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}
+              aria-label={exportSelectionCount > 0 ? `${t('common.shared.export.title', '导出')} (${exportSelectionCount})` : t('common.shared.export.title', '导出')}
+            >
+              <Upload size={14} />
+            </button>
+              <QuickSettingsPopover type="github_copilot" />
+          </ResponsiveDisclosure>
         </div>
-      </div>
+      </AccountOverviewToolbar>
 
       {(accounts.length > 0 || grouping.groups.length > 0) && (
         <AccountSelectionToolbar
           selectedCount={selected.size}
           allSelected={isAllPaginatedSelected}
+          hasSelectedInScope={paginatedIds.some((id) => selected.has(id))}
           disabled={paginatedIds.length === 0}
           onToggleSelectAll={() => toggleSelectAll(paginatedIds)}
           onClearSelection={() => toggleSelectAll(Array.from(selected))}
@@ -1019,6 +1050,7 @@ export function GitHubCopilotAccountsPage() {
               <Plus size={16} />
               {t('common.shared.addAccount', '添加账号')}
             </button>
+            <EmptyGuide platform="github-copilot" />
             <button className="btn btn-secondary" onClick={() => window.dispatchEvent(new CustomEvent('app-request-navigate', { detail: 'manual' }))}>
               <BookOpen size={16} />
               {t('manual.navTitle', '功能使用手册')}
@@ -1141,7 +1173,7 @@ export function GitHubCopilotAccountsPage() {
               </button>
             </div>
 
-            <div className="modal-tabs">
+            <div data-guide-methods className="modal-tabs">
               <button
                 className={`modal-tab ${addTab === 'oauth' ? 'active' : ''}`}
                 onClick={() => openAddModal('oauth')}
@@ -1205,13 +1237,7 @@ export function GitHubCopilotAccountsPage() {
                           })}
                         </p>
                       )}
-                      <button
-                        className="btn btn-primary btn-full"
-                        onClick={handleOpenOauthUrl}
-                      >
-                        <Globe size={16} />
-                        {t('common.shared.oauth.openBrowser', '在浏览器中打开')}
-                      </button>
+                      <ExternalAuthorizationAction platform="github_copilot" url={oauthUrl} />
                       {oauthPolling && (
                         <div className="add-status loading">
                           <RefreshCw size={16} className="loading-spinner" />

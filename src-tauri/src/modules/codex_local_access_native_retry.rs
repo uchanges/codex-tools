@@ -94,7 +94,10 @@ async fn native_retry_cooldown_wait(
         else {
             continue;
         };
-        let official = native_is_chatgpt_plan_account(&account);
+        let official = native_is_chatgpt_plan_account(&account)
+            && !account
+                .id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX);
         candidates.push((account.id, upstream, quota_wait, official));
     }
     // Quota reservation checks must run outside the cooldown mutex.
@@ -157,11 +160,7 @@ async fn native_image_retry_cooldown_wait(
                 "Target account header is reserved for internal callers",
             ));
         }
-        if collection.image_generation_account_ids.is_empty() {
-            native_scoped_account_ids(collection, key)
-        } else {
-            collection.image_generation_account_ids.clone()
-        }
+        native_scoped_image_account_ids(collection, key, host.profile_dir.is_some())
     };
     let accounts = host
         .load_routing_accounts(
@@ -179,8 +178,7 @@ async fn native_image_retry_cooldown_wait(
             || request.excluded_account_ids.contains(&account.id)
             || account.is_web_session_auth()
             || account.is_agent_identity_auth()
-            || account.requires_reauth
-            || codex_account::account_has_remote_api_auth_rejection(&account)
+            || !codex_account::api_account_auth_allows_routing(&account)
             || request
                 .preferred_account_id
                 .as_ref()

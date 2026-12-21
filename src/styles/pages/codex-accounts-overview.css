@@ -26,7 +26,8 @@
 }
 
 .codex-overview-selection-bar {
-  container: codex-selection-bar / inline-size;
+  container-type: inline-size;
+  container-name: codex-selection-bar responsive-toolbar;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -42,14 +43,21 @@
   display: flex;
 }
 
+.account-selection-toolbar.codex-overview-account-toolbar .codex-overview-selection-left {
+  flex: 0 0 auto;
+}
+
 .account-selection-toolbar.codex-overview-account-toolbar .account-selection-toolbar-middle {
-  flex: 1 1 8rem;
+  flex: 1 1 16rem;
+  min-width: 0;
+  max-width: 100%;
   order: 0;
   width: auto;
   margin-top: 0;
 }
 
 .codex-overview-account-toolbar .codex-overview-selection-actions {
+  flex: 0 0 auto;
   width: auto;
   min-width: 0;
   max-width: 100%;
@@ -1439,105 +1447,6 @@
   transition: width 0.28s ease;
 }
 
-.codex-batch-delete-job {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin: 12px 0 14px;
-  padding: 12px;
-  border: 1px solid var(--border-light);
-  border-radius: 8px;
-  background: var(--bg-surface);
-}
-
-.codex-batch-delete-job__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.codex-batch-delete-job__head > div {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.codex-batch-delete-job__head strong {
-  color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.codex-batch-delete-job__head span {
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.codex-batch-delete-job__status {
-  flex-shrink: 0;
-  padding: 3px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--primary) 10%, var(--bg-surface));
-  color: var(--primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.codex-batch-delete-job__status.failed {
-  background: color-mix(in srgb, #dc2626 10%, var(--bg-surface));
-  color: #dc2626;
-}
-
-.codex-batch-delete-job__status.completed {
-  background: color-mix(in srgb, #16a34a 10%, var(--bg-surface));
-  color: #15803d;
-}
-
-.codex-batch-delete-job__progress {
-  position: relative;
-  height: 6px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--primary) 12%, var(--border-light));
-}
-
-.codex-batch-delete-job__progress span {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: inherit;
-  background: var(--primary);
-  transition: width 0.28s ease;
-}
-
-.codex-batch-delete-job__errors {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, #dc2626 7%, var(--bg-surface));
-  color: #b91c1c;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.codex-batch-delete-job__errors span {
-  word-break: break-word;
-}
-
-.codex-batch-delete-job__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.codex-batch-delete-job__actions .btn {
-  min-height: 32px;
-}
-
 /* Full-width row below the original toolbar; does not alter toolbar flex layout */
 .codex-batch-import-tags-row {
   display: flex;
@@ -2727,6 +2636,12 @@
   background: color-mix(in srgb, var(--success, #16a34a) 10%, transparent);
 }
 
+.codex-ssh-panel__sync-status.is-pending,
+.codex-ssh-panel__footer.is-pending {
+  color: var(--warning, #b7791f);
+  background: color-mix(in srgb, var(--warning, #b7791f) 10%, transparent);
+}
+
 .codex-ssh-panel__sync-status.is-fail {
   color: var(--danger, #dc2626);
   background: color-mix(in srgb, var(--danger, #dc2626) 10%, transparent);
@@ -2745,6 +2660,14 @@
   min-height: 32px;
   padding: 0 10px;
   font-size: 12px;
+}
+
+.codex-ssh-panel__item-actions .codex-ssh-panel__restart {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  padding-block: 4px;
 }
 
 .codex-ssh-panel__item-actions .btn.is-active {
@@ -2824,11 +2747,49 @@
   }
 }
 
-/* Keep toolbar actions together when the sidebar leaves little content width. */
-@container codex-selection-bar (max-width: 900px) {
-  .codex-overview-selection-bar:not(.has-middle) > .codex-overview-selection-actions {
-    grid-column: 1 / -1;
-    width: 100%;
-    justify-content: flex-end;
+@container codex-selection-bar (max-width: 650px) {
+  .account-selection-toolbar.has-middle .codex-overview-selection-left,
+  .account-selection-toolbar.has-middle .codex-overview-selection-actions {
+    gap: 6px;
   }
+}
+
+.codex-local-access-card .btn.codex-acp-quota-pill {
+  display: grid;
+  grid-template-columns: 15px minmax(0, 1fr) minmax(0, max-content) 13px;
+  gap: 6px;
+  height: auto;
+  padding: 9px 12px;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  border-color: var(--border);
+  background: var(--bg-secondary);
+}
+.codex-local-access-card .btn.codex-acp-quota-pill:hover:not(:disabled) {
+  color: var(--primary);
+  border-color: var(--primary);
+}
+.codex-local-access-card .btn.codex-acp-quota-pill:disabled { opacity: 0.6; }
+.codex-acp-quota-pill > :is(strong, span),
+.codex-acp-quota-details .codex-local-access-stats-plan strong,
+.codex-acp-quota-details .codex-local-access-stats-values b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.codex-acp-quota-pill > span { max-width: 12em; }
+.codex-acp-quota-details .nav-item-icon {
+  display: inline-block;
+  vertical-align: text-bottom;
+  margin-inline-end: 5px;
+}
+.codex-acp-quota-details .codex-local-access-stats-values,
+.codex-acp-quota-details .codex-local-access-stats-values span {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (max-width: 540px) {
+  .codex-local-access-stats-row.codex-acp-quota-details { grid-template-columns: minmax(0, 1fr); }
 }

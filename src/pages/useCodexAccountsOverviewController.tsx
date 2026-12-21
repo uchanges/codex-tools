@@ -1,3 +1,4 @@
+import { acpSource } from '../services/acpCodexService';
 import { formatOpenAIUsageMoney, currentOpenAIUsageState, isOpenAIOfficialUsageAccount } from "../utils/openaiOfficialUsage";
 import { codexOverviewMutableAccountIds } from "../utils/chatgptPlanOverview";
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
@@ -345,9 +346,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           : null;
   
         return {
-          badgeLabel:
-            account.plan_type?.trim() ||
-            (isApiKey ? providerName : presentation.planLabel),
+          badgeLabel: presentation.planLabel,
           contextText: isApiKey
             ? providerName
             : [meta.accountContextText, meta.signedInWithText]
@@ -484,7 +483,10 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           description: accountIssue.displayText,
           actionLabel: t("common.detail", "详情"),
           onAction: () => {
-            openQuotaErrorDetail(accountName, accountIssue.rawMessage);
+            openQuotaErrorDetail(accountName, accountIssue.rawMessage, accountIssue.displayText, undefined, undefined, {
+              id: account.id,
+              timestamp: account.requires_reauth ? account.token_updated_at : account.quota_error?.timestamp,
+            });
           },
         });
       }
@@ -510,7 +512,9 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         });
       }
   
-      if (localAccessAccountIdSet.has(account.id)) {
+      const platform = acpSource(account);
+      const memberId = platform ? platform.platform + "-oauth:" + platform.sourceId : account.id;
+      if (localAccessAccountIdSet.has(memberId)) {
         actions.push({
           id: "api-service-membership",
           label: t("codex.localAccess.removeAction", "移除 API 服务"),
@@ -518,10 +522,10 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           actionLabel: t("codex.localAccess.removeAction", "移除 API 服务"),
           disabled: addingLocalAccessAccountId !== null,
           onAction: async () => {
-            await handleRemoveLocalAccessAccount(account.id);
+            await handleRemoveLocalAccessAccount(memberId);
           },
         });
-      } else if (canDirectlyAddLocalAccessAccount(account)) {
+      } else if (platform || canDirectlyAddLocalAccessAccount(account)) {
         actions.push({
           id: "api-service-membership",
           label: t("codex.localAccess.entryAction", "添加至 API 服务"),
@@ -529,7 +533,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
           actionLabel: t("codex.localAccess.entryAction", "添加至 API 服务"),
           disabled: addingLocalAccessAccountId !== null,
           onAction: async () => {
-            await handleAddLocalAccessAccount(account.id);
+            await handleAddLocalAccessAccount(memberId);
           },
         });
       }
@@ -793,6 +797,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             plan_low_first: "planLowFirst",
             expiry_soon_first: "expirySoonFirst",
             five_hour_reset_soon_first: "fiveHourResetSoonFirst",
+            weekly_reset_soon_first: "weeklyResetSoonFirst",
             custom: "custom",
           }[routingStrategy] ?? "auto";
         const requestCount = totals?.requestCount ?? 0;
@@ -827,7 +832,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
             {
               label: t("codex.localAccess.routingLabel", "调度策略"),
               value: t(
-                `codex.localAccess.routingStrategy.${routingTranslationKey}`,
+                routingStrategy === "weekly_reset_soon_first" ? "common.weeklyResetSoonFirst" : `codex.localAccess.routingStrategy.${routingTranslationKey}`,
                 routingStrategy,
               ),
             },
@@ -1441,7 +1446,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         await refreshAccountsAfterBatchDelete();
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1466,7 +1471,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         );
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1487,7 +1492,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         setBatchDeleteJob(job);
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",
@@ -1508,7 +1513,7 @@ export function useCodexAccountsOverviewController(context: Pick<ReturnType<type
         setBatchDeleteJob(null);
       } catch (error) {
         setMessage({
-          text: t("codex.batchDelete.actionFailed", {
+          text: t("common.recycleJob.actionFailed", {
             error: String(error),
           }),
           tone: "error",

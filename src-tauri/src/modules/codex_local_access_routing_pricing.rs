@@ -162,6 +162,14 @@ fn resolve_subscription_expiry_ms(account: &CodexAccount) -> Option<i64> {
 }
 
 fn resolve_five_hour_reset_at(account: &CodexAccount, now: i64) -> Option<i64> {
+    resolve_quota_reset_at(account, now, 300)
+}
+
+fn resolve_weekly_reset_at(account: &CodexAccount, now: i64) -> Option<i64> {
+    resolve_quota_reset_at(account, now, 7 * 24 * 60)
+}
+
+fn resolve_quota_reset_at(account: &CodexAccount, now: i64, window: i64) -> Option<i64> {
     let quota = account.quota.as_ref()?;
     [
         (
@@ -176,7 +184,7 @@ fn resolve_five_hour_reset_at(account: &CodexAccount, now: i64) -> Option<i64> {
         ),
     ]
     .into_iter()
-    .filter(|(present, minutes, _)| *present != Some(false) && *minutes == Some(300))
+    .filter(|(present, minutes, _)| *present != Some(false) && minutes.is_some_and(|value| i64::from(value) == window))
     .filter_map(|(_, _, reset)| reset.filter(|reset| *reset > now))
     .min()
 }
@@ -193,6 +201,7 @@ fn build_routing_candidates(ordered_account_ids: &[String]) -> Vec<RoutingCandid
                 plan_rank: account.as_ref().and_then(resolve_plan_rank),
                 remaining_quota: account.as_ref().and_then(resolve_remaining_quota),
                 subscription_expiry_ms: account.as_ref().and_then(resolve_subscription_expiry_ms),
+                weekly_reset_at: account.as_ref().and_then(|account| resolve_weekly_reset_at(account, now)),
                 five_hour_reset_at: account
                     .as_ref()
                     .and_then(|account| resolve_five_hour_reset_at(account, now)),
@@ -253,6 +262,11 @@ fn compare_routing_candidates(
         }
         CodexLocalAccessRoutingStrategy::ExpirySoonFirst => {
             compare_option_i64_asc(left.subscription_expiry_ms, right.subscription_expiry_ms)
+                .then_with(|| compare_option_desc(left.plan_rank, right.plan_rank))
+                .then_with(|| compare_option_desc(left.remaining_quota, right.remaining_quota))
+        }
+        CodexLocalAccessRoutingStrategy::WeeklyResetSoonFirst => {
+            compare_option_i64_asc(left.weekly_reset_at, right.weekly_reset_at)
                 .then_with(|| compare_option_desc(left.plan_rank, right.plan_rank))
                 .then_with(|| compare_option_desc(left.remaining_quota, right.remaining_quota))
         }
@@ -1100,44 +1114,27 @@ fn sort_usage_api_keys(api_keys: &mut [CodexLocalAccessApiKeyStats]) {
     });
 }
 
-fn merge_missing_usage_accounts(
-    runtime: &mut Vec<CodexLocalAccessAccountStats>,
-    maintained: &[CodexLocalAccessAccountStats],
-) {
-    for item in maintained {
-        if !runtime
-            .iter()
-            .any(|existing| existing.account_id == item.account_id)
-        {
-            runtime.push(item.clone());
-        }
+fn merge_snapshot_usage(target: &mut CodexLocalAccessUsageStats, source: &CodexLocalAccessUsageStats) {
+    add_rollup_usage(target, source);
+    if let Some(text) = source.input_text {
+        target.input_text.get_or_insert_default().add(text);
     }
 }
 
-fn merge_missing_usage_models(
-    runtime: &mut Vec<CodexLocalAccessModelStats>,
-    maintained: &[CodexLocalAccessModelStats],
+fn merge_snapshot_rows<T>(
+    current: &mut Vec<T>,
+    saved: Vec<T>,
+    id: fn(&T) -> &str,
+    usage: fn(&mut T) -> &mut CodexLocalAccessUsageStats,
 ) {
-    for item in maintained {
-        if !runtime
-            .iter()
-            .any(|existing| existing.model_id == item.model_id)
-        {
-            runtime.push(item.clone());
-        }
-    }
-}
-
-fn merge_missing_usage_api_keys(
-    runtime: &mut Vec<CodexLocalAccessApiKeyStats>,
-    maintained: &[CodexLocalAccessApiKeyStats],
-) {
-    for item in maintained {
-        if !runtime
-            .iter()
-            .any(|existing| existing.api_key_id == item.api_key_id)
-        {
-            runtime.push(item.clone());
+    let positions: HashMap<_, _> = current.iter().enumerate()
+        .map(|(i, row)| (id(row).to_owned(), i))
+        .collect();
+    for mut row in saved {
+        if let Some(&i) = positions.get(id(&row)) {
+            merge_snapshot_usage(usage(&mut current[i]), usage(&mut row));
+        } else {
+            current.push(row);
         }
     }
 }
@@ -1171,6 +1168,8 @@ fn model_pricing(
             .map(|price| price.output_usd_per_million),
         priority_long_cached_input_usd_per_million: priority_long
             .map(|price| price.cached_input_usd_per_million),
+        fast_long_override: None,
+        ultrafast_long_override: None,
     }
 }
 
@@ -1459,6 +1458,29 @@ fn parse_billing_service_tier(service_tier: Option<&str>) -> CodexBillingService
     }
 }
 
+pub(crate) fn effective_billing_service_tier<'a>(
+    requested_service_tier: Option<&'a str>,
+    response_service_tier: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(response) = response_service_tier {
+        if matches!(
+            normalize_proxy_service_tier(response),
+            Some("priority" | "ultrafast" | "flex")
+        ) {
+            return Some(response);
+        }
+    }
+    if let Some(requested) = requested_service_tier {
+        if matches!(
+            normalize_proxy_service_tier(requested),
+            Some("priority" | "ultrafast" | "flex" | "standard")
+        ) {
+            return Some(requested);
+        }
+    }
+    response_service_tier.or(requested_service_tier)
+}
+
 fn is_openai_session_long_context_model(model_id: &str) -> bool {
     let normalized = normalize_known_openai_codex_model(model_id)
         .unwrap_or_else(|| model_id.trim().to_ascii_lowercase());
@@ -1517,18 +1539,6 @@ fn pricing_has_explicit_priority_rates(pricing: &CodexLocalAccessModelPricing) -
             .is_some_and(|value| value > 0.0)
 }
 
-/// Resolve unit prices after service_tier + long-context policy
-/// (absolute priority rates, else x2; Ultrafast per price book; Flex x0.5).
-#[cfg(test)]
-fn compute_effective_unit_prices(
-    pricing: &CodexLocalAccessModelPricing,
-    model_id: &str,
-    usage: Option<&UsageCapture>,
-    service_tier: Option<&str>,
-) -> CodexLocalAccessPrice {
-    compute_effective_unit_prices_at(pricing, model_id, usage, service_tier, now_ms())
-}
-
 fn compute_effective_unit_prices_at(
     pricing: &CodexLocalAccessModelPricing,
     model_id: &str,
@@ -1583,7 +1593,8 @@ fn compute_effective_unit_prices_at(
         _ => {}
     }
 
-    if should_apply_session_long_context(model_id, pricing, usage) {
+    let long_context = should_apply_session_long_context(model_id, pricing, usage);
+    if long_context {
         // Explicit Priority rates compose with the long-context multipliers.
         // Standard/Flex (and multiplier-based Priority) use the user's long prices.
         let derived = if is_grok_47_pricing_model(model_id) {
@@ -1608,20 +1619,66 @@ fn compute_effective_unit_prices_at(
         }
     }
 
+    let rate_override = if long_context {
+        match tier {
+            CodexBillingServiceTier::Priority => pricing.fast_long_override,
+            CodexBillingServiceTier::Ultrafast => pricing.ultrafast_long_override,
+            _ => None,
+        }.unwrap_or_default()
+    } else {
+        Default::default()
+    };
     CodexLocalAccessPrice {
-        input_usd_per_million: input_price * tier_multiplier,
-        cached_input_usd_per_million: cache_price * tier_multiplier,
-        output_usd_per_million: output_price * tier_multiplier,
+        input_usd_per_million: rate_override.input.unwrap_or(input_price * tier_multiplier),
+        cached_input_usd_per_million: rate_override.cached_input.unwrap_or(cache_price * tier_multiplier),
+        output_usd_per_million: rate_override.output.unwrap_or(output_price * tier_multiplier),
     }
+}
+
+fn normalize_long_override(value: Option<crate::models::codex_local_access::CodexLocalAccessPriceOverride>)
+    -> Option<crate::models::codex_local_access::CodexLocalAccessPriceOverride> {
+    let mut value = value?;
+    value.input = value.input.map(normalize_price_value);
+    value.cached_input = value.cached_input.map(normalize_price_value);
+    value.output = value.output.map(normalize_price_value);
+    (value.input.is_some() || value.cached_input.is_some() || value.output.is_some()).then_some(value)
 }
 
 fn default_model_pricing_presets() -> Vec<CodexLocalAccessModelPricing> {
     let timestamp_ms = now_ms();
     let book = crate::modules::codex_model_catalog::prices();
-    book.models.iter().flat_map(|entry| {
+    let mut official_models = book.models.iter().collect::<Vec<_>>();
+    official_models.sort_by_key(|entry| {
+        crate::modules::codex_model_catalog::recommended_model_rank(&entry.id).unwrap_or(usize::MAX)
+    });
+    official_models.into_iter().flat_map(|entry| {
         std::iter::once(&entry.id).chain(&entry.aliases)
             .map(move |id| openai_model_pricing(entry, id, timestamp_ms))
     }).chain(LOCAL_ONLY_MODEL_PRICES.iter().map(price_book_entry_to_model_pricing)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn pricing_presets_follow_the_recommended_codex_model_order() {
+    let presets = default_model_pricing_presets();
+    let ids = presets.iter().map(|entry| entry.model_id.as_str()).collect::<Vec<_>>();
+    assert_eq!(&ids[..9], &[
+        "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
+    ]);
+    assert!(ids.windows(2).any(|ids| ids == ["gpt-5.6-sol", "gpt-5.6"]));
+    assert_eq!(&ids[ids.len() - 2..], &["codex-auto-review", "grok-4.7"]);
+    let astra = &presets[0];
+    assert_eq!(astra.long_context_threshold_tokens, Some(272_000));
+    assert_eq!(astra.input_usd_per_million, 8.0);
+    assert_eq!(astra.cached_input_usd_per_million, Some(0.4));
+    assert_eq!(astra.output_usd_per_million, 40.0);
+    assert_eq!(astra.standard_long_input_usd_per_million, Some(16.0));
+    assert_eq!(astra.standard_long_cached_input_usd_per_million, Some(0.8));
+    assert_eq!(astra.standard_long_output_usd_per_million, Some(60.0));
+    assert_eq!(astra.priority_input_usd_per_million, Some(16.0));
+    assert_eq!(astra.priority_cached_input_usd_per_million, Some(0.8));
+    assert_eq!(astra.priority_output_usd_per_million, Some(80.0));
 }
 
 fn openai_model_pricing(price: &crate::modules::codex_model_prices::ModelPrice, id: &str, timestamp_ms: i64) -> CodexLocalAccessModelPricing {
@@ -1683,7 +1740,11 @@ fn normalize_model_pricings(
             continue;
         }
         let preset = resolve_base_model_pricing(None, &model_id);
+        let fast_long_override = normalize_long_override(pricing.fast_long_override);
+        let ultrafast_long_override = normalize_long_override(pricing.ultrafast_long_override);
         let has_custom_rates = pricing.standard_long_price_override
+            || fast_long_override.is_some()
+            || ultrafast_long_override.is_some()
             || pricing.long_context_threshold_tokens.is_some()
             || pricing.priority_input_usd_per_million.is_some()
             || pricing.priority_cached_input_usd_per_million.is_some()
@@ -1780,6 +1841,8 @@ fn normalize_model_pricings(
             priority_long_input_usd_per_million: None,
             priority_long_output_usd_per_million: None,
             priority_long_cached_input_usd_per_million: None,
+            fast_long_override,
+            ultrafast_long_override,
         });
     }
     normalized
@@ -1799,7 +1862,7 @@ fn optional_price_matches_legacy(value: Option<f64>, expected: f64) -> bool {
 /// Former built-in rates that should follow the new book going forward.
 /// Custom overrides that are not these snapshots are kept.
 fn is_superseded_default_56_pricing(pricing: &CodexLocalAccessModelPricing) -> bool {
-    if pricing.standard_long_price_override {
+    if pricing.standard_long_price_override || pricing.fast_long_override.is_some() || pricing.ultrafast_long_override.is_some() {
         return false;
     }
     let model_id = normalize_known_openai_codex_model(&pricing.model_id)
@@ -1890,6 +1953,8 @@ fn same_model_pricing_fields(
         && left.priority_long_output_usd_per_million == right.priority_long_output_usd_per_million
         && left.priority_long_cached_input_usd_per_million
             == right.priority_long_cached_input_usd_per_million
+        && left.fast_long_override == right.fast_long_override
+        && left.ultrafast_long_override == right.ultrafast_long_override
 }
 
 fn changed_model_pricing_ids(

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Plug, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
   PlatformOverviewTabsHeader,
@@ -10,16 +11,20 @@ import {
 } from '../components/codebuddy-suite/CodebuddySuiteAccountsSharedView';
 import { useProviderAccountsPage } from '../hooks/useProviderAccountsPage';
 import * as zcodeService from '../services/zcodeService';
+import * as codexService from '../services/codexService';
+import { emitAccountsChanged } from '../utils/accountSyncEvents';
 import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
+import { getZcodePlanPresentation } from '../presentation/providerPlanBadge';
 import {
   getZcodeAccountDisplayEmail,
-  getZcodePlanBadge,
   getZcodeQuotaGroups,
+  getZcodeRemainingOnly,
   getZcodeUsage,
   hasZcodeQuotaData,
   type ZcodeAccount,
 } from '../types/zcode';
 import { compareCurrentAccountFirst } from '../utils/currentAccountSort';
+import { isInternationalZcodeAccount } from '../utils/proxyManagementNavigation';
 import { ZcodeInstancesContent } from './ZcodeInstancesPage';
 
 const FLOW_NOTICE_KEY = 'agtools.zcode.flow_notice_collapsed';
@@ -29,6 +34,7 @@ export function ZcodeAccountsPage() {
   const [activeTab, setActiveTab] = useState<PlatformOverviewTab>('overview');
   const [oauthProvider, setOauthProvider] = useState<zcodeService.ZcodeOAuthProvider>('zai');
   const [apiKeyProvider, setApiKeyProvider] = useState<zcodeService.ZcodeApiKeyProvider>('zai');
+  const [codexBindingId, setCodexBindingId] = useState<string | null>(null);
   const store = useZcodeAccountStore();
 
   const page = useProviderAccountsPage<ZcodeAccount>({
@@ -89,9 +95,38 @@ export function ZcodeAccountsPage() {
     [page.sortDirection, store.accounts, store.currentAccountId],
   );
 
+  const handleExposeToCodex = async (account: ZcodeAccount) => {
+    if ((account.auth_mode !== 'api_key' && account.auth_mode !== 'oauth') || codexBindingId) return;
+    setCodexBindingId(account.id);
+    try {
+      await codexService.addCodexAccountFromZcode(account.id);
+      await emitAccountsChanged({ platformId: 'codex', reason: 'import' });
+      page.setMessage({
+        text: t('common.shared.exposeToCodex.success', '已接入 Codex'),
+        tone: 'success',
+      });
+    } catch (error) {
+      const reason = String(error).replace(/^Error:\s*/, '');
+      const messages: Record<string, string> = {
+        ZCODE_START_PLAN_REQUIRED: t('zcode.exposeToCodex.startPlan'),
+        ZCODE_BIGMODEL_PROJECT_API_KEY_REQUIRED: t('zcode.exposeToCodex.projectKey'),
+        ZCODE_OAUTH_REAUTH_REQUIRED: t('zcode.exposeToCodex.signIn'),
+      };
+      page.setMessage({
+        text: t('common.shared.exposeToCodex.failed', '接入 Codex 失败：{{error}}', {
+          error: messages[reason] ?? reason,
+        }),
+        tone: 'error',
+      });
+    } finally {
+      setCodexBindingId(null);
+    }
+  };
+
   const platformConfig: CodebuddySuiteAccountsPlatformConfig<ZcodeAccount> = {
     pageClassName: 'zcode-accounts-page',
     quickSettingsType: 'zcode',
+    canUseAccountProxy: isInternationalZcodeAccount,
     searchPlaceholderKey: 'zcode.search',
     searchPlaceholderDefault: '搜索 ZCode 账号...',
     flowNotice: {
@@ -140,20 +175,45 @@ export function ZcodeAccountsPage() {
     importLocalClientKey: 'zcode.import.localClient',
     importLocalClientDefault: '从本机 ZCode 导入',
     getDisplayEmail: getZcodeAccountDisplayEmail,
-    getPlanBadge: getZcodePlanBadge,
+    getPlanBadge: getZcodePlanPresentation,
     getSearchText: (account) =>
       [
         getZcodeAccountDisplayEmail(account),
         account.display_name,
         account.user_id,
         account.provider,
-        getZcodePlanBadge(account),
+        getZcodePlanPresentation(account).label,
       ]
         .filter(Boolean)
         .join(' '),
     getUsage: getZcodeUsage,
     getQuotaGroups: getZcodeQuotaGroups,
     hasQuotaData: (account) => hasZcodeQuotaData(account),
+    renderQuotaSummary: (account) => {
+      const remaining = getZcodeRemainingOnly(account);
+      if (remaining == null) return null;
+      return (
+        <div className="quota-header">
+          <span className="quota-name">{t('common.remainingQuota')}</span>
+          <span>{remaining.toLocaleString()}</span>
+        </div>
+      );
+    },
+    renderCardActionExtra: (account) => account.auth_mode === 'api_key' || account.auth_mode === 'oauth' ? (
+      <button
+        type="button"
+        className="card-action-btn"
+        disabled={codexBindingId !== null}
+        aria-busy={codexBindingId === account.id}
+        aria-label={t('common.shared.exposeToCodex.action', '接入 Codex')}
+        title={t('zcode.exposeToCodex.title', '仅在 Native Rust 网关中接入，不会复制 ZCode API Key 或 OAuth Token 到 Codex 配置')}
+        onClick={() => { void handleExposeToCodex(account); }}
+      >
+        {codexBindingId === account.id
+          ? <RefreshCw size={14} className="loading-spinner" aria-hidden="true" />
+          : <Plug size={14} aria-hidden="true" />}
+      </button>
+    ) : null,
     usagePrefix: 'zcode',
     quotaPrefix: 'zcode',
     tableUsageClassName: 'zcode-table-usage',

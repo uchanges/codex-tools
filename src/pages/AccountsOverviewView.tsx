@@ -1,18 +1,32 @@
 import { PlatformWorkspaceState } from '../components/platform/PlatformWorkspaceState';
+import { AntigravityAuthorizationCode } from '../components/antigravity/AntigravityAuthorizationCode';
+import { accountVerificationReason } from '../utils/accountFilters'
+import { AccountGuide, EmptyGuide } from '../components/account-guide/AccountGuide';
+import { ExternalAuthorizationAction } from '../components/authorization/ExternalAuthorizationAction';
+import { AccountOverviewToolbar } from '../components/AccountOverviewToolbar';
+import { ResponsiveDisclosure } from '../components/ResponsiveDisclosure';
+import { useEffect, useRef, useState } from 'react';
+import { AccountRecycleBinButton, AccountRecycleBinModal } from '../components/AccountRecycleBinModal';
+import { AccountRecycleJob } from '../components/AccountRecycleJob';
+import { useAccountStore } from '../stores/useAccountStore';
+import { emitAccountsChanged } from '../utils/accountSyncEvents';
 import { LOCAL_HISTORY_TIMEOUT } from '../hooks/useLocalHistory';
-import { createPortal } from 'react-dom';
-import { Plus, RefreshCw, Upload, Trash2, Rocket, X, Globe, KeyRound, Database, Plug, Copy, Check, LayoutGrid, List, Search, CircleAlert, Info, RotateCw, History, ArrowDownWideNarrow, ArrowUp, ArrowDown, Wrench, Rows3, GripVertical, Eye, EyeOff, BookOpen, FileUp, ExternalLink, FolderOpen, FolderPlus, FileText, ChevronDown } from 'lucide-react';
+import { Plus, RefreshCw, Upload, Trash2, Rocket, X, Globe, KeyRound, Database, Plug, Copy, Check, LayoutGrid, List, Search, CircleAlert, Info, RotateCw, History, ArrowDownWideNarrow, ArrowUp, ArrowDown, Wrench, Rows3, GripVertical, Eye, EyeOff, BookOpen, FileUp, FolderOpen, FolderPlus, FileText } from 'lucide-react';
 import * as accountService from '../services/accountService';
-import { getAntigravityTierBadge, getQuotaClass, formatResetTimeDisplay } from '../utils/account';
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { getAntigravityQuotaRefreshError, getAntigravityTierBadge, getQuotaClass, formatResetTimeDisplay, formatAgyCliDiagnostic, isAgyUserinfoConnectionClosed } from '../utils/account';
 import { TagEditModal } from '../components/TagEditModal';
 import { ExportJsonModal } from '../components/ExportJsonModal';
 import { PaginationControls } from '../components/PaginationControls';
 import { SingleSelectFilterDropdown } from '../components/SingleSelectFilterDropdown';
+import { AntigravityErrorActions, AntigravityErrorDialog } from '../components/antigravity/AntigravityErrorDialog';
+import { formatAntigravitySwitchError } from '../utils/antigravitySwitchError';
 import { ModalErrorMessage } from '../components/ModalErrorMessage';
 import { MfaQuickCodeSelect } from '../components/MfaQuickCodeSelect';
 import { ANTIGRAVITY_RESET_SORT_PREFIX } from '../utils/antigravityAccountSort';
 import { OverviewTabsHeader } from '../components/OverviewTabsHeader';
+import { AntigravityCommonSettings } from '../components/antigravity/AntigravityDesktopSettings';
+import { DiagnosticStatus, DiagnosticText } from '../components/DiagnosticDialog';
+import { AntigravityCliGuideBanner, AntigravityCliInstallModal, AntigravityCliUpgradeAction } from '../components/antigravity/AntigravityCliInstallGuide';
 import { AntigravityTokenUsageSummary } from '../components/antigravity/AntigravityTokenUsageSummary';
 import { FileCorruptedModal } from '../components/FileCorruptedModal';
 import { AccountSelectionToolbar } from '../components/AccountSelectionToolbar';
@@ -20,16 +34,20 @@ import { QuickSettingsPopover } from '../components/QuickSettingsPopover';
 import { PlatformQuotaHistoryButton } from '../components/PlatformQuotaHistoryButton';
 import { MultiSelectFilterDropdown } from '../components/MultiSelectFilterDropdown';
 import { AccountTagFilterDropdown } from '../components/AccountTagFilterDropdown';
-import { getMfaOtpToken } from '../utils/mfaVault';
-import { loadSavedMfaRecords } from '../services/mfaRecoveryService';
+import { AccountNoteDialog } from '../components/AccountNoteDialog';
 import { ANTIGRAVITY_CLIENT_LABELS, ANTIGRAVITY_DESKTOP_CLIENTS } from '../utils/antigravityRuntimeTarget';
 import type { AccountsFilterType, useAccountsPageController } from "./AccountsPage";
 
 export type AccountsOverviewViewProps = Omit<ReturnType<typeof useAccountsPageController>,
   'launchAccount' | 'closeLaunchDialog' | 'confirmLaunchSwitch'>;
 
+function revealOAuthError(node: HTMLDivElement | null) {
+  node?.scrollIntoView({ block: 'nearest' });
+}
+
 /** 渲染 AccountsPage 的界面；业务状态与动作统一由 Controller 提供。 */
 export function AccountsOverviewView(props: AccountsOverviewViewProps) {
+  const authorizationCode = useRef<HTMLInputElement>(null);
   const {
     grouping,
     accountNoteCopiedKey,
@@ -53,7 +71,6 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     addTab,
     addTargetGroup,
     allPaginatedSelected,
-    ANTIGRAVITY_ACCOUNT_NOTE_MAX_LENGTH,
     ANTIGRAVITY_TOKEN_BATCH_EXAMPLE,
     ANTIGRAVITY_TOKEN_SINGLE_EXAMPLE,
     antigravitySeamlessSwitchUnlocked,
@@ -65,7 +82,6 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     confirmClearSwitchHistory,
     confirmDelete,
     confirmDeleteTag,
-    copiedValidationUrlAccountId,
     copyAccountNoteValue,
     currentAccount,
     customSortAccounts,
@@ -88,19 +104,17 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     fileCorruptedError,
     filteredAccounts,
     filterTypes,
-    formatAntigravityMailPreviewTime,
     formatDate,
-    formatMfaRecordOption,
     formatSwitchHistoryAutoReason,
     formatSwitchHistoryOrigin,
     formatSwitchHistoryStage,
     formatSwitchHistoryTrigger,
+    countdownNowMs,
     getQuotaDisplayItems,
     groupByTag,
     handleBatchDelete,
     handleClearSwitchHistory,
     handleCopyOauthUrl,
-    handleCopyValidationUrl,
     handleCustomSortDragMove,
     handleCustomSortDragStart,
     handleExport,
@@ -108,10 +122,9 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     handleImportFromFiles,
     handleImportFromLocal,
     handleImportFromTools,
-    handleOAuthComplete,
     handleOAuthStart,
-    handlePendingOAuthComplete,
-    handlePendingOAuthStart,
+    oauthPrepareError,
+    retryOAuthPrepare,
     handleRefresh,
     handleRefreshAll,
     handleSaveAccountNote,
@@ -136,7 +149,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     moveCustomSortAccount,
     oauthAccountNoteForm,
     oauthAccountNoteMode,
-    oauthCallbackError,
+    dismissAddFailure,
     oauthCallbackInput,
     oauthCallbackSubmitting,
     oauthUrl,
@@ -154,7 +167,6 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     refreshing,
     refreshingAll,
     renderCompactView,
-    renderErrorMessage,
     renderGridView,
     renderListView,
     requestDeleteTag,
@@ -210,6 +222,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     switchHistoryError,
     switchHistoryMigrating,
     refreshSwitchHistory,
+    recycleJob,
     t,
     tagDeleteConfirm,
     tagDeleteConfirmError,
@@ -228,10 +241,39 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
     viewMode,
     wakeupRunning,
   } = props;
+  const [dismissedPreparation, setDismissedPreparation] = useState(false);
+  const prepareFailure = showAddModal && addTab === 'oauth' && oauthPrepareError
+    && oauthPrepareError !== 'ANTIGRAVITY_UNIFIED_CLI_REQUIRED' && oauthPrepareError !== 'ANTIGRAVITY_UNIFIED_CLI_OUTDATED'
+    ? oauthPrepareError : null;
+  useEffect(() => {
+    if (!prepareFailure) setDismissedPreparation(false);
+    else if (addStatus === 'error') setDismissedPreparation(true);
+  }, [prepareFailure, addStatus]);
+  const [recycleBinOpen, setRecycleBinOpen] = useState(false);
+  const [cliSetupModalOpen, setCliSetupModalOpen] = useState(false);
+  const recycleBinButton = <AccountRecycleBinButton onOpen={() => setRecycleBinOpen(true)} />;
 
   return (
     <>
-      <main className="main-content accounts-page platform-workspace-page" data-workspace="antigravity">
+      {recycleBinOpen && (
+        <AccountRecycleBinModal
+          platform="antigravity"
+          maskAccountText={maskAccountText}
+          onClose={() => setRecycleBinOpen(false)}
+          onRestored={async () => {
+            await useAccountStore.getState().fetchAccounts({ background: true, fresh: true, throwOnError: true });
+            await emitAccountsChanged({ platformId: 'antigravity', reason: 'restore' });
+          }}
+        />
+      )}
+      {cliSetupModalOpen && (
+        <AntigravityCliInstallModal
+          onClose={() => { setCliSetupModalOpen(false); if (oauthPrepareError) retryOAuthPrepare(); }}
+          onRefreshAllQuota={handleRefreshAll}
+          refreshingAllQuota={refreshingAll}
+        />
+      )}
+      <main className="main-content accounts-page antigravity-overview platform-workspace-page" data-workspace="antigravity">
         <OverviewTabsHeader
           active="overview"
           onNavigate={onNavigate}
@@ -243,8 +285,12 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
           onOpenDetail={() => onNavigate?.('antigravity-usage')}
         />
 
+        <AntigravityCliGuideBanner
+          onOpenModal={() => setCliSetupModalOpen(true)}
+        />
+
         {/* 工具栏 */}
-        <div className="toolbar platform-workspace-account-toolbar">
+        <AccountOverviewToolbar className="platform-workspace-account-toolbar">
           <div className="toolbar-left">
             <div className="search-box">
               <Search size={16} className="search-icon" />
@@ -281,98 +327,101 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
               </button>
             </div>
 
-            <MultiSelectFilterDropdown
-              options={tierFilterOptions}
-              selectedValues={filterTypes}
-              allLabel={t('accounts.filter.all', { count: tierCounts.all })}
-              filterLabel={t('accounts.filterLabel', '筛选')}
-              clearLabel={t('accounts.clearFilter', '清空筛选')}
-              emptyLabel={t('common.none', '暂无')}
-              ariaLabel={t('accounts.filterLabel', '筛选')}
-              onToggleValue={(value) => toggleFilterTypeValue(value as AccountsFilterType)}
-              onClear={clearFilterTypes}
-            />
+            <ResponsiveDisclosure variant="filters" label={(filterTypes.length + tagFilter.length) ? t('common.activeFilters', { count: filterTypes.length + tagFilter.length }) : t('accounts.filterLabel')} showLabel>
+              <MultiSelectFilterDropdown
+                options={tierFilterOptions}
+                selectedValues={filterTypes}
+                allLabel={t('accounts.filter.all', { count: tierCounts.all })}
+                filterLabel={t('accounts.filterLabel', '筛选')}
+                clearLabel={t('accounts.clearFilter', '清空筛选')}
+                emptyLabel={t('common.none', '暂无')}
+                ariaLabel={t('accounts.filterLabel', '筛选')}
+                onToggleValue={(value) => toggleFilterTypeValue(value as AccountsFilterType)}
+                onClear={clearFilterTypes}
+              />
 
-            <AccountTagFilterDropdown
-              availableTags={availableTags}
-              selectedTags={tagFilter}
-              onToggleTag={toggleTagFilterValue}
-              onClear={clearTagFilter}
-              onDeleteTag={requestDeleteTag}
-              groupByTag={groupByTag}
-              onToggleGroupByTag={setGroupByTag}
-            />
-            {/* 排序下拉菜单 */}
-            <SingleSelectFilterDropdown
-              value={sortBy}
-              options={[
-                {
-                  value: 'overall',
-                  label: t('accounts.sort.overall', '按综合配额'),
-                },
-                {
-                  value: 'created_at',
-                  label: t('accounts.sort.createdAt', '按创建时间'),
-                },
-                {
-                  value: 'last_switched_at',
-                  label: t('accounts.lastSwitchTime'),
-                },
-                ...displayGroups.map((group) => ({
-                  value: group.id,
-                  label: t('accounts.sort.byGroup', {
-                    group: group.name,
-                    defaultValue: `按 ${group.name} 配额`,
-                  }),
-                })),
-                ...displayGroups.map((group) => ({
-                  value: `${ANTIGRAVITY_RESET_SORT_PREFIX}${group.id}`,
-                  label: t('accounts.sort.byGroupReset', {
-                    group: group.name,
-                    defaultValue: `按 ${group.name} 重置时间`,
-                  }),
-                })),
-                {
-                  value: 'custom',
-                  label: t('common.shared.sort.custom'),
-                },
-              ]}
-              ariaLabel={t('accounts.sortLabel', '排序')}
-              icon={<ArrowDownWideNarrow size={14} />}
-              onChange={handleSortByChange}
-            />
+              <AccountTagFilterDropdown
+                availableTags={availableTags}
+                selectedTags={tagFilter}
+                onToggleTag={toggleTagFilterValue}
+                onClear={clearTagFilter}
+                onDeleteTag={requestDeleteTag}
+                groupByTag={groupByTag}
+                onToggleGroupByTag={setGroupByTag}
+              />
+              {/* 排序下拉菜单 */}
+              <SingleSelectFilterDropdown
+                value={sortBy}
+                options={[
+                  {
+                    value: 'overall',
+                    label: t('accounts.sort.overall', '按综合配额'),
+                  },
+                  {
+                    value: 'created_at',
+                    label: t('accounts.sort.createdAt', '按创建时间'),
+                  },
+                  {
+                    value: 'last_switched_at',
+                    label: t('accounts.lastSwitchTime'),
+                  },
+                  ...displayGroups.map((group) => ({
+                    value: group.id,
+                    label: t('accounts.sort.byGroup', {
+                      group: group.name,
+                      defaultValue: `按 ${group.name} 配额`,
+                    }),
+                  })),
+                  ...displayGroups.map((group) => ({
+                    value: `${ANTIGRAVITY_RESET_SORT_PREFIX}${group.id}`,
+                    label: t('accounts.sort.byGroupReset', {
+                      group: group.name,
+                      defaultValue: `按 ${group.name} 重置时间`,
+                    }),
+                  })),
+                  {
+                    value: 'custom',
+                    label: t('common.shared.sort.custom'),
+                  },
+                ]}
+                ariaLabel={t('accounts.sortLabel', '排序')}
+                icon={<ArrowDownWideNarrow size={14} />}
+                onChange={handleSortByChange}
+              />
 
-            {/* 排序方向切换按钮 / 自定义排序配置按钮 */}
-            {!isCustomSortActive ? (
-              <button
-                className="sort-direction-btn"
-                onClick={() =>
-                  setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))
-                }
-                title={
-                  sortDirection === 'desc'
-                    ? t('accounts.sort.descTooltip', '当前：降序，点击切换为升序')
-                    : t('accounts.sort.ascTooltip', '当前：升序，点击切换为降序')
-                }
-                aria-label={t('accounts.sort.toggleDirection', '切换排序方向')}
-              >
-                {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
-              </button>
-            ) : (
-              <button
-                className="sort-direction-btn"
-                onClick={() => setShowCustomSortModal(true)}
-                title={t('common.shared.sort.customSettingsTooltip')}
-                aria-label={t('common.shared.sort.customSettingsTooltip')}
-              >
-                <Wrench size={14} />
-              </button>
-            )}
+              {/* 排序方向切换按钮 / 自定义排序配置按钮 */}
+              {!isCustomSortActive ? (
+                <button
+                  className="sort-direction-btn"
+                  onClick={() =>
+                    setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'))
+                  }
+                  title={
+                    sortDirection === 'desc'
+                      ? t('accounts.sort.descTooltip', '当前：降序，点击切换为升序')
+                      : t('accounts.sort.ascTooltip', '当前：升序，点击切换为降序')
+                  }
+                  aria-label={t('accounts.sort.toggleDirection', '切换排序方向')}
+                >
+                  {sortDirection === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+                </button>
+              ) : (
+                <button
+                  className="sort-direction-btn"
+                  onClick={() => setShowCustomSortModal(true)}
+                  title={t('common.shared.sort.customSettingsTooltip')}
+                  aria-label={t('common.shared.sort.customSettingsTooltip')}
+                >
+                  <Wrench size={14} />
+                </button>
+              )}
+            </ResponsiveDisclosure>
           </div>
 
           <div className="toolbar-right">
             {(accounts.length > 0) && (
               <button
+                data-guide-add
                 type="button"
                 className="btn btn-primary platform-workspace-add"
                 onClick={() => openAddModal('oauth')}
@@ -383,6 +432,9 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 <span>{t('accounts.addAccount')}</span>
               </button>
             )}
+            <AccountGuide platform="antigravity" ready={props.guideReady}
+              accounts={accounts} currentId={currentAccount?.id} items={filteredAccounts} pagination={pagination}
+              open={showAddModal} close={closeAddModal} busy={importing || savingPendingOAuthAccount} />
             <button
               className="btn btn-secondary icon-only"
               onClick={handleRefreshAll}
@@ -395,80 +447,92 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 className={refreshingAll ? 'loading-spinner' : ''}
               />
             </button>
-            {antigravitySeamlessSwitchUnlocked && (
+            <ResponsiveDisclosure>
+              {antigravitySeamlessSwitchUnlocked && (
+                <button
+                  className="btn btn-secondary icon-only"
+                  onClick={openSwitchHistoryModal}
+                  title={t('accounts.switchHistory.title', '切换记录')}
+                  aria-label={t('accounts.switchHistory.title', '切换记录')}
+                >
+                  <History size={14} />
+                </button>
+              )}
               <button
                 className="btn btn-secondary icon-only"
-                onClick={openSwitchHistoryModal}
-                title={t('accounts.switchHistory.title', '切换记录')}
-                aria-label={t('accounts.switchHistory.title', '切换记录')}
+                onClick={togglePrivacyMode}
+                title={
+                  privacyModeEnabled
+                    ? t('privacy.showSensitive', '显示邮箱')
+                    : t('privacy.hideSensitive', '隐藏邮箱')
+                }
+                aria-label={
+                  privacyModeEnabled
+                    ? t('privacy.showSensitive', '显示邮箱')
+                    : t('privacy.hideSensitive', '隐藏邮箱')
+                }
               >
-                <History size={14} />
+                {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
-            )}
-            <button
-              className="btn btn-secondary icon-only"
-              onClick={togglePrivacyMode}
-              title={
-                privacyModeEnabled
-                  ? t('privacy.showSensitive', '显示邮箱')
-                  : t('privacy.hideSensitive', '隐藏邮箱')
-              }
-              aria-label={
-                privacyModeEnabled
-                  ? t('privacy.showSensitive', '显示邮箱')
-                  : t('privacy.hideSensitive', '隐藏邮箱')
-              }
-            >
-              {privacyModeEnabled ? <EyeOff size={14} /> : <Eye size={14} />}
-            </button>
-            <button
-              className="btn btn-secondary export-btn icon-only"
-              onClick={handleExport}
-              disabled={exporting || filteredAccounts.length === 0}
-              title={
-                exportSelectionCount > 0
-                  ? `${t('accounts.export')} (${exportSelectionCount})`
-                  : t('accounts.export')
-              }
-              aria-label={
-                exportSelectionCount > 0
-                  ? `${t('accounts.export')} (${exportSelectionCount})`
-                  : t('accounts.export')
-              }
-            >
-              <Upload size={14} />
-            </button>
-            {!grouping.activeGroupId && (
               <button
-                className="btn btn-secondary icon-only"
-                onClick={() => grouping.setShowManageModal(true)}
-                title={t('accounts.groups.manageTitle')}
-                aria-label={t('accounts.groups.manageTitle')}
+                className="btn btn-secondary export-btn icon-only"
+                onClick={handleExport}
+                disabled={exporting || filteredAccounts.length === 0}
+                title={
+                  exportSelectionCount > 0
+                    ? `${t('accounts.export')} (${exportSelectionCount})`
+                    : t('accounts.export')
+                }
+                aria-label={
+                  exportSelectionCount > 0
+                    ? `${t('accounts.export')} (${exportSelectionCount})`
+                    : t('accounts.export')
+                }
               >
-                <FolderOpen size={14} />
+                <Upload size={14} />
               </button>
-            )}
-            <PlatformQuotaHistoryButton platform="antigravity" accounts={accounts.map((account) => ({
-              value: account.id, label: maskAccountText(account.email), createdAt: account.created_at,
-            }))} />
-            <QuickSettingsPopover
-              key={antigravityRuntimeTarget}
-              type="antigravity"
-              antigravityRuntimeTarget={antigravityRuntimeTarget}
-            />
+              {!grouping.activeGroupId && (
+                <button
+                  className="btn btn-secondary icon-only"
+                  onClick={() => grouping.setShowManageModal(true)}
+                  title={t('accounts.groups.manageTitle')}
+                  aria-label={t('accounts.groups.manageTitle')}
+                >
+                  <FolderOpen size={14} />
+                </button>
+              )}
+              <PlatformQuotaHistoryButton platform="antigravity" accounts={accounts.map((account) => {
+                const tier = getAntigravityTierBadge(account.quota);
+                return {
+                  value: account.id,
+                  label: maskAccountText(account.email),
+                  createdAt: account.created_at,
+                  badge: <span className={`tier-badge ${tier.className}`} title={tier.rawTier || tier.label}>{tier.label}</span>,
+                };
+              })} />
+              <QuickSettingsPopover
+                key={antigravityRuntimeTarget}
+                type="antigravity"
+                antigravityRuntimeTarget={antigravityRuntimeTarget}
+              />
+            </ResponsiveDisclosure>
           </div>
-        </div>
+        </AccountOverviewToolbar>
+
+        <AntigravityCommonSettings />
 
         {(accounts.length > 0 || grouping.groups.length > 0) && (
           <AccountSelectionToolbar
             selectedCount={selected.size}
             allSelected={allPaginatedSelected}
+            hasSelectedInScope={paginatedIds.some((id) => selected.has(id))}
             disabled={paginatedIds.length === 0}
             onToggleSelectAll={toggleSelectAll}
             onClearSelection={() => setSelected(new Set())}
             grouping={grouping}
             accounts={accounts}
             selectedIds={Array.from(selected)}
+            alwaysActions={recycleBinButton}
             actions={(
               <>
                 <button
@@ -487,8 +551,9 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 <button
                   className="btn btn-danger icon-only"
                   onClick={handleBatchDelete}
-                  title={`${t('common.delete')} (${selected.size})`}
-                  aria-label={`${t('common.delete')} (${selected.size})`}
+                  disabled={selected.size === 0}
+                  title={`${t('common.recycleBin.move')} (${selected.size})`}
+                  aria-label={`${t('common.recycleBin.move')} (${selected.size})`}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -512,22 +577,37 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
           </div>
         )}
 
+        {recycleJob.job && (
+          <AccountRecycleJob
+            batchDeleteJob={recycleJob.job}
+            batchDeleteBusy={recycleJob.busy}
+            handlePauseBatchDelete={recycleJob.pause}
+            handleResumeBatchDelete={recycleJob.resume}
+            handleRetryFailedBatchDelete={recycleJob.retry}
+            handleClearBatchDelete={recycleJob.clear}
+          />
+        )}
+
         {/* 内容区域 */}
         {loading && accounts.length === 0 ? (
           <PlatformWorkspaceState kind="loading" title={t('common.loading')} />
         ) : accounts.length === 0 ? (
           <PlatformWorkspaceState kind="empty" title={t('accounts.empty.title')} description={t('accounts.empty.desc')}>
-            <button type="button" className="btn btn-primary platform-workspace-add" onClick={() => openAddModal('oauth')}>
+            <button data-guide-add type="button" className="btn btn-primary platform-workspace-add" onClick={() => openAddModal('oauth')}>
               <Plus size={16} aria-hidden="true" />
               {t('accounts.empty.btn')}
             </button>
+            <EmptyGuide platform="antigravity" />
+            {recycleBinButton}
             <button type="button" className="btn btn-secondary" onClick={() => onNavigate?.('manual')}>
               <BookOpen size={16} aria-hidden="true" />
               {t('manual.navTitle', 'Open the guide')}
             </button>
           </PlatformWorkspaceState>
         ) : filteredAccounts.length === 0 && !hasVisibleAccountGroups ? (
-          <PlatformWorkspaceState kind="no-match" title={t('accounts.noMatch.title')} description={t('accounts.noMatch.desc')} />
+          <PlatformWorkspaceState kind="no-match" title={t('accounts.noMatch.title')} description={t('accounts.noMatch.desc')}>
+            {recycleBinButton}
+          </PlatformWorkspaceState>
         ) : viewMode === 'grid' ? (
           renderGridView()
         ) : viewMode === 'list' ? (
@@ -556,11 +636,13 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
       {showAddModal && (
         <div className="modal-overlay">
           <div
-            className="modal modal-lg add-account-modal platform-account-add-modal"
+            className="modal add-account-modal platform-account-add-modal antigravity-add-modal"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <h2>{t('modals.addAccount.title')}</h2>
+              <h2>{t(pendingOAuthAccount && addTab === 'oauth'
+                ? pendingOAuthAccount.pending_oauth ? 'accounts.oauth.authorizeNow' : 'common.reauthorize'
+                : 'modals.addAccount.title')}</h2>
               <button className="modal-close" onClick={closeAddModal} aria-label={t('common.close', '关闭')}>
                 <X size={20} />
               </button>
@@ -578,7 +660,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                   </span>
                 </div>
               )}
-              <div className="add-tabs">
+              <div data-guide-methods className="add-tabs">
                 <button
                   className={`add-tab ${addTab === 'oauth' ? 'active' : ''}`}
                   onClick={() => {
@@ -586,7 +668,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                     resetAddModalState()
                   }}
                 >
-                  <Globe size={14} /> {t('accounts.tabs.oauth')}
+                  <Globe size={14} /> {t('accounts.oauth.modeUnified')}
                 </button>
                 <button
                   className={`add-tab ${addTab === 'token' ? 'active' : ''}`}
@@ -609,7 +691,8 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
               </div>
 
               {addTab === 'oauth' && (
-                <div className="add-panel">
+                <div className="add-panel antigravity-oauth-panel">
+                  <p className="add-panel-desc">{t('accounts.oauth.unifiedHint')}</p>
                   <div className="codex-pending-oauth-draft antigravity-pending-oauth-draft">
                     <div className="oauth-link">
                       <label>{t('codex.pendingAuth.emailLabel', '待授权账号')}</label>
@@ -621,7 +704,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                             setPendingOAuthEmailInput(event.target.value)
                             setPendingOAuthEmailError(null)
                           }}
-                          placeholder={t('codex.pendingAuth.emailPlaceholder', '输入账号邮箱')}
+                          placeholder={t('accounts.oauth.pendingEmailPlaceholder', '输入 Google 账号邮箱')}
                           readOnly={Boolean(pendingOAuthAccount)}
                           disabled={savingPendingOAuthAccount}
                         />
@@ -649,77 +732,47 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                       </button>
                     ) : null}
                   </div>
-                  <div className="oauth-hint">
-                    <Globe size={18} />
-                    <span>{t('accounts.oauth.hint')}</span>
+                  <div className="antigravity-oauth-actions">
+                    <ExternalAuthorizationAction
+                      platform="antigravity"
+                      accountId={pendingOAuthAccount?.id}
+                      label={t(!oauthUrl && !oauthPrepareError ? 'common.shared.oauth.preparing' : 'accounts.oauth.openGoogle')}
+                      variant={addStatus === 'loading' || oauthCallbackInput.trim() ? 'secondary' : 'primary'}
+                      onOpen={async (browserId) => {
+                        authorizationCode.current?.focus()
+                        void handleOAuthStart(browserId)
+                      }}
+                      onCopyLink={handleCopyOauthUrl}
+                      disabled={!oauthUrl || addStatus === 'loading' || addStatus === 'success' || oauthCallbackSubmitting}
+                    />
+                    {oauthUrlCopied && <span role="status">{t('common.copied')}</span>}
                   </div>
-                  <div className="oauth-actions">
-                    <button
-                      className="btn btn-primary"
-                      onClick={pendingOAuthAccount ? handlePendingOAuthStart : handleOAuthStart}
-                      disabled={addStatus === 'loading'}
-                    >
-                      <Globe size={16} /> {t('accounts.oauth.start')}
-                    </button>
-                    <button
-                      className="btn btn-secondary"
-                      onClick={pendingOAuthAccount ? handlePendingOAuthComplete : handleOAuthComplete}
-                      disabled={!oauthUrl || addStatus === 'loading'}
-                    >
-                      <Check size={16} /> {t('accounts.oauth.continue')}
-                    </button>
-                  </div>
-                  <div className="oauth-link">
-                    <label>{t('accounts.oauth.linkLabel')}</label>
-                    <div className="oauth-link-row">
-                      <input
-                        type="text"
-                        value={oauthUrl || t('accounts.oauth.generatingLink')}
-                        readOnly
-                      />
-                      <button
-                        className="btn btn-secondary icon-only"
-                        onClick={handleCopyOauthUrl}
-                        disabled={!oauthUrl}
-                        title={t('common.copy')}
-                      >
-                        {oauthUrlCopied ? (
-                          <Check size={14} />
-                        ) : (
-                          <Copy size={14} />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="oauth-link">
-                    <label>{t('common.shared.oauth.manualCallbackLabel', '手动输入回调地址')}</label>
-                    <div className="oauth-link-row oauth-manual-input">
-                      <input
-                        type="text"
-                        value={oauthCallbackInput}
-                        onChange={(e) => setOauthCallbackInput(e.target.value)}
-                        placeholder={t('common.shared.oauth.manualCallbackPlaceholder', '粘贴完整回调地址，例如：http://localhost:1455/auth/callback?code=...&state=...')}
-                      />
-                      <button
-                        className="btn btn-secondary"
-                        onClick={handleSubmitOauthCallbackUrl}
-                        disabled={!oauthCallbackInput.trim() || oauthCallbackSubmitting}
-                      >
-                        {oauthCallbackSubmitting ? (
-                          <RefreshCw size={16} className="loading-spinner" />
-                        ) : (
-                          <Check size={16} />
-                        )}{' '}
-                        {t('accounts.oauth.continue')}
-                      </button>
-                    </div>
-                  </div>
-                  {oauthCallbackError && (
-                    <div className="add-status error">
-                      <CircleAlert size={16} />
-                      <span>{oauthCallbackError}</span>
+                  {oauthPrepareError && (
+                    <div ref={revealOAuthError} key={oauthPrepareError}>
+                      {oauthPrepareError === 'ANTIGRAVITY_UNIFIED_CLI_REQUIRED' || oauthPrepareError === 'ANTIGRAVITY_UNIFIED_CLI_OUTDATED' ? (
+                        <AntigravityCliUpgradeAction
+                          onReady={retryOAuthPrepare}
+                          setup={{
+                            outdated: oauthPrepareError === 'ANTIGRAVITY_UNIFIED_CLI_OUTDATED',
+                            onConfigure: () => setCliSetupModalOpen(true),
+                          }}
+                        />
+                      ) : (
+                        <button type="button" className="btn btn-secondary btn-full" onClick={retryOAuthPrepare}>
+                          {t('common.shared.oauth.retry')}
+                        </button>
+                      )}
                     </div>
                   )}
+                  <AntigravityAuthorizationCode
+                    inputRef={authorizationCode}
+                    value={oauthCallbackInput}
+                    onChange={setOauthCallbackInput}
+                    onSubmit={handleSubmitOauthCallbackUrl}
+                    submitting={oauthCallbackSubmitting}
+                    ready={!!oauthUrl}
+                    completed={addStatus === 'success'}
+                  />
                 </div>
               )}
 
@@ -844,9 +897,25 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 </div>
               )}
 
-              {addMessage && (
+              {addMessage && addStatus !== 'error' && (
                 <div className={`add-feedback ${addStatus}`}>{addMessage}</div>
               )}
+              {addStatus === 'error' ? (
+                <AntigravityErrorDialog
+                  accountId={pendingOAuthAccount?.id}
+                  title={t(addTab === 'oauth' ? 'common.shared.oauth.failed' : 'common.shared.externalImport.statusFailed')}
+                  message={addMessage}
+                  onClose={dismissAddFailure}
+                />
+              ) : prepareFailure && !dismissedPreparation ? (
+                <AntigravityErrorDialog
+                  accountId={pendingOAuthAccount?.id}
+                  title={t('common.shared.oauth.failed')}
+                  message={formatAntigravitySwitchError(t, prepareFailure)}
+                  onClose={() => setDismissedPreparation(true)}
+                  primaryAction={<button type="button" className="btn btn-primary" onClick={retryOAuthPrepare}>{t('common.retry')}</button>}
+                />
+              ) : null}
             </div>
           </div>
         </div>
@@ -908,7 +977,10 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
             ) : null}
           </>
         }
-        onClose={exportModal.closeModal}
+        onClose={() => {
+          exportSensitiveRefreshSeqRef.current += 1
+          exportModal.closeModal()
+        }}
         onToggleHidden={exportModal.toggleHidden}
         onCopyJson={exportModal.copyJson}
         onSaveJson={exportModal.saveJson}
@@ -1012,6 +1084,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                             )}
                             <span
                               className={`tier-badge ${tierBadge.className}`}
+                              title={tierBadge.rawTier || tierBadge.label}
                             >
                               {tierBadge.label}
                             </span>
@@ -1301,7 +1374,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
         >
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>{t('common.confirm')}</h2>
+              <h2>{t('common.recycleBin.move')}</h2>
               <button
                 className="modal-close"
                 onClick={() => {
@@ -1316,7 +1389,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
             </div>
             <div className="modal-body">
               <ModalErrorMessage message={deleteConfirmError} scrollKey={deleteConfirmErrorScrollKey} />
-              <p>{deleteConfirm.message}</p>
+              <p>{t('common.recycleBin.confirmMove', { count: deleteConfirm.ids.length })}</p>
             </div>
             <div className="modal-footer">
               <button
@@ -1334,7 +1407,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 onClick={confirmDelete}
                 disabled={deleting}
               >
-                {t('common.confirm')}
+                {deleting ? t('common.processing') : t('common.recycleBin.move')}
               </button>
             </div>
           </div>
@@ -1415,7 +1488,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                 <div className="modal-header">
                   <h2>{t('modals.quota.title')}</h2>
                   <div className="badges">
-                    <span className={`pill ${tierClass}`}>{tierBadge.label}</span>
+                    <span className={`pill ${tierClass}`} title={tierBadge.rawTier || tierBadge.label}>{tierBadge.label}</span>
                   </div>
                   <button
                     className="modal-close"
@@ -1459,7 +1532,7 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                               {item.stale && <p>{t('common.shared.quota.cachedRefreshFailed')}</p>}
                               <p>
                                 <strong>{t('modals.quota.resetTime')}:</strong>{' '}
-                                {formatResetTimeDisplay(item.resetTime, t)}
+                                {formatResetTimeDisplay(item.resetTime, t, countdownNowMs)}
                               </p>
                             </div>
                           </div>
@@ -1500,19 +1573,36 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
         (() => {
           const account = accounts.find((a) => a.id === showErrorModal)
           if (!account) return null
-          const errorInfo = account.quota_error
-
+          const errorInfo = getAntigravityQuotaRefreshError(account)
+          const agyCheck = account.agy_quota_check
+          const agyError = agyCheck?.error
+          const cli = agyError?.cli
+          const cliIssue = [errorInfo?.reason, agyError?.reason].find(reason =>
+            reason && /^ANTIGRAVITY_(UNIFIED|QUOTA)_CLI_(OUTDATED|REQUIRED)$/.test(reason))
+          const networkClosed = isAgyUserinfoConnectionClosed(account)
+          const errorTime = errorInfo?.timestamp ?? (agyCheck && agyError ? agyCheck.started_at / 1_000_000 : undefined)
+          const tierBadge = getAntigravityTierBadge(account.quota)
+          const maskedEmail = maskAccountText(account.email)
+          const clipboardText = agyError?.detail ?? (errorInfo?.reason === 'ANTIGRAVITY_QUOTA_LEGACY_EMPTY'
+            ? undefined
+            : errorInfo?.message.trim())
           return (
             <div
               className="modal-overlay"
             >
               <div
-                className="modal modal-lg"
+                className="modal antigravity-error-modal"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="modal-header">
-                  <h2>{t('modals.errors.title')}</h2>
+                  <div className="antigravity-error-modal-heading">
+                    <span className="antigravity-error-modal-icon" aria-hidden="true">
+                      <CircleAlert size={16} />
+                    </span>
+                    <h2>{t('modals.errors.title')}</h2>
+                  </div>
                   <button
+                    type="button"
                     className="modal-close"
                     onClick={() => setShowErrorModal(null)}
                     aria-label={t('common.close')}
@@ -1521,38 +1611,70 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                   </button>
                 </div>
                 <div className="modal-body">
-                  {!errorInfo?.message ? (
+                  {!errorInfo && !agyError ? (
                     <div className="empty-state-small">
                       {t('modals.errors.empty')}
                     </div>
                   ) : (
-                    <div className="error-detail">
-                      <div className="error-detail-meta">
-                        <span>
-                          {t('modals.errors.account')}: {maskAccountText(account.email)}
-                        </span>
-                        {errorInfo.code && (
-                          <span>
-                            {t('modals.errors.code')}: {errorInfo.code}
+                    <div className="antigravity-error-detail">
+                      <div className="antigravity-error-detail-meta">
+                        <div className="antigravity-error-account-row">
+                          <span className="antigravity-error-meta-label">
+                            {t('modals.errors.account')}
                           </span>
-                        )}
-                        {errorInfo.timestamp && (
-                          <span>
-                            {t('modals.errors.time')}:{' '}
-                            {formatDate(errorInfo.timestamp)}
+                          <span className="antigravity-error-account-email" title={maskedEmail}>
+                            {maskedEmail}
                           </span>
+                          <span
+                            className={`tier-badge ${tierBadge.className}`}
+                            title={tierBadge.rawTier || tierBadge.label}
+                          >
+                            {tierBadge.label}
+                          </span>
+                        </div>
+                        {(errorInfo?.code || errorTime != null) && (
+                          <div className="antigravity-error-meta-items">
+                            {errorInfo?.code && (
+                              <span className="antigravity-error-meta-chip">
+                                {t('modals.errors.code')}: {errorInfo.code}
+                              </span>
+                            )}
+                            {errorTime != null && (
+                              <span className="antigravity-error-meta-time">
+                                {t('modals.errors.time')}: {formatDate(errorTime)}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
-                      <div className="error-detail-message">
-                        {renderErrorMessage(errorInfo.message)}
-                      </div>
+                      <DiagnosticStatus title={t(networkClosed
+                        ? 'accounts.agyQuota.userinfoConnectionClosed'
+                        : agyError ? 'accounts.agyQuota.queryFailed' : 'common.shared.quota.queryFailed')} />
+                      {cliIssue && !agyCheck?.fallback_succeeded && (
+                        <div className="antigravity-oauth-prepare-error">
+                          <span>{t(cliIssue.endsWith('_OUTDATED') ? 'accounts.agyQuota.cliOutdated' : 'accounts.agyQuota.cliRequired')}</span>
+                          <AntigravityCliUpgradeAction key={account.id} onReady={() => void handleRefresh(account.id)} />
+                        </div>
+                      )}
+                      {cli && (
+                        <DiagnosticText label={t('accounts.agyQuota.cliDiagnostic')} text={formatAgyCliDiagnostic(cli, t)} />
+                      )}
+                      {agyError?.detail && (
+                        <DiagnosticText text={agyError.detail} label={t('accounts.agyQuota.cliOutput')} />
+                      )}
+                      <AntigravityErrorActions accountId={account.id} message={clipboardText}
+                        validationUrl={agyError?.validation_url ?? errorInfo?.validation_url}
+                        appealUrl={agyError?.appeal_url} />
+                      {agyCheck?.fallback_succeeded && (
+                        <DiagnosticStatus title={t('accounts.agyQuota.legacySource')} success />
+                      )}
                     </div>
                   )}
-
                 </div>
                 <div className="modal-footer">
                   <button
-                    className="btn btn-secondary"
+                    type="button"
+                    className={clipboardText ? 'btn btn-primary' : 'btn btn-secondary'}
                     onClick={() => setShowErrorModal(null)}
                   >
                     {t('common.close')}
@@ -1568,36 +1690,40 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
         (() => {
           const account = accounts.find((a) => a.id === showVerificationErrorModal)
           if (!account) return null
-          const vReason = account.disabled_reason || verificationStatusMap[account.id]
-          const vDetail = verificationDetailMap[account.id]
+          const vReason = accountVerificationReason(account, verificationStatusMap)
+          const cliError = account.agy_quota_check?.error
+          const currentDenial = [cliError?.reason, account.quota_error?.reason].some(reason =>
+            reason === 'TOS_VIOLATION' || reason === 'VALIDATION_REQUIRED')
+          const vDetail = currentDenial ? undefined : verificationDetailMap[account.id]
           const isTos = vReason === 'tos_violation'
           const title = isTos
             ? t('wakeup.errorUi.tosViolationTitle', 'TOS 违规')
             : t('wakeup.errorUi.verificationRequiredTitle', '需要验证')
 
-          const validationUrl = resolveValidationUrl(account)
-          const lastMessage = vDetail?.lastMessage || account.quota_error?.message
+          const validationUrl = isTos ? undefined : resolveValidationUrl(account)
+          const appealUrl = isTos ? cliError?.appeal_url || vDetail?.appealUrl : undefined
+          const lastMessage = (currentDenial && cliError?.detail) || vDetail?.lastMessage || account.quota_error?.message
           const lastErrorCode = vDetail?.lastErrorCode || account.quota_error?.code
-
-          const openLink = async (url: string) => {
-            try {
-              await openUrl(url)
-            } catch {
-              window.open(url, '_blank', 'noopener,noreferrer')
-            }
-          }
+          const tierBadge = getAntigravityTierBadge(account.quota)
+          const maskedEmail = maskAccountText(account.email)
 
           return (
             <div
               className="modal-overlay"
             >
               <div
-                className="modal modal-lg"
+                className="modal antigravity-error-modal"
                 onClick={(e) => e.stopPropagation()}
               >
                 <div className="modal-header">
-                  <h2>{title}</h2>
+                  <div className="antigravity-error-modal-heading">
+                    <span className="antigravity-error-modal-icon" aria-hidden="true">
+                      <CircleAlert size={16} />
+                    </span>
+                    <h2>{t('modals.errors.title')}</h2>
+                  </div>
                   <button
+                    type="button"
                     className="modal-close"
                     onClick={() => setShowVerificationErrorModal(null)}
                     aria-label={t('common.close')}
@@ -1606,68 +1732,42 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
                   </button>
                 </div>
                 <div className="modal-body">
-                  <div className="error-detail">
-                    <div className="error-detail-meta">
-                      <span>{t('modals.errors.account')}: {maskAccountText(account.email)}</span>
+                  <div className="antigravity-error-detail">
+                    <div className="antigravity-error-detail-meta">
+                      <div className="antigravity-error-account-row">
+                        <span className="antigravity-error-meta-label">
+                          {t('modals.errors.account')}
+                        </span>
+                        <span className="antigravity-error-account-email" title={maskedEmail}>
+                          {maskedEmail}
+                        </span>
+                        <span
+                          className={`tier-badge ${tierBadge.className}`}
+                          title={tierBadge.rawTier || tierBadge.label}
+                        >
+                          {tierBadge.label}
+                        </span>
+                      </div>
                       {lastErrorCode && (
-                        <span>{t('wakeup.errorUi.errorCode', { code: lastErrorCode })}</span>
+                        <div className="antigravity-error-meta-items">
+                          <span className="antigravity-error-meta-chip">
+                            {t('wakeup.errorUi.errorCode', { code: lastErrorCode })}
+                          </span>
+                        </div>
                       )}
                     </div>
-                    {lastMessage && (
-                      <div className="error-detail-message" style={{ marginTop: 12 }}>
-                        {lastMessage}
+                    <DiagnosticStatus title={title} />
+                    {lastMessage && <DiagnosticText label={t('common.diagnosticOriginal')} text={lastMessage} />}
+                    <AntigravityErrorActions accountId={account.id} message={lastMessage}
+                      validationUrl={validationUrl} appealUrl={appealUrl} />
+                    {!lastMessage && !validationUrl && !appealUrl && (
+                      <div className="empty-state-small">
+                        {t('modals.errors.empty', '暂无验证详情')}
                       </div>
                     )}
                   </div>
-                  {!lastMessage && !validationUrl && (
-                    <div className="empty-state-small" style={{ marginTop: 12 }}>
-                      {t('modals.errors.empty', '暂无验证详情')}
-                    </div>
-                  )}
-
-                  {/* Action buttons based on error type */}
                 </div>
-                <div className="modal-footer" style={{ gap: 8, flexWrap: 'wrap' }}>
-                  {!isTos && validationUrl && (
-                    <>
-                      <button
-                        className="btn btn-warning"
-                        onClick={() => openLink(validationUrl)}
-                      >
-                        <ExternalLink size={14} />
-                        {t('wakeup.errorUi.completeVerification', '立即验证')}
-                      </button>
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => handleCopyValidationUrl(account.id, validationUrl)}
-                      >
-                        {copiedValidationUrlAccountId === account.id ? <Check size={14} /> : <Copy size={14} />}
-                        {copiedValidationUrlAccountId === account.id
-                          ? t('common.copied', '已复制')
-                          : t('wakeup.errorUi.copyValidationUrl', '复制验证地址')}
-                      </button>
-                    </>
-                  )}
-                  {isTos && vDetail?.appealUrl && (
-                    <>
-                      <button
-                        className="btn btn-primary"
-                        onClick={() => openLink(vDetail.appealUrl!)}
-                      >
-                        <ExternalLink size={14} />
-                        {t('wakeup.errorUi.submitAppeal', '立即提交保证书')}
-                      </button>
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => handleCopyValidationUrl(account.id, vDetail.appealUrl!)}
-                      >
-                        {copiedValidationUrlAccountId === account.id ? <Check size={14} /> : <Copy size={14} />}
-                        {copiedValidationUrlAccountId === account.id
-                          ? t('common.copied', '已复制')
-                          : t('wakeup.errorUi.copyAppealUrl', '复制链接')}
-                      </button>
-                    </>
-                  )}
+                <div className="modal-footer antigravity-error-modal-footer">
                   <button
                     className="btn btn-secondary"
                     onClick={() => setShowVerificationErrorModal(null)}
@@ -1690,308 +1790,43 @@ export function AccountsOverviewView(props: AccountsOverviewViewProps) {
         onSave={handleSaveTags}
       />
 
-      {(editingAccountNoteId || oauthAccountNoteMode) && createPortal(
-        <div className="modal-overlay">
-          <div
-            className="modal antigravity-account-note-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="antigravity-account-note-title"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h2 id="antigravity-account-note-title">
-                {t('accounts.accountNote.title', '账号备注')}
-              </h2>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={closeAccountNoteModal}
-                disabled={savingAccountNote}
-                aria-label={t('common.close', '关闭')}
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <div className="modal-body antigravity-account-note-body">
-              <ModalErrorMessage
-                message={accountNoteError}
-                scrollKey={accountNoteErrorScrollKey}
-              />
-              {accountNoteReadStatus === 'loading' && <p role="status">{t('common.loading')}</p>}
-              {accountNoteReadStatus === 'ready' && <>
-              <p className="antigravity-account-note-desc">
-                {t('accounts.accountNote.desc', {
-                  account: maskAccountText(activeAccountNoteEmail),
-                  defaultValue: '给 {{account}} 填写密码、2FA、邮件地址、手机号和其他备注。',
-                })}
-              </p>
-              <div className="codex-account-note-field">
-                <span>{t('common.shared.columns.email', '邮箱')}</span>
-                <div className="codex-account-note-readonly-row">
-                  {oauthAccountNoteMode && !pendingOAuthAccount ? (
-                    <input
-                      className="codex-account-note-input"
-                      type="email"
-                      value={pendingOAuthEmailInput}
-                      onChange={(event) => {
-                        setPendingOAuthEmailInput(event.target.value)
-                        setPendingOAuthEmailError(null)
-                      }}
-                      placeholder={t('codex.pendingAuth.emailPlaceholder', '输入账号邮箱')}
-                      disabled={savingAccountNote}
-                    />
-                  ) : (
-                    <span className={`codex-account-note-readonly-value ${activeAccountNoteEmail ? '' : 'is-empty'}`} title={activeAccountNoteEmail}>
-                      {activeAccountNoteEmail || '-'}
-                    </span>
-                  )}
-                  <button type="button" className="codex-account-note-icon-btn" onClick={() => void copyAccountNoteValue('email', activeAccountNoteEmail)} disabled={savingAccountNote || !activeAccountNoteEmail} aria-label={t('common.copy', '复制')}>
-                    {accountNoteCopiedKey === 'email' ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                </div>
-                {pendingOAuthEmailError ? <span className="codex-account-note-field-error">{pendingOAuthEmailError}</span> : null}
-              </div>
-              <label className="codex-account-note-field">
-                <span>{t('accounts.accountNote.passwordLabel', '账号密码')}</span>
-                <div className="codex-account-note-input-row">
-                  <input
-                    className="codex-account-note-input"
-                    type={accountNotePasswordVisible ? 'text' : 'password'}
-                    value={activeAccountNoteForm.accountPassword}
-                    onChange={(event) => updateEditingAccountNoteForm({ accountPassword: event.target.value })}
-                    placeholder={t('accounts.accountNote.passwordPlaceholder', '登录密码或临时密码')}
-                    disabled={savingAccountNote}
-                    autoFocus
-                  />
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => setAccountNotePasswordVisible((value) => !value)}
-                    disabled={savingAccountNote}
-                    aria-label={accountNotePasswordVisible ? t('accounts.accountNote.hide', '隐藏') : t('accounts.accountNote.show', '显示')}
-                  >
-                    {accountNotePasswordVisible ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void copyAccountNoteValue('password', activeAccountNoteForm.accountPassword)}
-                    disabled={savingAccountNote || !activeAccountNoteForm.accountPassword.trim()}
-                    aria-label={t('common.copy', '复制')}
-                  >
-                    {accountNoteCopiedKey === 'password' ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                </div>
-              </label>
-              <label className="codex-account-note-field">
-                <span>{t('accounts.accountNote.twoFactorSecretLabel', '2FA 秘钥')}</span>
-                <div className="codex-account-note-input-row">
-                  <input
-                    className={`codex-account-note-input ${accountNoteFieldError ? 'has-error' : ''}`}
-                    type={accountNoteSecretVisible ? 'text' : 'password'}
-                    value={activeAccountNoteForm.twoFactorSecret}
-                    onChange={(event) => updateEditingAccountNoteForm({ twoFactorSecret: event.target.value })}
-                    placeholder={t('accounts.accountNote.twoFactorSecretPlaceholder', 'Base32 secret 或 otpauth:// 链接')}
-                    disabled={savingAccountNote}
-                  />
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => {
-                      setSavedMfaRecords(loadSavedMfaRecords())
-                      setAccountNoteMfaPickerOpen((value) => !value)
-                    }}
-                    disabled={savingAccountNote || savedMfaRecords.length === 0}
-                    aria-label={t('mfaQuick.selectLabel', '选择 2FA 秘钥')}
-                  >
-                    <ChevronDown size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => setAccountNoteSecretVisible((value) => !value)}
-                    disabled={savingAccountNote}
-                    aria-label={accountNoteSecretVisible ? t('accounts.accountNote.hide', '隐藏') : t('accounts.accountNote.show', '显示')}
-                  >
-                    {accountNoteSecretVisible ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void copyAccountNoteValue('twoFactorSecret', activeAccountNoteForm.twoFactorSecret)}
-                    disabled={savingAccountNote || !activeAccountNoteForm.twoFactorSecret.trim()}
-                    aria-label={t('common.copy', '复制')}
-                  >
-                    {accountNoteCopiedKey === 'twoFactorSecret' ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                </div>
-                {accountNoteMfaPickerOpen && savedMfaRecords.length > 0 ? (
-                  <div className="codex-account-note-mfa-picker" role="listbox">
-                    {savedMfaRecords.map((record) => (
-                      <button
-                        key={record.id}
-                        type="button"
-                        className={`codex-account-note-mfa-option ${record.secret.trim() === activeAccountNoteForm.twoFactorSecret.trim() ? 'is-selected' : ''}`}
-                        onClick={() => {
-                          updateEditingAccountNoteForm({ twoFactorSecret: record.secret })
-                          setAccountNoteMfaPickerOpen(false)
-                        }}
-                      >
-                        <span className="codex-account-note-mfa-option__main">
-                          <strong>{formatMfaRecordOption(record, t('mfaQuick.unnamedSecret', '未命名秘钥'))}</strong>
-                          {record.remark?.trim() ? <em>{record.remark}</em> : null}
-                        </span>
-                        <span className="codex-account-note-mfa-option__side">
-                          {getMfaOtpToken(record.secret) || '••••••'}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-                {accountNoteFieldError ? (
-                  <span className="codex-account-note-field-error">{accountNoteFieldError}</span>
-                ) : activeAccountNoteForm.twoFactorSecret.trim() && accountNoteOtpToken ? (
-                  <div className="codex-account-note-otp-preview">
-                    <span>{t('accounts.accountNote.currentOtp', '当前验证码')}</span>
-                    <strong>{accountNoteOtpToken}</strong>
-                    <button
-                      type="button"
-                      className="codex-account-note-icon-btn"
-                      onClick={() => void copyAccountNoteValue('otp', accountNoteOtpToken)}
-                      aria-label={t('common.copy', '复制')}
-                    >
-                      {accountNoteCopiedKey === 'otp' ? <Check size={14} /> : <Copy size={14} />}
-                    </button>
-                    <em>{t('accounts.accountNote.otpRemaining', { seconds: mfaTimeRemaining, defaultValue: '{{seconds}}秒' })}</em>
-                  </div>
-                ) : null}
-              </label>
-              <label className="codex-account-note-field">
-                <span>{t('accounts.accountNote.mailUrlLabel', '邮件地址')}</span>
-                <div className="codex-account-note-input-row">
-                  <input
-                    className="codex-account-note-input"
-                    type="url"
-                    value={activeAccountNoteForm.mailUrl}
-                    onChange={(event) => updateEditingAccountNoteForm({ mailUrl: event.target.value })}
-                    placeholder={t('accounts.accountNote.mailUrlPlaceholder', '填写可打开的邮件查询网页地址')}
-                    disabled={savingAccountNote}
-                  />
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void fetchAccountNoteMailPreviewForUrl(activeAccountNoteForm.mailUrl)}
-                    disabled={savingAccountNote || !activeAccountNoteForm.mailUrl.trim()}
-                    aria-label={t('accounts.accountNote.mailPreviewRefresh', '刷新邮件')}
-                  >
-                    <RefreshCw size={14} className={accountNoteMailPreviewLoading ? 'loading-spinner' : ''} />
-                  </button>
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void openUrl(activeAccountNoteForm.mailUrl.trim())}
-                    disabled={savingAccountNote || !activeAccountNoteForm.mailUrl.trim()}
-                    aria-label={t('accounts.accountNote.mailPreviewOpen', '浏览器查看')}
-                  >
-                    <ExternalLink size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void copyAccountNoteValue('mailUrl', activeAccountNoteForm.mailUrl)}
-                    disabled={savingAccountNote || !activeAccountNoteForm.mailUrl.trim()}
-                    aria-label={t('common.copy', '复制')}
-                  >
-                    {accountNoteCopiedKey === 'mailUrl' ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                </div>
-                {accountNoteMailPreviewLoading ? (
-                  <div className="codex-account-note-mail-preview is-loading">{t('accounts.accountNote.mailPreviewLoading', '读取邮件中...')}</div>
-                ) : accountNoteMailPreviewError ? (
-                  <span className="codex-account-note-field-error">{accountNoteMailPreviewError}</span>
-                ) : accountNoteMailPreview ? (
-                  <div className={`codex-account-note-mail-preview ${accountNoteMailPreview.status === 'changed' ? 'is-changed' : ''}`}>
-                    <div className="codex-account-note-mail-preview__code">
-                      <span>{t('accounts.accountNote.mailPreviewCode', '最近一条邮箱验证码')}</span>
-                      <strong>{accountNoteMailPreview.code}</strong>
-                      <button type="button" className="codex-account-note-icon-btn" onClick={() => void copyAccountNoteValue('mailCode', accountNoteMailPreview.code)} disabled={savingAccountNote} aria-label={t('common.copy', '复制')}>
-                        {accountNoteCopiedKey === 'mailCode' ? <Check size={14} /> : <Copy size={14} />}
-                      </button>
-                    </div>
-                    <p title={accountNoteMailPreview.snippet}>{accountNoteMailPreview.snippet}</p>
-                    <em className={`codex-account-note-mail-preview__status status-${accountNoteMailPreview.status}`}>
-                      {accountNoteMailPreview.status === 'changed'
-                        ? t('accounts.accountNote.mailPreviewStatusChanged', { defaultValue: '新验证码 · {{time}}', time: formatAntigravityMailPreviewTime(accountNoteMailPreview.fetchedAt) })
-                        : accountNoteMailPreview.status === 'unchanged'
-                          ? t('accounts.accountNote.mailPreviewStatusUnchanged', { defaultValue: '未变化 · {{time}}', time: formatAntigravityMailPreviewTime(accountNoteMailPreview.fetchedAt) })
-                          : t('accounts.accountNote.mailPreviewStatusInitial', { defaultValue: '获取于 {{time}}', time: formatAntigravityMailPreviewTime(accountNoteMailPreview.fetchedAt) })}
-                    </em>
-                    {accountNoteMailPreview.truncated ? <em>{t('accounts.accountNote.mailPreviewTruncated', '内容已截断')}</em> : null}
-                  </div>
-                ) : null}
-              </label>
-              <label className="codex-account-note-field">
-                <span>{t('accounts.accountNote.phoneNumberLabel', '手机号')}</span>
-                <div className="codex-account-note-input-row">
-                  <input
-                    className="codex-account-note-input"
-                    type="tel"
-                    value={activeAccountNoteForm.phoneNumber}
-                    onChange={(event) => updateEditingAccountNoteForm({ phoneNumber: event.target.value })}
-                    placeholder={t('accounts.accountNote.phoneNumberPlaceholder', '绑定手机号')}
-                    disabled={savingAccountNote}
-                  />
-                  <button
-                    type="button"
-                    className="codex-account-note-icon-btn"
-                    onClick={() => void copyAccountNoteValue('phoneNumber', activeAccountNoteForm.phoneNumber)}
-                    disabled={savingAccountNote || !activeAccountNoteForm.phoneNumber.trim()}
-                    aria-label={t('common.copy', '复制')}
-                  >
-                    {accountNoteCopiedKey === 'phoneNumber' ? <Check size={14} /> : <Copy size={14} />}
-                  </button>
-                </div>
-              </label>
-              <label className="antigravity-account-note-field">
-                <span>{t('accounts.accountNote.otherNoteLabel', '其他备注')}</span>
-                <textarea
-                  value={activeAccountNoteForm.note}
-                  onChange={(event) => updateEditingAccountNoteForm({ note: event.target.value })}
-                  placeholder={t('accounts.accountNote.placeholder', '其他交付备注、辅助邮箱或账号说明')}
-                  maxLength={ANTIGRAVITY_ACCOUNT_NOTE_MAX_LENGTH}
-                  rows={4}
-                  disabled={savingAccountNote}
-                />
-                <span className="antigravity-account-note-count">
-                  {activeAccountNoteForm.note.length}/{ANTIGRAVITY_ACCOUNT_NOTE_MAX_LENGTH}
-                </span>
-              </label>
-              </>}
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={closeAccountNoteModal}
-                disabled={savingAccountNote}
-              >
-                {t('common.cancel', '取消')}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={accountNoteReadStatus === 'failed' ? retryAccountNoteRead : () => void handleSaveAccountNote()}
-                disabled={savingAccountNote || accountNoteReadStatus === 'loading'}
-              >
-                {savingAccountNote
-                  ? t('common.saving', '保存中...')
-                  : accountNoteReadStatus === 'failed' ? t('common.retry') : t('common.save', '保存')}
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
+      {(editingAccountNoteId || oauthAccountNoteMode) && (
+        <AccountNoteDialog
+          activeAccountNoteEmail={oauthAccountNoteMode && !pendingOAuthAccount ? pendingOAuthEmailInput : activeAccountNoteEmail}
+          activeAccountNoteForm={activeAccountNoteForm}
+          accountNoteReadStatus={accountNoteReadStatus}
+          accountNoteError={accountNoteError}
+          accountNoteErrorScrollKey={accountNoteErrorScrollKey}
+          accountNoteFieldError={accountNoteFieldError}
+          accountNoteCopiedKey={accountNoteCopiedKey}
+          accountNotePasswordVisible={accountNotePasswordVisible}
+          accountNoteSecretVisible={accountNoteSecretVisible}
+          accountNoteMfaPickerOpen={accountNoteMfaPickerOpen}
+          accountNoteOtpToken={accountNoteOtpToken}
+          accountNoteMailPreview={accountNoteMailPreview}
+          accountNoteMailPreviewError={accountNoteMailPreviewError}
+          accountNoteMailPreviewLoading={accountNoteMailPreviewLoading}
+          closeAccountNoteModal={closeAccountNoteModal}
+          copyAccountNoteValue={copyAccountNoteValue}
+          fetchAccountNoteMailPreviewForUrl={fetchAccountNoteMailPreviewForUrl}
+          handleSaveAccountNote={handleSaveAccountNote}
+          mfaTimeRemaining={mfaTimeRemaining}
+          pendingOAuthEmailError={pendingOAuthEmailError}
+          retryAccountNoteRead={retryAccountNoteRead}
+          savedMfaRecords={savedMfaRecords}
+          savingAccountNote={savingAccountNote}
+          setAccountNoteMfaPickerOpen={setAccountNoteMfaPickerOpen}
+          setAccountNotePasswordVisible={setAccountNotePasswordVisible}
+          setAccountNoteSecretVisible={setAccountNoteSecretVisible}
+          setSavedMfaRecords={setSavedMfaRecords}
+          updateEditingAccountNoteForm={updateEditingAccountNoteForm}
+          displayEmail={activeAccountNoteEmail}
+          descriptionEmail={maskAccountText(activeAccountNoteEmail)}
+          onEmailChange={oauthAccountNoteMode && !pendingOAuthAccount ? (value) => {
+            setPendingOAuthEmailInput(value)
+            setPendingOAuthEmailError(null)
+          } : undefined}
+        />
       )}
 
       {/* 文件损坏弹窗 */}

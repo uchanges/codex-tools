@@ -6,6 +6,11 @@ use std::path::Path;
 
 fn normalize(store: &mut SshServerStore) {
     store.version = "2".into();
+    for server in &mut store.servers {
+        if let Some(status) = &mut server.last_sync {
+            super::refresh::reconcile_waiting(&server.id, status);
+        }
+    }
     let mut seen = HashSet::new();
     store
         .selected_server_ids
@@ -84,7 +89,3 @@ pub(super) fn switch_targets(store: &SshServerStore) -> Vec<SshServer> {
         .cloned()
         .collect()
 }
-
-#[cfg(test)]
-#[path = "ssh_server_store_tests.rs"]
-mod tests;

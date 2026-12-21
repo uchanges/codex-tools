@@ -1,9 +1,10 @@
 import { CLI_PATH_LABELS, isCliPathApp, readCliLaunchPath, saveCliLaunchPath, type CliPathApp } from './utils/cliLaunchPath';
+import { AcpRuntimeHelp, checkAcpRuntime } from './components/codex/AcpRuntimeHelp';
 import { APP_PATH_LABELS, INSTANCE_START_COMMANDS, LAUNCH_ONLY_COMMANDS, isLaunchPathApp, readMissingLaunchPathApp, type LaunchPathApp } from './utils/appLaunchPath';
 import { useWorkbuddyAiAccountStore } from './stores/useWorkbuddyAiAccountStore';
 import { useZcodeAccountStore } from './stores/useZcodeAccountStore';
+import { useT3codeAccountStore } from './stores/useT3codeAccountStore';
 import { hydrateDurableUiSettings } from './utils/durableUiSettings';
-import { CodexAccountServiceHost } from './components/codex/CodexAccountServiceHost';
 import { AppBackground } from './components/AppBackground';
 import { LinuxWindowTitlebar } from './components/layout/LinuxWindowTitlebar';
 import { CodexPathRecoveryDialog } from './components/codex/CodexPathRecoveryDialog';
@@ -14,6 +15,7 @@ import {
   lazy,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -24,25 +26,30 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { useTranslation } from 'react-i18next';
 import { FileText, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { SideNav } from './components/layout/SideNav';
 import { BootReadyMarker, VisibleBootPage } from './components/BootReadyMarker';
 import { GlobalModal } from './components/GlobalModal';
+import { AntigravityRecoveryDialog } from './components/antigravity/AntigravityRecoveryDialog';
 import { WindowsOperationDialog } from './components/WindowsOperationDialog';
 import { CodexSwitchProgressModal } from './components/CodexSwitchProgressModal';
 import { CodexCliDaemonNotice } from './components/CodexCliDaemonNotice';
 import { CodexInstanceLaunchProgressModal } from './components/CodexInstanceLaunchProgressModal';
 import { CodexPelicanHost } from './components/codex/pelican/CodexPelicanHost';
 import type { QuickSettingsType } from './components/QuickSettingsPopover';
+import type { LogViewerMode } from './components/LogViewerModal';
 import { useMainWindowNavigation } from './hooks/useMainWindowNavigation';
-import { isMainWindowNavigablePage, type Page } from './types/navigation';
+import { isMainWindowNavigablePage, isPageAvailable, type Page } from './types/navigation';
 import { useAutoRefresh } from './hooks/useAutoRefresh';
+import { listenForCodebuddyRateLimitQueries } from './utils/workbuddyLogLimits';
 import { useCodexQuotaSync } from './hooks/useCodexQuotaSync';
+import { useCodebuddyCnAccountSync } from './hooks/useCodebuddyCnAccountSync';
 import { useEasterEggTrigger } from './hooks/useEasterEggTrigger';
 import { useGlobalModal } from './hooks/useGlobalModal';
 import { changeLanguage, getCurrentLanguage, normalizeLanguage, syncLanguage } from './i18n';
-import { useAccountStore } from './stores/useAccountStore';
+import { refreshAfterAntigravityDeletion, useAccountStore } from './stores/useAccountStore';
 import { useCodexAccountStore } from './stores/useCodexAccountStore';
 import { useClaudeAccountStore } from './stores/useClaudeAccountStore';
 import { useGitHubCopilotAccountStore } from './stores/useGitHubCopilotAccountStore';
@@ -54,9 +61,11 @@ import { useCodebuddyAccountStore } from './stores/useCodebuddyAccountStore';
 import { useCodebuddyCnAccountStore } from './stores/useCodebuddyCnAccountStore';
 import { formatQoderError } from './utils/qoderErrors';
 import { useQoderAccountStore } from './stores/useQoderAccountStore';
+import { useQoderCnAccountStore } from './stores/useQoderCnAccountStore';
 import { useTraeAccountStore } from './stores/useTraeAccountStore';
 import { useWorkbuddyAccountStore } from './stores/useWorkbuddyAccountStore';
 import { useMinimaxCodeAccountStore } from './stores/useMinimaxCodeAccountStore';
+import { useGeminiAccountStore } from './stores/useGeminiAccountStore';
 import { useZedAccountStore } from './stores/useZedAccountStore';
 import { useSideNavLayoutStore } from './stores/useSideNavLayoutStore';
 import { usePlatformLayoutStore } from './stores/usePlatformLayoutStore';
@@ -65,7 +74,7 @@ import { antigravityAppPathTarget, getAntigravityRuntimeTarget, normalizeAntigra
 import { useRemoteConfigStore } from './stores/useRemoteConfigStore';
 import type { UpdateCheckResult, UpdateInfo } from './components/UpdateNotification';
 import type {
-  VersionJumpInfo, UpdateRuntimeInfo, UpdateCheckSource,
+  VersionJumpInfo, UpdateCheckSource,
   LinuxUpdateProgressPayload, UpdateAction,
 } from './types/updater';
 import type { RemoteUpdatePromptMode } from './types/remoteConfig';
@@ -74,8 +83,8 @@ import {
   parseUpdaterReleaseNotes, resolveUpdaterDownloadUrl,
 } from './utils/updaterReleaseNotes';
 import { savePendingUpdateNotes } from './services/localUpdateNotes';
-import { FloatingCardWindow } from './pages/FloatingCardWindow';
 import { CodexWakeupConfirmation } from './components/CodexWakeupConfirmation';
+import { WakeupFailureAlert } from './components/WakeupFailureAlert';
 import { initWakeupNotificationListener } from './utils/wakeupNotificationListener';
 import {
   createUpdaterCanceledError,
@@ -89,6 +98,8 @@ import {
 import { initializeAntigravityWakeupState } from './services/antigravityWakeupStateService';
 import { UpdatePromptPolicy } from './utils/updatePromptPolicy';
 import { createUpdaterDownloadProgress } from './utils/updaterDownloadProgress';
+import { useUpdaterRuntime } from './hooks/useUpdaterRuntime';
+import { canInstallUpdateInAppForRuntime, linuxUpdateProgress } from './utils/linuxUpdateProgress';
 import {
   dispatchExternalProviderImportEvent,
   normalizeExternalProviderImportPayload,
@@ -104,6 +115,12 @@ import { applyReducedMotion } from './utils/reducedMotion';
 import { initLocalTimeZone } from './utils/localTimeZone';
 import { isCodexInstanceAccountConflict } from './utils/codexInstanceLaunchConflict';
 import {
+  resolveUpdateActionAfterApplyFailure,
+  resolveUpdateApplyFailureMessage,
+  shouldResetPendingUpdateOnApplyFailure,
+  type UpdateApplyFailureStage,
+} from './utils/updateApplyFailureMessage';
+import {
   applyWebviewUiScale,
   isUiScaleResetKey,
   isUiScaleZoomInKey,
@@ -113,12 +130,17 @@ import {
   UI_SCALE_DEFAULT,
 } from './utils/uiScale';
 import {
-  ACCOUNTS_CHANGED_EVENT,
+  ACCOUNTS_CHANGED_EVENT, CURRENT_ACCOUNT_CHANGED_EVENT,
   type AccountSyncEventPayload,
+  emitAccountsChanged,
   emitActivePlatformFocus,
+  isAntigravityDeletionRefresh,
   resolvePlatformIdFromPage,
 } from './utils/accountSyncEvents';
 
+const FloatingCardWindow = lazy(() =>
+  import('./pages/FloatingCardWindow').then(({ FloatingCardWindow }) => ({ default: FloatingCardWindow })),
+);
 const DashboardPage = lazy(() =>
   import('./pages/DashboardPage').then((module) => ({ default: module.DashboardPage })),
 );
@@ -147,9 +169,11 @@ const WakeupVerificationPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })),
 );
+const ProxyManagementPage = lazy(() => import('./pages/ProxyManagementPage'));
 const TwoFactorAuthPage = lazy(() =>
   import('./pages/TwoFactorAuthPage').then((module) => ({ default: module.TwoFactorAuthPage })),
 );
+const ClientExtensionsPage = lazy(() => import('./pages/ClientExtensionsPage'));
 const ManualPage = lazy(() =>
   import('./pages/ManualPage').then((module) => ({ default: module.ManualPage })),
 );
@@ -222,6 +246,7 @@ interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   codebuddy_app_path: string;
   codebuddy_cn_app_path: string;
   qoder_app_path: string;
+  qoder_cn_app_path: string;
   trae_app_path: string;
   trae_solo_app_path: string;
   trae_cn_app_path: string;
@@ -234,6 +259,8 @@ interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
   minimax_code_app_path: string;
   workbuddy_ai_app_path: string;
   zcode_app_path: string;
+  t3code_app_path: string;
+  orca_app_path: string;
   minimax_code_auto_refresh_minutes: number;
   minimax_code_region: string;
   minimax_code_quota_alert_enabled: boolean;
@@ -242,7 +269,9 @@ interface GeneralConfig extends GeneralConfigTheme, GeneralConfigLanguage {
 }
 
 type AppPathMissingDetail = {
+  acpRuntime?: 'antigravity' | 'workbuddy';
   pathRuntimeTarget?: string;
+  invalidWorkbuddyPath?: string;
   app: LaunchPathApp | CliPathApp;
   resume?: () => Promise<void>;
   cancel?: () => void;
@@ -337,6 +366,7 @@ type QuotaAlertPlatform =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'trae'
   | 'workbuddy'
   | 'minimaxcode'
@@ -411,6 +441,8 @@ function normalizeQuotaAlertPlatform(platform: string | undefined): QuotaAlertPl
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
     case 'trae-solo':
     case 'trae_solo':
@@ -453,6 +485,8 @@ function getQuotaAlertPlatformLabel(
       return t('nav.codebuddyCn', 'CodeBuddy CN');
     case 'qoder':
       return t('nav.qoder', 'Qoder');
+    case 'qoder_cn':
+      return t('nav.qoderCn', 'Qoder CN');
     case 'trae':
       return t('nav.trae', 'Trae');
     case 'minimaxcode':
@@ -486,6 +520,8 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
       return 'codebuddy-cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder-cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
@@ -499,7 +535,9 @@ function getQuotaAlertTargetPage(platform: QuotaAlertPlatform): Page {
   }
 }
 
-function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSettingsType {
+function getQuotaAlertQuickSettingsType(
+  platform: QuotaAlertPlatform,
+): QuickSettingsType {
   switch (platform) {
     case 'codex':
       return 'codex';
@@ -521,6 +559,8 @@ function getQuotaAlertQuickSettingsType(platform: QuotaAlertPlatform): QuickSett
       return 'codebuddy_cn';
     case 'qoder':
       return 'qoder';
+    case 'qoder_cn':
+      return 'qoder_cn';
     case 'trae':
       return 'trae';
     case 'workbuddy':
@@ -568,7 +608,61 @@ function MainApp() {
   const { t } = useTranslation();
   const isLinux = /^linux\b/i.test(navigator.platform);
   const sideNavLayoutMode = useSideNavLayoutStore((state) => state.mode);
-  const sideNavClassicCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
+  const savedSidebarCollapsed = useSideNavLayoutStore((state) => state.classicCollapsed);
+  const toggleSavedSidebar = useSideNavLayoutStore((state) => state.toggleClassicCollapsed);
+  const [narrowWindow, setNarrowWindow] = useState(() => window.matchMedia('(max-width: 1040px)').matches);
+  const [narrowSidebarOverride, setNarrowSidebarOverride] = useState<boolean | null>(null);
+  const sideNavClassicCollapsed = narrowWindow ? narrowSidebarOverride ?? true : savedSidebarCollapsed;
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1040px)');
+    const update = () => {
+      // Minimizing makes WebView2 report a tiny viewport; ignore it so restoring
+      // the window doesn't flip narrowWindow and replay the sidebar animation.
+      if (window.innerWidth < 320 || window.innerHeight < 200) {
+        return;
+      }
+      setNarrowWindow(query.matches);
+      setNarrowSidebarOverride(null);
+    };
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+
+  const toggleSidebarCollapsed = () => {
+    if (narrowWindow) {
+      setNarrowSidebarOverride(!sideNavClassicCollapsed);
+    } else {
+      toggleSavedSidebar();
+    }
+  };
+  const [mainWrapperGlide, setMainWrapperGlide] = useState<'collapsing' | 'expanding' | null>(null);
+  const prevClassicSidebarStateRef = useRef({
+    mode: sideNavLayoutMode,
+    collapsed: sideNavClassicCollapsed,
+  });
+
+  useLayoutEffect(() => {
+    const prev = prevClassicSidebarStateRef.current;
+    prevClassicSidebarStateRef.current = {
+      mode: sideNavLayoutMode,
+      collapsed: sideNavClassicCollapsed,
+    };
+    if (sideNavLayoutMode !== 'classic' || prev.mode !== 'classic') {
+      setMainWrapperGlide(null);
+      return;
+    }
+    if (prev.collapsed !== sideNavClassicCollapsed) {
+      setMainWrapperGlide(sideNavClassicCollapsed ? 'collapsing' : 'expanding');
+    }
+  }, [sideNavLayoutMode, sideNavClassicCollapsed]);
+
+  useEffect(() => {
+    if (!mainWrapperGlide) return;
+    const timer = window.setTimeout(() => {
+      setMainWrapperGlide(null);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [mainWrapperGlide]);
   const sideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.classicFirstSyncDone);
   const markSideNavClassicFirstSyncDone = useSideNavLayoutStore((state) => state.markClassicFirstSyncDone);
   const syncSidebarEntriesFromDashboard = usePlatformLayoutStore((state) => state.syncSidebarEntriesFromDashboard);
@@ -656,7 +750,7 @@ function MainApp() {
   const [showUpdateNotification, setShowUpdateNotification] = useState(false);
   const [updateNotificationKey, setUpdateNotificationKey] = useState(0);
   const [closeDialogTrayVisible, setCloseDialogTrayVisible] = useState<boolean | null>(null);
-  const [showLogViewer, setShowLogViewer] = useState(false);
+  const [logViewerMode, setLogViewerMode] = useState<LogViewerMode>('closed');
   const [showPlatformLayoutModal, setShowPlatformLayoutModal] = useState(false);
   const [platformLayoutRequestedGroupId, setPlatformLayoutRequestedGroupId] = useState<string | null>(null);
   const [showBreakout, setShowBreakout] = useState(false);
@@ -679,8 +773,6 @@ function MainApp() {
   const [appPathScanError, setAppPathScanError] = useState('');
   const [versionJumpInfo, setVersionJumpInfo] = useState<VersionJumpInfo | null>(null);
   const [showVersionJumpNotification, setShowVersionJumpNotification] = useState(false);
-  const [updateRuntimeInfo, setUpdateRuntimeInfo] = useState<UpdateRuntimeInfo | null>(null);
-  const [updateRuntimeInfoLoaded, setUpdateRuntimeInfoLoaded] = useState(false);
   const [updateNotificationInfo, setUpdateNotificationInfo] = useState<UpdateInfo | null>(null);
   const [updateNotificationChecking, setUpdateNotificationChecking] = useState(false);
   const [updateRemindersEnabled, setUpdateRemindersEnabled] = useState(false);
@@ -699,7 +791,7 @@ function MainApp() {
   const activeUpdateDownloadRef = useRef<UpdaterUpdate | null>(null);
   const updateCancelRequestedRef = useRef(false);
   const updateDownloadTaskIdRef = useRef(0);
-  const updateDownloadOwnerRef = useRef<'none' | 'shared'>('none');
+  const updateDownloadOwnerRef = useRef<'none' | 'shared' | 'linux'>('none');
   const updateCheckInFlightRef = useRef(false);
   const updateCheckRequestIdRef = useRef(0);
   const updatePromptPolicyRef = useRef(new UpdatePromptPolicy());
@@ -839,6 +931,8 @@ function MainApp() {
   // 启用自动刷新 hook
   useAutoRefresh();
   useCodexQuotaSync();
+  useCodebuddyCnAccountSync();
+  useEffect(listenForCodebuddyRateLimitQueries, []);
 
   // 初始化唤醒通知监听器
   useEffect(() => {
@@ -1066,6 +1160,10 @@ function MainApp() {
     void invoke('update_log', { level, message }).catch(() => {});
   }, []);
 
+  const {
+    updateRuntimeInfo, updateRuntimeInfoLoaded, updateRuntimeInfoRef, loadUpdateRuntimeInfo, runUpdaterCheck,
+  } = useUpdaterRuntime(writeUpdateLog);
+
   const openAutomaticUpdatePrompt = useCallback((
     version: string,
     mode: RemoteUpdatePromptMode,
@@ -1125,13 +1223,19 @@ function MainApp() {
   const prepareUpdateNotificationInfo = useCallback(async (update: UpdaterUpdate): Promise<UpdateInfo> => {
     const { releaseNotes, releaseNotesZh } = parseUpdaterReleaseNotes(update.body);
     const currentVersion = update.currentVersion || (await getVersion());
+    const runtime = updateRuntimeInfoRef.current;
+    const manualOnly = !canInstallUpdateInAppForRuntime(runtime, isLinux || isWindowsPlatform());
     return {
       current_version: currentVersion,
       latest_version: update.version,
-      download_url: resolveUpdaterDownloadUrl(update.version, update.rawJson),
+      download_url: resolveUpdaterDownloadUrl(
+        update.version,
+        manualOnly ? undefined : update.rawJson,
+        runtime?.windows_portable,
+      ),
       release_notes: releaseNotes, release_notes_zh: releaseNotesZh,
     };
-  }, []);
+  }, [isLinux, updateRuntimeInfoRef]);
 
   const handleUpdateCheckResult = useCallback((result: UpdateCheckResult) => {
     const latestVersion = result.latestVersion;
@@ -1140,7 +1244,7 @@ function MainApp() {
         if (prev.state === 'downloading' && prev.version === latestVersion) {
           return prev;
         }
-        if (prev.state === 'installing' && prev.version === latestVersion) {
+        if ((prev.state === 'installing' || prev.state === 'authorizing') && prev.version === latestVersion) {
           return prev;
         }
         if (prev.state === 'ready' && prev.version === latestVersion) {
@@ -1156,7 +1260,7 @@ function MainApp() {
       setUpdateRetryStatus('');
     } else if (result.status === 'up_to_date') {
       setUpdateAction((prev) => {
-        if (prev.state === 'ready' || prev.state === 'downloading' || prev.state === 'installing') {
+        if (prev.state === 'ready' || prev.state === 'downloading' || prev.state === 'authorizing' || prev.state === 'installing') {
           return prev;
         }
         return {
@@ -1175,34 +1279,6 @@ function MainApp() {
       window.dispatchEvent(new CustomEvent('update-check-finished', { detail: result }));
     }
   }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    invoke<UpdateRuntimeInfo>('get_update_runtime_info')
-      .then((info) => {
-        if (cancelled) {
-          return;
-        }
-        setUpdateRuntimeInfo(info);
-      })
-      .catch((error) => {
-        if (cancelled) {
-          return;
-        }
-        console.error('[App] Failed to load update runtime info:', error);
-        writeUpdateLog('warn', `加载更新运行时信息失败: error=${sanitizeUpdaterErrorMessage(error)}`);
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setUpdateRuntimeInfoLoaded(true);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [writeUpdateLog]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1242,21 +1318,7 @@ function MainApp() {
 
   const isLinuxManagedUpdate = updateRuntimeInfo?.platform === 'linux'
     && updateRuntimeInfo.linux_managed_install_supported;
-
-  const getUpdaterCheckTarget = useCallback((): string | undefined => {
-    if (typeof updateRuntimeInfo?.updater_target !== 'string') {
-      return undefined;
-    }
-
-    const target = updateRuntimeInfo.updater_target.trim();
-    return target.length > 0 ? target : undefined;
-  }, [updateRuntimeInfo]);
-
-  const runUpdaterCheck = useCallback(async () => {
-    const { check } = await import('@tauri-apps/plugin-updater');
-    const target = getUpdaterCheckTarget();
-    return target ? check({ target }) : check();
-  }, [getUpdaterCheckTarget]);
+  const canInstallUpdateInApp = canInstallUpdateInAppForRuntime(updateRuntimeInfo, isLinux || isWindowsPlatform());
 
   const closeUpdaterHandle = useCallback(async (handle: UpdaterUpdate | null | undefined) => {
     if (!handle) {
@@ -1266,6 +1328,10 @@ function MainApp() {
   }, []);
 
   const runModalUpdateCheck = useCallback(async (source: UpdateCheckSource) => {
+    if (updateDownloadOwnerRef.current === 'linux') {
+      openUpdateNotificationDetails(source);
+      return;
+    }
     const requestId = Date.now();
     updateCheckRequestIdRef.current = requestId;
     setUpdateNotificationInfo(null);
@@ -1362,6 +1428,7 @@ function MainApp() {
     closeUpdaterHandle,
     handleUpdateCheckResult,
     openUpdateNotification,
+    openUpdateNotificationDetails,
     prepareUpdateNotificationInfo,
     runUpdaterCheck,
     t,
@@ -1373,7 +1440,7 @@ function MainApp() {
     const shouldInstall = updateAction.state === 'ready'
       ? updateAction.requiresInstall
       : Boolean(pendingSilentUpdateRef.current);
-    let failureStage: 'prepare' | 'install' | 'relaunch' = 'prepare';
+    let failureStage: UpdateApplyFailureStage = 'prepare';
     try {
       writeUpdateLog(
         'info',
@@ -1409,31 +1476,54 @@ function MainApp() {
     } catch (error) {
       console.error('[App] Failed to apply pending update:', error);
       const compactError = sanitizeUpdaterErrorMessage(error);
-      const errorMessage = failureStage === 'prepare'
-        ? t('update_notification.stopApiServiceFailed', '无法关闭 API 服务，请先停用后重试。')
-        : failureStage === 'install'
-          ? t('update_notification.installFailed', '系统安装失败，请稍后重试或手动下载安装。')
-          : t('update_notification.restartRequiredAfterInstall', '更新已安装，请手动重启应用完成切换。');
-      setUpdateRetryStatus('');
-      setUpdateDownloadError(errorMessage);
-      setUpdateErrorDetails(compactError);
+      const runtimeInfo = updateRuntimeInfoRef.current ?? updateRuntimeInfo;
+      const errorMessage = resolveUpdateApplyFailureMessage(
+        t,
+        failureStage,
+        runtimeInfo?.macos_translocated === true,
+      );
+      // Only reset out of ready when the pending update has not been installed yet.
+      const shouldResetReadyState = shouldResetPendingUpdateOnApplyFailure(
+        failureStage,
+        shouldInstall,
+      );
+      const failedPendingUpdate = shouldResetReadyState ? pendingSilentUpdateRef.current : null;
+      if (shouldResetReadyState) {
+        pendingSilentUpdateRef.current = null;
+      }
       writeUpdateLog(
         'error',
         `用户手动应用更新失败: stage=${failureStage}, error=${compactError}`,
       );
+      if (failedPendingUpdate) {
+        await closeUpdaterHandle(failedPendingUpdate);
+      }
       await restoreCodexLocalAccessAfterRelaunchFailure();
+      if (shouldResetReadyState) {
+        setSilentUpdateVersion(null);
+        setUpdateAction((prev) =>
+          resolveUpdateActionAfterApplyFailure(prev, targetVersion, failureStage, shouldInstall),
+        );
+      }
+      setUpdateRetryStatus('');
+      setUpdateDownloadError(errorMessage);
+      setUpdateErrorDetails(compactError);
       throw error;
     }
   }, [
+    closeUpdaterHandle,
     prepareCodexLocalAccessBeforeRelaunch,
     restoreCodexLocalAccessAfterRelaunchFailure,
     silentUpdateVersion,
     updateAction,
+    updateRuntimeInfo,
     t,
     writeUpdateLog,
   ]);
 
   const runLinuxManagedUpdate = useCallback(async (expectedVersion: string) => {
+    if (updateDownloadOwnerRef.current !== 'none') return;
+    updateDownloadOwnerRef.current = 'linux';
     setUpdateRetryStatus('');
     setUpdateDownloadError('');
     setUpdateErrorDetails('');
@@ -1489,24 +1579,29 @@ function MainApp() {
         await restoreCodexLocalAccessAfterRelaunchFailure();
       }
     } catch (error) {
-      console.error('[App] Linux managed update failed:', error);
+      const cancelled = isUpdaterCanceledError(error);
       const compactError = sanitizeUpdaterErrorMessage(error);
-      writeUpdateLog('error', `Linux 托管更新失败: version=${expectedVersion}, error=${compactError}`);
+      writeUpdateLog(cancelled ? 'info' : 'error', `Linux 托管更新未完成: version=${expectedVersion}, error=${compactError}`);
       setUpdateRetryStatus('');
       setUpdateDownloadError(
-        t('update_notification.installFailed', '系统安装失败，请稍后重试或手动下载安装。'),
+        cancelled ? t('update_notification.updateCancelled')
+          : t('update_notification.installFailed', '系统安装失败，请稍后重试或手动下载安装。'),
       );
-      setUpdateErrorDetails(compactError);
-      setUpdateAction({
+      setUpdateErrorDetails(cancelled ? '' : compactError);
+      setUpdateAction((prev) => ({
         state: 'available',
         version: expectedVersion,
         progress: 0,
         requiresInstall: true,
-      });
-      throw error;
+        debPackagePath: prev.version === expectedVersion ? prev.debPackagePath : undefined,
+      }));
+      openUpdateNotificationDetails();
+    } finally {
+      updateDownloadOwnerRef.current = 'none';
     }
   }, [
     closeUpdaterHandle,
+    openUpdateNotificationDetails,
     prepareCodexLocalAccessBeforeRelaunch,
     restoreCodexLocalAccessAfterRelaunchFailure,
     t,
@@ -1649,6 +1744,7 @@ function MainApp() {
         requiresInstall: true,
       });
       writeUpdateLog('info', `统一更新下载完成，等待重启安装: version=${downloadedUpdate.version}`);
+      return downloadedUpdate.version;
     } catch (error) {
       if (isUpdaterCanceledError(error) || updateCancelRequestedRef.current || updateDownloadTaskIdRef.current !== taskId) {
         writeUpdateLog('info', `统一更新下载已取消: version=${expectedVersion}`);
@@ -1729,7 +1825,7 @@ function MainApp() {
       openUpdateNotificationDetails();
       return;
     }
-    if (updateAction.state === 'installing') {
+    if (updateAction.state === 'authorizing' || updateAction.state === 'installing') {
       return;
     }
 
@@ -1749,8 +1845,32 @@ function MainApp() {
     }
 
     const expectedVersion = updateAction.version;
+    const runtimeInfo = await loadUpdateRuntimeInfo();
+    const linuxManagedUpdate = runtimeInfo?.platform === 'linux'
+      && runtimeInfo.linux_managed_install_supported;
+    const inAppUpdateSupported = canInstallUpdateInAppForRuntime(runtimeInfo, isLinux || isWindowsPlatform());
+
+    if (!inAppUpdateSupported) {
+      const downloadUrl =
+        (updateNotificationInfo?.latest_version === expectedVersion
+          ? updateNotificationInfo.download_url
+          : '')
+        || resolveUpdaterDownloadUrl(expectedVersion, undefined, runtimeInfo?.windows_portable);
+      writeUpdateLog(
+        'info',
+        `当前安装方式(${runtimeInfo?.platform || 'unknown'})不支持应用内更新，改为打开手动下载链接: version=${expectedVersion}`,
+      );
+      try {
+        await openUrl(downloadUrl);
+      } catch {
+        window.open(downloadUrl, '_blank');
+      }
+      closeUpdateNotification();
+      return;
+    }
+
     try {
-      if (isLinuxManagedUpdate) {
+      if (linuxManagedUpdate) {
         await runLinuxManagedUpdate(expectedVersion);
       } else {
         await runSharedUpdateDownload(expectedVersion);
@@ -1761,12 +1881,15 @@ function MainApp() {
       openUpdateNotificationDetails();
     }
   }, [
+    closeUpdateNotification,
     handleApplyPendingUpdate,
-    isLinuxManagedUpdate,
+    isLinux,
+    loadUpdateRuntimeInfo,
     openUpdateNotificationDetails,
     runLinuxManagedUpdate,
     runSharedUpdateDownload,
     updateAction,
+    updateNotificationInfo,
     writeUpdateLog,
   ]);
 
@@ -1775,6 +1898,7 @@ function MainApp() {
       && (
         updateRemindersEnabled
         || updateAction.state === 'downloading'
+        || updateAction.state === 'authorizing'
         || updateAction.state === 'installing'
         || updateAction.state === 'ready'
       );
@@ -2043,7 +2167,12 @@ function MainApp() {
 
         writeUpdateLog('info', '启动检查立即执行');
 
-        if (autoInstall && !isLinuxManagedUpdate) {
+        const runtimeInfo = await loadUpdateRuntimeInfo();
+        const linuxManagedUpdate = runtimeInfo?.platform === 'linux'
+          && runtimeInfo.linux_managed_install_supported;
+        const inAppUpdateSupported = canInstallUpdateInAppForRuntime(runtimeInfo, isLinux || isWindowsPlatform());
+
+        if (autoInstall && inAppUpdateSupported && !linuxManagedUpdate) {
           // Silent update: check and download in background, install on restart
           console.log('[App] Auto-install enabled, attempting silent update...');
           writeUpdateLog('info', '后台自动更新已开启，尝试静默检查并下载');
@@ -2051,7 +2180,7 @@ function MainApp() {
           try {
             const silentCheckStartedAt = performance.now();
             const update = await retryWithBackoff(
-              async () => runUpdaterCheck(),
+              async () => runUpdaterCheck(runtimeInfo),
               {
                 delaysMs: UPDATE_CHECK_RETRY_DELAYS_MS,
                 shouldRetry: isRetryableUpdaterError,
@@ -2104,11 +2233,15 @@ function MainApp() {
                   currentVersion: preparedUpdateInfo.current_version,
                   latestVersion: preparedUpdateInfo.latest_version,
                 });
-                openAutomaticUpdatePrompt(update.version, updatePromptMode);
                 console.log('[App] Update found, downloading silently with retry...');
                 writeUpdateLog('info', `检测到新版本，开始静默下载: version=${update.version}`);
                 const silentDownloadStartedAt = performance.now();
-                await runSharedUpdateDownload(update.version, update);
+                const stagedVersion = await runSharedUpdateDownload(update.version, update);
+                // Cancellation and superseded downloads also resolve. Prompt only for the
+                // version actually staged for restart, never while it is downloading.
+                if (stagedVersion === update.version) {
+                  openAutomaticUpdatePrompt(update.version, updatePromptMode);
+                }
                 console.log(
                   `[StartupPerf][UpdateCheck] silent update download finished in ${(performance.now() - silentDownloadStartedAt).toFixed(2)}ms; version=${update.version}`,
                 );
@@ -2167,17 +2300,23 @@ function MainApp() {
           }
         } else {
           // Auto-check only opens the dialog after a real update is found.
-          if (autoInstall && isLinuxManagedUpdate) {
+          if (autoInstall && linuxManagedUpdate) {
             writeUpdateLog(
               'info',
-              `Linux 包管理安装(${updateRuntimeInfo?.linux_install_kind || 'unknown'})跳过静默下载，改为左上角一键安装入口`,
+              `Linux 包管理安装(${runtimeInfo?.linux_install_kind || 'unknown'})跳过静默下载，改为左上角一键安装入口`,
             );
+          } else if (autoInstall && !inAppUpdateSupported) {
+            writeUpdateLog(
+              'info',
+              `当前安装方式(${runtimeInfo?.platform || 'unknown'})跳过静默下载，仅展示手动下载入口`,
+            );
+          } else {
+            writeUpdateLog('info', '后台自动更新关闭，先执行无弹窗检查，仅在发现新版本时显示左上角入口');
           }
-          writeUpdateLog('info', '后台自动更新关闭，先执行无弹窗检查，仅在发现新版本时显示左上角入口');
           try {
             const manualCheckStartedAt = performance.now();
             const update = await retryWithBackoff(
-              async () => runUpdaterCheck(),
+              async () => runUpdaterCheck(runtimeInfo),
               {
                 delaysMs: UPDATE_CHECK_RETRY_DELAYS_MS,
                 shouldRetry: isRetryableUpdaterError,
@@ -2302,12 +2441,12 @@ function MainApp() {
     closeUpdaterHandle,
     fetchRemoteConfigState,
     handleUpdateCheckResult,
-    isLinuxManagedUpdate,
+    isLinux,
+    loadUpdateRuntimeInfo,
     openAutomaticUpdatePrompt,
     prepareUpdateNotificationInfo,
     runSharedUpdateDownload,
     runUpdaterCheck,
-    updateRuntimeInfo?.linux_install_kind,
     updateRuntimeInfoLoaded,
     writeUpdateLog,
   ]);
@@ -2360,6 +2499,13 @@ function MainApp() {
     listen<string>('settings:language_changed', (event) => {
       const nextLanguage = normalizeLanguage(String(event.payload || ''));
       if (!nextLanguage || nextLanguage === getCurrentLanguage()) {
+        return;
+      }
+      const request = new CustomEvent('general-language-sync-requested', {
+        cancelable: true,
+        detail: { language: nextLanguage },
+      });
+      if (!window.dispatchEvent(request)) {
         return;
       }
       void changeLanguage(nextLanguage);
@@ -2489,6 +2635,9 @@ function MainApp() {
                     } else if (platform === 'qoder') {
                       await useQoderAccountStore.getState().switchAccount(targetAccountId);
                       setPage('qoder');
+                    } else if (platform === 'qoder_cn') {
+                      await useQoderCnAccountStore.getState().switchAccount(targetAccountId);
+                      setPage('qoder-cn');
                     } else if (platform === 'trae') {
                       await useTraeAccountStore.getState().switchAccount(targetAccountId);
                       setPage('trae');
@@ -2582,68 +2731,8 @@ function MainApp() {
     let unlisten: UnlistenFn | undefined;
 
     listen<LinuxUpdateProgressPayload>('update://linux-progress', (event) => {
-      const { phase, progress, version } = event.payload;
-      setUpdateDownloadError('');
-      setUpdateErrorDetails('');
-
-      setUpdateAction((prev) => {
-        if (
-          prev.version
-          && prev.version !== version
-          && (prev.state === 'downloading' || prev.state === 'installing' || prev.state === 'ready')
-        ) {
-          return prev;
-        }
-
-        if (phase === 'completed') {
-          return {
-            state: 'ready',
-            version,
-            progress: 100,
-            requiresInstall: false,
-          };
-        }
-
-        if (phase === 'auth_required' || phase === 'installing' || phase === 'downloaded') {
-          return {
-            state: 'installing',
-            version,
-            progress: 100,
-            requiresInstall: false,
-          };
-        }
-
-        return {
-          state: 'downloading',
-          version,
-          progress: Math.max(0, Math.min(100, Math.round(progress ?? 0))),
-          requiresInstall: false,
-        };
-      });
-
-      if (phase === 'auth_required' || phase === 'downloaded') {
-        setUpdateRetryStatus(
-          t('update_notification.authorizing', '等待系统授权安装...'),
-        );
-        return;
-      }
-
-      if (phase === 'installing') {
-        setUpdateRetryStatus(
-          t('update_notification.installing', '安装中...'),
-        );
-        return;
-      }
-
-      if (phase === 'completed') {
-        setUpdateRetryStatus(
-          t('update_notification.installSuccess', '更新已安装，正在重启...'),
-        );
-        return;
-      }
-
-      setUpdateRetryStatus('');
-    }).then((fn) => {
+      setUpdateAction((prev) => linuxUpdateProgress(prev, event.payload));
+    }, { target: 'main' }).then((fn) => {
       unlisten = fn;
     });
 
@@ -2652,7 +2741,7 @@ function MainApp() {
         unlisten();
       }
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -2826,6 +2915,16 @@ function MainApp() {
     try {
       const app = appPathMissing.app;
       const retry = appPathMissing.retry;
+      const notifySavedPath = async () => {
+        if (!appPathMissing.acpRuntime) {
+          window.dispatchEvent(new Event('config-updated'));
+          return;
+        }
+        const ready = await checkAcpRuntime(appPathMissing.acpRuntime, true)
+          .catch(() => { throw new Error(t('appPath.missing.checkFailed')); });
+        if (!ready) throw new Error(t(`acpRuntime.${appPathMissing.acpRuntime}`));
+        window.dispatchEvent(new CustomEvent('config-updated', { detail: { launchPathTarget: app } }));
+      };
       const antigravityInstanceStartCommand =
         antigravityRecoveryTarget === 'antigravity'
           ? 'antigravity_legacy_start_instance'
@@ -2833,20 +2932,22 @@ function MainApp() {
       if (isCliPathApp(app)) {
         await saveCliLaunchPath(app, path);
         await appPathMissing.resume?.();
-        window.dispatchEvent(new Event('config-updated'));
+        await notifySavedPath();
         advanceAppPathRequest();
         return;
       }
       await invoke('set_app_path', { app: app === 'antigravity' ? antigravityRecoveryApp : app, path, validate: true });
-      window.dispatchEvent(new Event('config-updated'));
+      await notifySavedPath();
       if (retry?.kind === 'configure') {
         advanceAppPathRequest();
         return;
       }
       if (retry?.kind === 'switchAccount' && retry.accountId) {
-        const store = app === 'workbuddy_ai' ? useWorkbuddyAiAccountStore
+        const store = app === 'workbuddy' ? useWorkbuddyAccountStore
+          : app === 'workbuddy_ai' ? useWorkbuddyAiAccountStore
           : app === 'minimaxcode' ? useMinimaxCodeAccountStore
           : app === 'zcode' ? useZcodeAccountStore
+          : app === 't3code' ? useT3codeAccountStore
           : app === 'qoder' ? useQoderAccountStore
           : app === 'claude' ? useClaudeAccountStore
           : app === 'zed' ? useZedAccountStore : undefined;
@@ -2895,7 +2996,9 @@ function MainApp() {
       console.error('设置应用路径失败:', error);
       setAppPathActionError((readMissingLaunchPathApp(error) || /^CLI_PATH_NOT_FOUND:/.test(String(error).replace(/^Error: /, '')))
         ? t('appPath.missing.invalidPath', { app: appPathMissingAppName })
-        : appPathMissing.app === 'qoder' ? formatQoderError(error) : String(error));
+        : appPathMissing.app === 'qoder' || appPathMissing.app === 'qoder_cn'
+          ? formatQoderError(error, appPathMissing.app === 'qoder_cn' ? 'cn' : 'global')
+          : String(error));
       setAppPathSetting(false);
     } finally {
       setAppPathSetting(false);
@@ -2989,12 +3092,32 @@ function MainApp() {
     };
   }, []);
 
+  useEffect(() => subscribeTauriEvent<string>('accounts:refresh', ({ payload }) => {
+    if (isAntigravityDeletionRefresh(payload)) {
+      void refreshAfterAntigravityDeletion().then(() =>
+        emitAccountsChanged({ platformId: 'antigravity', reason: 'delete' }),
+      );
+    }
+  }), []);
+
   useEffect(() => subscribeTauriEvent('cursor:index-recovered', () => {
     void useCursorAccountStore.getState().fetchAccounts();
   }), []);
   useEffect(() => subscribeTauriEvent<AccountSyncEventPayload>(ACCOUNTS_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.platformId === 'gemini_desktop' && isPageAvailable('gemini-desktop') && payload.sourceWindowLabel !== getCurrentWindow().label) {
+      void useGeminiAccountStore.getState().fetchAccounts(true);
+    }
     if (payload?.platformId === 'antigravity' && payload.reason === 'wakeup-quota-refresh') {
       void useAccountStore.getState().fetchAccounts({ background: true });
+    }
+    if (payload?.platformId === 'codex' && payload.reason === 'model-catalog-refresh') {
+      void useCodexAccountStore.getState().fetchAccounts();
+    }
+  }), []);
+
+  useEffect(() => subscribeTauriEvent<AccountSyncEventPayload>(CURRENT_ACCOUNT_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.platformId === 'gemini_desktop' && isPageAvailable('gemini-desktop') && payload.sourceWindowLabel !== getCurrentWindow().label) {
+      void useGeminiAccountStore.getState().fetchCurrentAccountId();
     }
   }), []);
 
@@ -3096,6 +3219,7 @@ function MainApp() {
       className={`app-container${isWindowsPlatform() ? ' app-container-windows' : ''}${isLinux ? ' app-container-linux' : ''}${sideNavLayoutMode === 'classic' ? ' app-container-side-nav-classic' : ''}${sideNavLayoutMode === 'classic' && sideNavClassicCollapsed ? ' app-container-side-nav-classic-collapsed' : ''}`}
     >
       <AppBackground />
+      <ClientInitializationStatus />
       {/* 更新通知：活跃状态时保持挂载，关闭后继续保留当前更新状态 */}
       {shouldRenderUpdateNotification && (
         <div style={showUpdateNotification ? undefined : { display: 'none' }}>
@@ -3109,12 +3233,15 @@ function MainApp() {
             actionState={updateAction.state}
             actionVersion={updateAction.version}
             actionProgress={updateAction.progress}
+            requiresInstall={updateAction.requiresInstall}
+            manualDownloadOnly={!canInstallUpdateInApp}
+            debPackagePath={updateAction.debPackagePath}
             actionRetryStatus={updateRetryStatus}
             actionError={updateDownloadError}
             actionErrorDetails={updateErrorDetails}
             skipError={updateSkipError}
             onPrimaryAction={handleUpdatePrimaryAction}
-            onCancelUpdate={cancelUpdateDownload}
+            onCancelUpdate={isLinuxManagedUpdate ? undefined : cancelUpdateDownload}
             onSkipUpdate={handleSkipUpdateVersion}
             onClose={closeUpdateNotification}
           />
@@ -3139,9 +3266,11 @@ function MainApp() {
       <CodexSwitchProgressModal />
       <CodexCliDaemonNotice />
       <CodexWakeupConfirmation />
+      <WakeupFailureAlert />
       <CodexInstanceLaunchProgressModal />
       <CodexPelicanHost />
       <WindowsOperationDialog />
+      <AntigravityRecoveryDialog />
 
       {/* 关闭确认对话框 */}
       {closeDialogTrayVisible !== null && (
@@ -3181,8 +3310,15 @@ function MainApp() {
 
             <div className="modal-body qs-body">
               <div className="qs-section">
+                {appPathMissing.acpRuntime && <AcpRuntimeHelp
+                  key={appPathMissing.acpRuntime} platform={appPathMissing.acpRuntime}
+                  reported inPathDialog onReady={() => {
+                    if (!appPathSetting && appPathRequests.current[0] === appPathMissing) advanceAppPathRequest();
+                  }} />}
                 <p className="app-path-missing-desc">
-                  {appPathMissing.retry?.kind === 'configure' ? t('appPath.missing.configureHint')
+                  {appPathMissing.invalidWorkbuddyPath
+                    ? t('workbuddy.errors.nodeAppPath', { path: appPathMissing.invalidWorkbuddyPath })
+                    : appPathMissing.retry?.kind === 'configure' ? t('appPath.missing.configureHint')
                     : isCliPathApp(appPathMissing.app) ? t('appPath.missing.cliHint', { app: appPathMissingAppName })
                     : t('appPath.missing.desc', { app: appPathMissingAppName })}
                 </p>
@@ -3259,6 +3395,8 @@ function MainApp() {
                                       ? t('settings.general.codebuddyPathReset', '重置默认')
                                     : appPathMissing.app === 'qoder'
                                       ? t('settings.general.qoderPathReset', '重置默认')
+                                    : appPathMissing.app === 'qoder_cn'
+                                      ? t('settings.general.qoderCnPathReset', '重置默认')
                                     : isTraePlatformApp(appPathMissing.app)
                                       ? t('settings.general.traePathReset', '重置默认')
                                     : t('settings.general.codexPathReset', '重置默认')
@@ -3349,6 +3487,8 @@ function MainApp() {
 
       {/* 左侧悬浮导航 */}
       <SideNav
+        classicCollapsed={sideNavClassicCollapsed}
+        onToggleClassicCollapsed={toggleSidebarCollapsed}
         page={page}
         setPage={setPage}
         onOpenPlatformLayout={openPlatformLayoutModal}
@@ -3359,13 +3499,13 @@ function MainApp() {
         updateProgress={updateAction.progress}
         onUpdateActionClick={handleQuickUpdateActionClick}
         updateRemindersEnabled={updateRemindersEnabled}
-        onOpenLogViewer={() => setShowLogViewer(true)}
+        onOpenLogViewer={() => setLogViewerMode('expanded')}
       />
 
-      {sideNavLayoutMode !== 'classic' && (
+      {sideNavLayoutMode !== 'classic' && logViewerMode !== 'minimized' && (
         <button
           className="log-entry-fab"
-          onClick={() => setShowLogViewer(true)}
+          onClick={() => setLogViewerMode('expanded')}
           title={t('manual.dataPrivacy.keywords.5', '日志')}
           aria-label={t('manual.dataPrivacy.keywords.5', '日志')}
         >
@@ -3382,13 +3522,21 @@ function MainApp() {
             setPlatformLayoutRequestedGroupId(null);
           }}
         />
-        <LogViewerModal
-          open={showLogViewer}
-          onClose={() => setShowLogViewer(false)}
-        />
+        <LogViewerModal mode={logViewerMode} onModeChange={setLogViewerMode} />
       </Suspense>
 
-      <div className="main-wrapper">
+      <div
+        className={`main-wrapper${mainWrapperGlide ? ` is-${mainWrapperGlide}` : ''}`}
+        onAnimationEnd={(event) => {
+          if (
+            event.target === event.currentTarget
+            && (event.animationName === 'main-wrapper-collapse-glide'
+              || event.animationName === 'main-wrapper-expand-glide')
+          ) {
+            setMainWrapperGlide(null);
+          }
+        }}
+      >
         {/* overview 现在是合并后的账号总览页面 */}
         <Suspense fallback={suspenseFallback}>
           <VisibleBootPage when={page === 'dashboard'}>
@@ -3412,7 +3560,7 @@ function MainApp() {
                 hidden={page !== 'codex'}
                 aria-hidden={page !== 'codex'}
               >
-                <CodexAccountsPage />
+                <CodexAccountsPage active={page === 'codex'} />
                 {page === 'codex' ? <BootReadyMarker /> : null}
               </div>
             </Suspense>
@@ -3424,7 +3572,7 @@ function MainApp() {
                 hidden={page !== 'codex-api-service'}
                 aria-hidden={page !== 'codex-api-service'}
               >
-                <CodexApiServicePage />
+                <CodexApiServicePage active={page === 'codex-api-service'} />
                 {page === 'codex-api-service' ? <BootReadyMarker /> : null}
               </div>
             </Suspense>
@@ -3438,8 +3586,17 @@ function MainApp() {
           <VisibleBootPage when={page === 'verification'}>
             <WakeupVerificationPage onNavigate={setPage} />
           </VisibleBootPage>
+          <VisibleBootPage when={page === 'proxy-management'}>
+            <ProxyManagementPage />
+          </VisibleBootPage>
           <VisibleBootPage when={page === '2fa'}>
             <TwoFactorAuthPage />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'mcp-manager'}>
+            <ClientExtensionsPage kind="mcp" />
+          </VisibleBootPage>
+          <VisibleBootPage when={page === 'skills-manager'}>
+            <ClientExtensionsPage kind="skills" />
           </VisibleBootPage>
           <VisibleBootPage when={page === 'manual'}>
             <ManualPage
@@ -3451,7 +3608,6 @@ function MainApp() {
             <SettingsPage />
           </VisibleBootPage>
         </Suspense>
-        <CodexAccountServiceHost activePage={page === 'codex' || page === 'codex-api-service'} />
       </div>
     </div>
   );
@@ -3461,9 +3617,10 @@ function App() {
   const windowLabel = getCurrentWindow().label;
   const floating = windowLabel === 'floating-card' || windowLabel.startsWith('instance-floating-card-');
   return <>
-    {floating ? <FloatingCardWindow /> : <MainApp />}
+    {floating ? <Suspense fallback={null}><FloatingCardWindow /></Suspense> : <MainApp />}
     <CodexPathRecoveryDialog />
   </>;
 }
 
 export default App;
+import { ClientInitializationStatus } from './components/ClientInitializationStatus';

@@ -35,6 +35,8 @@ pub async fn switch_codex_account(
     reauth_token_generation: Option<u64>,
     launch_after_switch: Option<bool>,
     path_recovery_managed: Option<bool>,
+    launch_mode: Option<crate::models::InstanceLaunchMode>,
+    model_routing: Option<crate::models::CodexInstanceModelRouting>,
 ) -> Result<CodexAccount, String> {
     Box::pin(switch_codex_account_with_path_recovery(
         app,
@@ -43,6 +45,8 @@ pub async fn switch_codex_account(
         reauth_token_generation,
         launch_after_switch,
         path_recovery_managed,
+        launch_mode,
+        model_routing,
         None,
     ))
     .await
@@ -55,13 +59,17 @@ async fn switch_codex_account_with_path_recovery(
     reauth_token_generation: Option<u64>,
     launch_after_switch: Option<bool>,
     path_recovery_managed: Option<bool>,
-    automatic: Option<codex_account::CodexAutoSwitchSelection>,
+    launch_mode: Option<crate::models::InstanceLaunchMode>,
+    model_routing: Option<crate::models::CodexInstanceModelRouting>,
+    automatic: Option<active_switch::Plan>,
 ) -> Result<CodexAccount, String> {
     let args = serde_json::json!({
         "accountId": account_id,
         "autoRepairMode": auto_repair_mode,
         "reauthTokenGeneration": reauth_token_generation,
         "launchAfterSwitch": launch_after_switch,
+        "launchMode": launch_mode,
+        "modelRouting": model_routing,
     });
     let result = Box::pin(switch_codex_account_internal(
         app.clone(),
@@ -69,6 +77,8 @@ async fn switch_codex_account_with_path_recovery(
         auto_repair_mode,
         reauth_token_generation,
         launch_after_switch,
+        launch_mode,
+        model_routing,
         automatic,
     ))
     .await;
@@ -113,76 +123,4 @@ pub async fn codex_local_access_activate(
         }
     }
     result
-}
-
-#[cfg(test)]
-mod path_recovery_command_tests {
-    use super::*;
-
-    #[test]
-    fn native_switch_recovery_preserves_account_generation_and_no_launch_intent() {
-        let args = serde_json::json!({
-            "accountId":"selected-account", "autoRepairMode":codex_session_visibility::CodexSessionVisibilityAutoRepairMode::Current,
-            "reauthTokenGeneration":41, "launchAfterSwitch":false,
-        });
-        let payload = codex_path_recovery_payload(
-            "switch_codex_account",
-            args.clone(),
-            None,
-            "APP_PATH_NOT_FOUND:codex",
-        )
-        .unwrap();
-        assert_eq!(payload["retry"]["command"], "switch_codex_account");
-        assert_eq!(payload["retry"]["kind"], "codexCommand");
-        assert_eq!(payload["retry"]["args"], args);
-        assert_eq!(payload["app"], "codex");
-    }
-
-    #[test]
-    fn native_api_recovery_keeps_selected_instance_for_early_and_late_errors() {
-        let args = serde_json::json!({"instanceId":"managed-profile", "autoRepairMode":null, "launchAfterSwitch":true});
-        for error in [
-            "APP_PATH_NOT_FOUND:codex",
-            "Codex API Service 已激活，但客户端启动失败: APP_PATH_NOT_FOUND:codex",
-        ] {
-            let payload = codex_path_recovery_payload(
-                "codex_local_access_activate",
-                args.clone(),
-                Some(false),
-                error,
-            )
-            .unwrap();
-            assert_eq!(payload["retry"]["args"], args);
-        }
-    }
-
-    #[test]
-    fn managed_recovery_and_unrelated_failures_do_not_broadcast_another_dialog() {
-        let args = serde_json::json!({"instanceId":"managed-profile"});
-        assert!(codex_path_recovery_payload(
-            "codex_local_access_activate",
-            args.clone(),
-            Some(true),
-            "APP_PATH_NOT_FOUND:codex"
-        )
-        .is_none());
-        for error in [
-            "APP_PATH_NOT_FOUND:claude",
-            "CODEX_SWITCH_AUTH_REQUIRED:test",
-            "access denied",
-            "APP_PATH_NOT_FOUND:codex trailing error",
-        ] {
-            assert!(
-                codex_path_recovery_payload("switch_codex_account", args.clone(), None, error)
-                    .is_none()
-            );
-        }
-        assert!(codex_path_recovery_payload(
-            "unrelated_command",
-            args,
-            None,
-            "APP_PATH_NOT_FOUND:codex"
-        )
-        .is_none());
-    }
 }

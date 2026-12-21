@@ -1,31 +1,107 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_HEADER: u32 = 32 * 1024 * 1024;
 const MAX_SOURCE: u64 = 24 * 1024 * 1024;
+const MAX_CACHE: u64 = 128 * 1024;
+const CACHE_DIR: &str = "cache/codex-rspack-v1";
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Assets {
     pub(super) entry_scripts: Vec<String>,
     pub(super) hosts: Vec<String>,
     pub(super) menus: Vec<String>,
+    pub(super) live_targets: Vec<String>,
     pub(super) model_queries: Vec<String>,
+    pub(super) predictions: Vec<String>,
 }
 
 struct CachedArchive {
     path: PathBuf,
     modified: SystemTime,
     len: u64,
-    assets: Option<Arc<Assets>>,
+    assets: OnceLock<Option<Arc<Assets>>>,
 }
 
-static CACHE: Mutex<Option<CachedArchive>> = Mutex::new(None);
+static CACHE: Mutex<Option<Arc<CachedArchive>>> = Mutex::new(None);
+
+impl CachedArchive {
+    // A slow scan of an older build can never replace a newer build's snapshot.
+    fn cache_path(&self, root: &Path) -> Option<PathBuf> {
+        let key = Sha256::new()
+            .chain_update(self.path.as_os_str().as_encoded_bytes())
+            .chain_update(self.len.to_le_bytes())
+            .chain_update(
+                self.modified
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos()
+                    .to_le_bytes(),
+            )
+            .finalize();
+        Some(root.join(CACHE_DIR).join(format!("{key:x}.json")))
+    }
+
+    fn load(&self, cache: Option<&Path>) -> Option<Assets> {
+        if let Some(assets) = cache.and_then(read_cache) {
+            return Some(assets);
+        }
+        let assets = scan(&self.path)?;
+        let current = fs::metadata(&self.path).ok()?;
+        if current.len() != self.len || current.modified().ok()? != self.modified {
+            return None;
+        }
+        if let Some(path) = cache {
+            if let Ok(bytes) = serde_json::to_vec(&assets) {
+                if bytes.len() <= MAX_CACHE as usize {
+                    if let Err(error) =
+                        crate::modules::atomic_write::write_bytes_atomic(path, &bytes)
+                    {
+                        crate::modules::logger::log_warn(&format!(
+                            "[Codex enhancements] asset cache write failed: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(assets)
+    }
+}
+
+fn read_cache(path: &Path) -> Option<Assets> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CACHE {
+        return None;
+    }
+    let assets: Assets = serde_json::from_reader(file.take(MAX_CACHE)).ok()?;
+    let chunks = [
+        &assets.entry_scripts,
+        &assets.hosts,
+        &assets.menus,
+        &assets.model_queries,
+        &assets.predictions,
+    ];
+    if assets.entry_scripts.is_empty()
+        || !chunks.into_iter().flatten().all(|name| is_chunk_name(name))
+        || !assets.live_targets.iter().all(|id| {
+            (1..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"_$+/-".contains(&ch))
+        })
+    {
+        return None;
+    }
+    Some(assets)
+}
 
 pub(super) fn for_client() -> Option<Arc<Assets>> {
     let configured = crate::modules::config::get_user_config().codex_app_path;
@@ -34,23 +110,33 @@ pub(super) fn for_client() -> Option<Arc<Assets>> {
     let path = archive_for_path(Path::new(configured.trim())).or_else(|| {
         crate::modules::process::detect_codex_exec_path().and_then(|path| archive_for_path(&path))
     })?;
-    let mut cache = CACHE.lock().ok()?;
     let metadata = fs::metadata(&path).ok()?;
     let modified = metadata.modified().ok()?;
     let len = metadata.len();
-    if let Some(previous) = cache.as_ref().filter(|previous| {
-        previous.path == path && previous.modified == modified && previous.len == len
-    }) {
-        return previous.assets.clone();
-    }
-    let assets = scan(&path).map(Arc::new);
-    *cache = Some(CachedArchive {
-        path,
-        modified,
-        len,
-        assets: assets.clone(),
-    });
-    assets
+    let archive = {
+        let mut cache = CACHE.lock().ok()?;
+        if cache.as_ref().is_none_or(|previous| {
+            previous.path != path || previous.modified != modified || previous.len != len
+        }) {
+            *cache = Some(Arc::new(CachedArchive {
+                path,
+                modified,
+                len,
+                assets: OnceLock::new(),
+            }));
+        }
+        cache.as_ref()?.clone()
+    };
+    // Launch prewarming and profile workers share one scan, outside the global lock.
+    archive
+        .assets
+        .get_or_init(|| {
+            let cache = crate::modules::config::get_data_dir()
+                .ok()
+                .and_then(|root| archive.cache_path(&root));
+            archive.load(cache.as_deref()).map(Arc::new)
+        })
+        .clone()
 }
 
 fn archive_for_path(path: &Path) -> Option<PathBuf> {
@@ -59,6 +145,9 @@ fn archive_for_path(path: &Path) -> Option<PathBuf> {
     // keep a resources directory next to the Electron executable.
     path.ancestors().take(3).find_map(|directory| {
         [
+            directory.join("Contents/Resources/webview.asar"),
+            directory.join("Resources/webview.asar"),
+            directory.join("resources/webview.asar"),
             directory.join("Contents/Resources/app.asar"),
             directory.join("Resources/app.asar"),
             directory.join("resources/app.asar"),
@@ -66,6 +155,33 @@ fn archive_for_path(path: &Path) -> Option<PathBuf> {
         .into_iter()
         .find(|archive| archive.is_file())
     })
+}
+
+// Match the closest preceding three-argument factory in one pass. A chunk
+// can contain multiple factories, and several routes may bundle the same one.
+// IDs only narrow the search: the live renderer verifies the actual functions.
+fn collect_live_targets(source: &str, targets: &mut Vec<String>) {
+    static FACTORY_OR_MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?x-u)
+            [,{] \s* ["']? ([a-zA-Z0-9_$+/-]{1,64}) ["']? \s*
+            (?:: \s* \(? \s* function \s*)?
+            \( \s* [\w$]+ \s*, \s* [\w$]+ \s*, \s* [\w$]+ \s* \) \s* \{
+            | serviceTierForRequest: | availableOptions\.length>1
+        "#,
+        )
+        .expect("valid Rspack factory matcher")
+    });
+    let mut current = None;
+    for hit in FACTORY_OR_MARKER.captures_iter(source) {
+        if let Some(id) = hit.get(1) {
+            current = Some(id.as_str());
+        } else if let Some(id) = current.take() {
+            if !targets.iter().any(|existing| existing == id) {
+                targets.push(id.to_owned());
+            }
+        }
+    }
 }
 
 pub(super) fn scan(path: &Path) -> Option<Assets> {
@@ -134,11 +250,24 @@ pub(super) fn scan(path: &Path) -> Option<Assets> {
         };
         // Cheap candidate discovery only. The renderer verifies the full
         // contracts against its live manifest before any module is replaced.
+        if source.contains("4290031608") && source.contains(".cumberbatch")
+            || source.contains("generationTrigger:\"catch_up\"")
+                && source.contains(".appServices.cumberbatch")
+        {
+            assets.predictions.push(name.clone());
+        }
         if source.contains("async writeServiceTier") {
             assets.hosts.push(name.clone());
         }
-        if source.contains("serviceTierAccess:") && source.contains("personalAccessToken") {
-            assets.menus.push(name.clone());
+        if source.contains("serviceTierAccess:") {
+            if source.contains("personalAccessToken") {
+                assets.menus.push(name.clone());
+            }
+            if source.contains("serviceTierForRequest:")
+                || source.contains("availableOptions.length>1")
+            {
+                collect_live_targets(source, &mut assets.live_targets);
+            }
         }
         if source.contains("includeUltraReasoningEffort:") && source.contains("teamCatalog:") {
             assets.model_queries.push(name.clone());
@@ -170,61 +299,116 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn discovers_candidates_with_arbitrary_chunk_names_and_ignores_non_chunks() {
-        let parts = [
-            (
-                "index.html",
-                r#"<script src="/assets/123.deadbeef.js"></script>"#,
-            ),
-            ("400000.abcd.js", "async writeServiceTier(x){}"),
-            (
-                "400001.ef12.js",
-                "personalAccessToken;serviceTierAccess: true",
-            ),
-            (
-                "400002.4321.js",
-                "includeUltraReasoningEffort:true,teamCatalog:null",
-            ),
-            ("label.abcd.js", "async writeServiceTier(x){}"),
-            ("400003.9876.js", "unrelated"),
-        ];
-        let mut payload = Vec::new();
-        let mut entries = serde_json::Map::new();
-        for (name, content) in parts {
-            entries.insert(
-                name.to_owned(),
-                json!({
-                    "offset": payload.len().to_string(),
-                    "size": content.len()
-                }),
+    fn live_candidates_follow_repacked_factories_and_deduplicate_routes() {
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            collect_live_targets(
+                r#"export const modules={dummy(a,b,c){},'9-alt':(function($,x,y){return {serviceTierForRequest:x}}),"newPicker"($e,a,n){return a.availableOptions.length>1}}"#,
+                &mut ids,
             );
-            payload.extend_from_slice(content.as_bytes());
         }
-        let html = entries.remove("index.html").unwrap();
-        let header = json!({
-            "files": {"webview": {"files": {
-                "index.html": html,
-                "assets": {"files": {"async": {"files": entries}}}
-            }}}
-        })
+        assert_eq!(ids, ["9-alt", "newPicker"]);
+    }
+
+    #[test]
+    fn finds_prediction_candidates_in_split_webview_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = directory.path().join("resources");
+        fs::create_dir(&resources).unwrap();
+        let executable = directory.path().join("Codex.exe");
+        fs::write(&executable, []).unwrap();
+        fs::write(resources.join("app.asar"), []).unwrap();
+
+        let html = r#"<script type="module" src="/assets/123.abc.js"></script>"#;
+        let files = [
+            (
+                "100.a.js",
+                r#"get(gate,"4290031608")&&appServices.cumberbatch"#,
+            ),
+            (
+                "200.b.js",
+                r#"let c=host.appServices.cumberbatch;return {generationTrigger:"catch_up"}"#,
+            ),
+            ("300.c.js", r#"get(gate,"4290031608")"#),
+            (
+                "400.d.js",
+                r#"{menuA(a,b,c){let{serviceTierAccess:x}=a;return b.availableOptions.length>1}}"#,
+            ),
+            (
+                "500.e.js",
+                r#"{other(a,b,c){return b.availableOptions.length>1}}"#,
+            ),
+        ];
+        let mut body = html.as_bytes().to_vec();
+        let mut entries = serde_json::Map::new();
+        for (name, source) in files {
+            entries.insert(
+                name.into(),
+                json!({"offset":body.len().to_string(),"size":source.len()}),
+            );
+            body.extend(source.as_bytes());
+        }
+        let header = json!({"files":{"webview":{"files":{
+            "index.html":{"offset":"0","size":html.len()},
+            "assets":{"files":{"async":{"files":entries}}}
+        }}}})
         .to_string();
         let padded = (header.len() + 3) & !3;
         let mut archive = Vec::new();
         for word in [4, padded as u32 + 8, padded as u32 + 4, header.len() as u32] {
-            archive.extend_from_slice(&word.to_le_bytes());
+            archive.extend(word.to_le_bytes());
         }
-        archive.extend_from_slice(header.as_bytes());
+        archive.extend(header.as_bytes());
         archive.resize(16 + padded, 0);
-        archive.extend_from_slice(&payload);
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("app.asar");
-        fs::write(&path, &archive).unwrap();
-        let result = scan(&path).unwrap();
-        assert_eq!(result.entry_scripts, ["123.deadbeef.js"]);
-        assert_eq!(result.hosts, ["400000.abcd.js"]);
-        assert_eq!(result.menus, ["400001.ef12.js"]);
-        assert_eq!(result.model_queries, ["400002.4321.js"]);
-        fs::write(&path, &archive[..archive.len() - 1]).unwrap();
-        assert!(scan(&path).is_none());
+        archive.extend(body);
+        let path = resources.join("webview.asar");
+        fs::write(&path, archive).unwrap();
+
+        let selected = archive_for_path(&executable).unwrap();
+        assert_eq!(
+            selected.file_name().and_then(|name| name.to_str()),
+            Some("webview.asar")
+        );
+        let metadata = fs::metadata(&selected).unwrap();
+        let mut archive = CachedArchive {
+            path: selected,
+            len: metadata.len(),
+            modified: metadata.modified().unwrap(),
+            assets: OnceLock::new(),
+        };
+        let cache = archive.cache_path(directory.path()).unwrap();
+        let assets = archive.load(Some(&cache)).unwrap();
+        assert_eq!(assets.entry_scripts, ["123.abc.js"]);
+        assert_eq!(assets.predictions, ["100.a.js", "200.b.js"]);
+        assert_eq!(assets.live_targets, ["menuA"]);
+        assert_eq!(read_cache(&cache).unwrap(), assets);
+        fs::write(&cache, b"bad json").unwrap();
+        assert_eq!(archive.load(Some(&cache)).unwrap(), assets);
+        fs::remove_file(&archive.path).unwrap();
+        assert_eq!(archive.load(Some(&cache)).unwrap(), assets);
+        archive.modified += std::time::Duration::from_secs(1);
+        assert_ne!(archive.cache_path(directory.path()).unwrap(), cache);
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversize_cache_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lookup.json");
+        let mut assets = Assets {
+            entry_scripts: vec!["123.abc.js".into()],
+            live_targets: vec!["../../x".into()],
+            ..Assets::default()
+        };
+        fs::write(&path, serde_json::to_vec(&assets).unwrap()).unwrap();
+        assert!(read_cache(&path).is_none());
+        assets.live_targets.clear();
+        assets.menus.push("../123.abc.js".into());
+        fs::write(&path, serde_json::to_vec(&assets).unwrap()).unwrap();
+        assert!(read_cache(&path).is_none());
+        assets.menus.clear();
+        let mut content = serde_json::to_vec(&assets).unwrap();
+        content.resize(MAX_CACHE as usize + 1, b' ');
+        fs::write(&path, content).unwrap();
+        assert!(read_cache(&path).is_none());
     }
 }

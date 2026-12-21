@@ -59,12 +59,13 @@ function render(platform: string, names: string[], free = false) {
 }
 
 for (const platform of ['antigravity', 'antigravity_ide']) {
-  test(`${platform} renders all five independent quota windows`, () => {
+  test(`${platform} renders all four independent quota windows without retired Argon bucket`, () => {
     const html = render(platform, ['3p-5h', '3p-weekly', 'gemini-5h', 'gemini-weekly', 'gemini-argon-wtu-weekly']);
-    assert.equal((html.match(/class="floating-card-quota-row"/g) ?? []).length, 5);
-    for (const label of ['Claude (5h)', 'Claude (Weekly)', 'Gemini (5h)', 'Gemini (Weekly)', 'Gemini 4 Argon (Weekly)']) assert.ok(html.includes(label), label);
+    assert.equal((html.match(/class="floating-card-quota-row"/g) ?? []).length, 4);
+    for (const label of ['Claude (5h)', 'Claude (Weekly)', 'Gemini (5h)', 'Gemini (Weekly)']) assert.ok(html.includes(label), label);
+    assert.doesNotMatch(html, /Gemini 4 Argon \(Weekly\)/);
     assert.match(html, /width:0%/);
-    assert.match(html, /80%/);
+    assert.match(html, /60%/);
   });
   test(`${platform} retains Gemini weekly without an Argon bucket`, () => {
     const html = render(platform, ['3p-5h', '3p-weekly', 'gemini-5h', 'gemini-weekly', 'gemini-4-argon-high']);
@@ -72,10 +73,11 @@ for (const platform of ['antigravity', 'antigravity_ide']) {
     assert.ok(html.includes('Gemini (Weekly)'));
     assert.doesNotMatch(html, /Gemini 4 Argon \(Weekly\)/);
   });
-  test(`${platform} retains all three free-tier weekly windows`, () => {
+  test(`${platform} retains both free-tier weekly windows`, () => {
     const html = render(platform, ['3p-weekly', 'gemini-weekly', 'gemini-argon-wtu-weekly'], true);
-    assert.equal((html.match(/class="floating-card-quota-row"/g) ?? []).length, 3);
-    assert.ok(html.includes('Gemini 4 Argon (Weekly)'));
+    assert.equal((html.match(/class="floating-card-quota-row"/g) ?? []).length, 2);
+    assert.ok(html.includes('Claude (Weekly)'));
+    assert.ok(html.includes('Gemini (Weekly)'));
     assert.ok(!html.includes('(5h)'));
   });
   test(`${platform} does not synthesize missing quota windows`, () => {

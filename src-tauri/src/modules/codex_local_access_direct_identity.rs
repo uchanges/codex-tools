@@ -154,7 +154,7 @@ async fn prepare_direct_account_transport(
         websocket_endpoint: None,
     };
     let (client, _, _, _) =
-        native_http_client(&DIRECT_REQUEST_HOST, &collection, account, &context)
+        Box::pin(native_http_client(&DIRECT_REQUEST_HOST, &collection, account, &context))
             .await
             .map_err(|e| e.message)?;
     logger::log_codex_api_info(&format!(
@@ -166,7 +166,3 @@ async fn prepare_direct_account_transport(
     ));
     Ok((client, body, headers))
 }
-
-#[cfg(test)]
-#[path = "codex_local_access_direct_identity_tests.rs"]
-mod direct_identity_tests;

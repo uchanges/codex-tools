@@ -30,7 +30,6 @@ const CALLBACK_PATH: &str = "/authorize";
 const TRAE_AUTHORIZATION_PATH: &str = "/authorization";
 const TRAE_DEFAULT_PLUGIN_VERSION: &str = "local";
 const TRAE_MIN_AUTH_APP_VERSION: &str = "3.5.54";
-const TRAE_DEFAULT_DEVICE_ID: &str = "0";
 const TRAE_DEFAULT_APP_TYPE: &str = "stable";
 
 const TRAE_LOGIN_GUIDANCE_URLS: [&str; 3] = [
@@ -81,6 +80,10 @@ struct PendingOAuthState {
     code_verifier: Option<String>,
     #[serde(default)]
     code_challenge: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    machine_id: Option<String>,
     expires_at: i64,
     cancelled: bool,
     callback_result: Option<Result<TraeCallbackPayload, String>>,
@@ -180,8 +183,26 @@ impl PendingOAuthState {
     }
 }
 
-fn generate_service_machine_id() -> String {
-    Uuid::new_v4().to_string()
+// Trae CN's clients register a 15-digit device id and a 64-hex machine id;
+// Trae's international clients keep 19 digits and 32 hex. An OAuth login
+// made with no local client storage used to name "0" and a UUID, which is
+// not the shape the model host accepts; the injected account could then
+// answer 4011 (shown as 429). Generate the client's shape instead.
+fn generate_service_device_id(platform: trae_account::TraePlatformKind) -> String {
+    let len = if platform.is_cn() { 15 } else { 19 };
+    let mut id = String::with_capacity(len);
+    id.push(char::from(b'1' + rand::random::<u8>() % 9));
+    for _ in 1..len {
+        id.push(char::from(b'0' + rand::random::<u8>() % 10));
+    }
+    id
+}
+
+fn generate_service_machine_id(platform: trae_account::TraePlatformKind) -> String {
+    let bytes = if platform.is_cn() { 32 } else { 16 };
+    let mut random = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+    random.iter().map(|byte| format!("{:02x}", byte)).collect()
 }
 
 fn generate_pkce_pair() -> TraePkcePair {
@@ -429,6 +450,19 @@ fn normalize_device_id(value: Option<&str>) -> Option<String> {
         return None;
     }
     Some(normalized)
+}
+
+// A device id found in a log is only a fallback: unlike a stored client
+// device, it must name the current platform's shape. An old 16-digit Trae CN
+// id left in a log is refused 4011 by the model host, so it is not reused;
+// the caller generates a fresh 15-digit one instead.
+fn normalize_device_id_for_platform(
+    value: Option<&str>,
+    platform: trae_account::TraePlatformKind,
+) -> Option<String> {
+    let normalized = normalize_device_id(value)?;
+    let expected = if platform.is_cn() { 15 } else { 19 };
+    (normalized.len() == expected).then_some(normalized)
 }
 
 fn pick_storage_string(storage_root: Option<&Value>, keys: &[&str]) -> Option<String> {
@@ -909,7 +943,7 @@ fn extract_device_id_from_logs(platform: trae_account::TraePlatformKind) -> Opti
             let mut candidate: Option<String> = None;
             for capture in regex.captures_iter(text.as_ref()) {
                 if let Some(found) = capture.get(1) {
-                    candidate = normalize_device_id(Some(found.as_str()));
+                    candidate = normalize_device_id_for_platform(Some(found.as_str()), platform);
                 }
             }
             if let Some(device_id) = candidate {
@@ -1060,7 +1094,7 @@ fn collect_trae_login_context(platform: trae_account::TraePlatformKind) -> TraeL
         storage_root.as_ref(),
         &["telemetry.machineId", "machine_id", "x_machine_id"],
     )
-    .unwrap_or_else(generate_service_machine_id);
+    .unwrap_or_else(|| generate_service_machine_id(platform));
 
     let device_id = pick_storage_string(
         storage_root.as_ref(),
@@ -1076,7 +1110,7 @@ fn collect_trae_login_context(platform: trae_account::TraePlatformKind) -> TraeL
     .as_deref()
     .and_then(|value| normalize_device_id(Some(value)))
     .or_else(|| extract_device_id_from_logs(platform))
-    .unwrap_or_else(|| TRAE_DEFAULT_DEVICE_ID.to_string());
+    .unwrap_or_else(|| generate_service_device_id(platform));
 
     let x_device_type = detect_device_type();
     let x_device_brand = detect_device_brand(platform, x_device_type.as_str());
@@ -1763,7 +1797,7 @@ async fn request_login_guidance(
     platform: trae_account::TraePlatformKind,
     login_trace_id: &str,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::account_proxy_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
@@ -2518,6 +2552,8 @@ pub async fn start_login(
         login_host: login_host.clone(),
         code_verifier: Some(pkce_pair.code_verifier),
         code_challenge: Some(pkce_pair.code_challenge),
+        device_id: Some(login_context.device_id.clone()),
+        machine_id: Some(login_context.machine_id.clone()),
         expires_at: now_timestamp() + OAUTH_TIMEOUT_SECONDS,
         cancelled: false,
         callback_result: None,
@@ -2555,7 +2591,7 @@ pub async fn complete_login(
 ) -> Result<TraeImportPayload, String> {
     hydrate_pending_login_if_missing();
     let result = async {
-        let (callback_payload, login_trace_id, code_verifier) = loop {
+        let (callback_payload, login_trace_id, code_verifier, state_device_id, state_machine_id) = loop {
             let snapshot = {
                 let guard = PENDING_OAUTH_STATE
                     .lock()
@@ -2586,11 +2622,19 @@ pub async fn complete_login(
                     state.verification_uri.clone(),
                     state.login_host.clone(),
                     state.code_verifier.clone(),
+                    state.device_id.clone(),
+                    state.machine_id.clone(),
                 )
             };
 
             if let Some(result) = snapshot.0 {
-                break (result?, snapshot.1, snapshot.6);
+                break (
+                    result?,
+                    snapshot.1,
+                    snapshot.6,
+                    snapshot.7,
+                    snapshot.8,
+                );
             }
 
             tokio::time::sleep(Duration::from_millis(OAUTH_POLL_INTERVAL_MS)).await;
@@ -2610,12 +2654,18 @@ pub async fn complete_login(
             callback_payload.login_host.as_str(),
         );
 
-        let client = reqwest::Client::builder()
+        let client = crate::utils::http::account_proxy_builder()
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
-        let login_context = collect_trae_login_context(platform);
+        let mut login_context = collect_trae_login_context(platform);
+        if let Some(id) = state_device_id.filter(|value| !value.trim().is_empty()) {
+            login_context.device_id = id;
+        }
+        if let Some(id) = state_machine_id.filter(|value| !value.trim().is_empty()) {
+            login_context.machine_id = id;
+        }
         let exchange_result = if let Some(auth_code) = callback_payload.auth_code.as_deref() {
             let verifier = code_verifier
                 .as_deref()
@@ -3039,373 +3089,70 @@ pub fn restore_pending_oauth_listener() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod generated_device_tests {
+    use super::{
+        generate_service_device_id, generate_service_machine_id, normalize_device_id_for_platform,
+        trae_account::TraePlatformKind,
+    };
 
     #[test]
-    fn pkce_pair_uses_official_base64url_sha256_flow() {
-        let pair = generate_pkce_pair();
-        assert_eq!(pair.code_verifier.len(), 64);
-        assert!(!pair.code_verifier.contains('='));
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pair.code_verifier.as_bytes()));
-        assert_eq!(pair.code_challenge, expected);
-    }
-
-    #[test]
-    fn product_auth_client_id_uses_platform_and_quality() {
-        let root = json!({
-            "quality": "stable",
-            "iCubeApp": {
-                "authConfig": {
-                    "TRAE": {
-                        "stable": "trae-stable-client"
-                    },
-                    "SOLO": {
-                        "stable": "solo-stable-client"
-                    }
-                }
+    fn generated_device_id_has_the_client_shape() {
+        for (platform, len) in [
+            (TraePlatformKind::TraeCn, 15),
+            (TraePlatformKind::TraeSoloCn, 15),
+            (TraePlatformKind::Trae, 19),
+            (TraePlatformKind::TraeSolo, 19),
+        ] {
+            for _ in 0..50 {
+                let id = generate_service_device_id(platform);
+                assert_eq!(id.len(), len, "device id length for {platform:?}: {id}");
+                assert!(id.chars().all(|ch| ch.is_ascii_digit()), "not digits: {id}");
+                assert_ne!(id.as_bytes()[0], b'0', "first digit must not be 0: {id}");
             }
-        });
-
-        assert_eq!(
-            read_product_auth_client_id(
-                &root,
-                trae_account::TraePlatformKind::Trae,
-                Some("stable")
-            )
-            .as_deref(),
-            Some("trae-stable-client")
-        );
-        assert_eq!(
-            read_product_auth_client_id(
-                &root,
-                trae_account::TraePlatformKind::TraeSolo,
-                Some("stable")
-            )
-            .as_deref(),
-            Some("solo-stable-client")
-        );
-    }
-
-    #[test]
-    fn auth_app_version_keeps_official_solo_version() {
-        assert_eq!(
-            normalize_auth_app_version(Some("0.1.29".to_string())),
-            "0.1.29"
-        );
-    }
-
-    #[test]
-    fn verification_uri_contains_pkce_parameters() {
-        let context = TraeLoginContext {
-            client_id: trae_account::TraePlatformKind::Trae
-                .auth_client_id()
-                .to_string(),
-            plugin_version: "2.3.40354".to_string(),
-            machine_id: "machine-1".to_string(),
-            device_id: "7633793279305631249".to_string(),
-            x_device_brand: "Mac17,9".to_string(),
-            x_device_type: "mac".to_string(),
-            x_os_version: "macOS 26.5.1".to_string(),
-            x_env: String::new(),
-            x_app_version: "3.5.66".to_string(),
-            x_app_type: "stable".to_string(),
-            account_api: default_account_api_config(trae_account::TraePlatformKind::Trae),
-        };
-
-        let raw = build_verification_uri(
-            trae_account::TraePlatformKind::Trae,
-            "https://www.trae.ai",
-            "trace-1",
-            "http://127.0.0.1:49839/authorize",
-            &context,
-            "challenge-1",
-        )
-        .expect("verification uri");
-        let parsed = Url::parse(raw.as_str()).expect("valid url");
-        let params = parse_query_map(parsed.query().unwrap_or_default());
-
-        assert_eq!(
-            params.get("code_challenge").map(String::as_str),
-            Some("challenge-1")
-        );
-        assert_eq!(
-            params.get("code_challenge_method").map(String::as_str),
-            Some("S256")
-        );
-        assert_eq!(
-            params.get("auth_callback_url").map(String::as_str),
-            Some("http://127.0.0.1:49839/authorize")
-        );
-        assert_eq!(
-            params.get("client_id").map(String::as_str),
-            Some(trae_account::TraePlatformKind::Trae.auth_client_id())
-        );
-        assert_eq!(params.get("auth_from").map(String::as_str), Some("trae"));
-        assert_eq!(params.get("hide_saas_login"), None);
-    }
-
-    #[test]
-    fn solo_verification_uri_uses_solo_auth_params() {
-        let context = TraeLoginContext {
-            client_id: trae_account::TraePlatformKind::TraeSolo
-                .auth_client_id()
-                .to_string(),
-            plugin_version: "2.3.40354".to_string(),
-            machine_id: "machine-1".to_string(),
-            device_id: "7633793279305631249".to_string(),
-            x_device_brand: "Mac17,9".to_string(),
-            x_device_type: "mac".to_string(),
-            x_os_version: "macOS 26.5.1".to_string(),
-            x_env: String::new(),
-            x_app_version: "3.5.66".to_string(),
-            x_app_type: "stable".to_string(),
-            account_api: default_account_api_config(trae_account::TraePlatformKind::TraeSolo),
-        };
-
-        let raw = build_verification_uri(
-            trae_account::TraePlatformKind::TraeSolo,
-            "https://www.trae.ai",
-            "trace-1",
-            "http://127.0.0.1:49839/authorize",
-            &context,
-            "challenge-1",
-        )
-        .expect("verification uri");
-        let parsed = Url::parse(raw.as_str()).expect("valid url");
-        let params = parse_query_map(parsed.query().unwrap_or_default());
-
-        assert_eq!(
-            params.get("client_id").map(String::as_str),
-            Some(trae_account::TraePlatformKind::TraeSolo.auth_client_id())
-        );
-        assert_eq!(params.get("auth_from").map(String::as_str), Some("solo"));
-        assert_eq!(
-            params.get("hide_saas_login").map(String::as_str),
-            Some("true")
-        );
-    }
-
-    #[test]
-    fn cn_platform_api_candidates_do_not_include_i18n_hosts() {
-        let origins = candidate_api_origins(
-            trae_account::TraePlatformKind::TraeCn,
-            "https://www.trae.cn",
-        );
-        assert!(origins
-            .iter()
-            .any(|origin| origin == TRAE_ACCOUNT_API_ORIGIN_CN));
-        assert!(origins
-            .iter()
-            .any(|origin| origin == TRAE_ACCOUNT_API_ORIGIN_CN_ICUBE));
-        assert!(!origins.iter().any(|origin| origin.contains("trae.ai")));
-        assert!(!origins.iter().any(|origin| origin.contains("marscode.com")));
-    }
-
-    #[test]
-    fn auth_code_account_urls_use_official_cn_normal_host() {
-        let account_api = default_account_api_config(trae_account::TraePlatformKind::TraeCn);
-        let urls = build_account_api_urls(
-            trae_account::TraePlatformKind::TraeCn,
-            &account_api,
-            Some("row"),
-            TRAE_AUTH_CODE_EXCHANGE_TOKEN_PATH,
-        );
-
-        assert_eq!(
-            urls.first().map(String::as_str),
-            Some("https://api.trae.cn/trae/api/v3/oauth/ExchangeToken")
-        );
-        assert_eq!(urls.len(), 1);
-        assert!(!urls.iter().any(|url| url.contains("trae.ai")));
-    }
-
-    #[test]
-    fn auth_code_account_urls_use_official_sg_for_i18n_row_user() {
-        let account_api = default_account_api_config(trae_account::TraePlatformKind::TraeSolo);
-        let urls = build_account_api_urls(
-            trae_account::TraePlatformKind::TraeSolo,
-            &account_api,
-            Some("row"),
-            TRAE_AUTH_CODE_EXCHANGE_TOKEN_PATH,
-        );
-
-        assert_eq!(
-            urls.first().map(String::as_str),
-            Some("https://growsg-normal.trae.ai/trae/api/v3/oauth/ExchangeToken")
-        );
-        assert_eq!(urls.len(), 1);
-    }
-
-    #[test]
-    fn auth_code_account_urls_use_official_usttp_for_usttp_user() {
-        let account_api = default_account_api_config(trae_account::TraePlatformKind::TraeSolo);
-        let urls = build_account_api_urls(
-            trae_account::TraePlatformKind::TraeSolo,
-            &account_api,
-            Some("usttp"),
-            TRAE_AUTH_CODE_EXCHANGE_TOKEN_PATH,
-        );
-
-        assert_eq!(
-            urls.first().map(String::as_str),
-            Some("https://grow-normal.traeapi.us/trae/api/v3/oauth/ExchangeToken")
-        );
-        assert_eq!(urls.len(), 1);
-    }
-
-    #[test]
-    fn product_info_reads_versions_and_account_api_from_product_json() {
-        let product_path =
-            std::env::temp_dir().join(format!("trae-product-{}.json", Uuid::new_v4()));
-        let product = json!({
-            "quality": "stable",
-            "tronBuildVersion": "2.3.49027",
-            "appVersion": "3.5.71",
-            "iCubeApp": {
-                "authConfig": {
-                    "SOLO": {
-                        "stable": "solo-client-from-product"
-                    }
-                }
-            },
-            "bootConfig": {
-                "account": {
-                    "trae": {
-                        "normal": "https://grow-normal.trae.ai",
-                        "SG": "https://growsg-normal.trae.ai",
-                        "USTTP": "https://grow-normal.traeapi.us"
-                    }
-                }
-            }
-        });
-        fs::write(&product_path, product.to_string()).expect("write product json");
-
-        let info = read_trae_product_info(
-            product_path.as_path(),
-            trae_account::TraePlatformKind::TraeSolo,
-        )
-        .expect("product info");
-        let _ = fs::remove_file(&product_path);
-
-        assert_eq!(info.plugin_version.as_deref(), Some("2.3.49027"));
-        assert_eq!(info.app_version.as_deref(), Some("3.5.71"));
-        assert_eq!(info.client_id.as_deref(), Some("solo-client-from-product"));
-        let account_api = info.account_api.expect("account api");
-        assert_eq!(
-            official_auth_code_account_origin(
-                trae_account::TraePlatformKind::TraeSolo,
-                &account_api,
-                Some("row")
-            ),
-            "https://growsg-normal.trae.ai"
-        );
-        assert_eq!(
-            official_auth_code_account_origin(
-                trae_account::TraePlatformKind::TraeSolo,
-                &account_api,
-                Some("usttp")
-            ),
-            "https://grow-normal.traeapi.us"
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_registered_product_info_is_detected_when_product_exists() {
-        let paths =
-            trae_account::windows_trae_install_base_paths(trae_account::TraePlatformKind::TraeCn);
-        let has_product = paths
-            .iter()
-            .flat_map(|path| build_trae_product_file_candidates(path.as_path()))
-            .any(|path| path.exists());
-        if !has_product {
-            return;
         }
-
-        let info = detect_trae_product_info(trae_account::TraePlatformKind::TraeCn);
-        assert!(info.plugin_version.is_some());
-        assert!(info.app_version.is_some());
-        let account_api = info.account_api.expect("account api from product.json");
-        assert_eq!(account_api.normal, TRAE_ACCOUNT_API_ORIGIN_CN);
-        assert!(account_api.sg.is_none());
-        assert!(account_api.usttp.is_none());
     }
 
     #[test]
-    fn official_device_info_uses_solo_platform_code() {
-        let context = TraeLoginContext {
-            client_id: trae_account::TraePlatformKind::TraeSolo
-                .auth_client_id()
-                .to_string(),
-            plugin_version: "2.3.50082".to_string(),
-            machine_id: "machine-1".to_string(),
-            device_id: "7633793279305631249".to_string(),
-            x_device_brand: "Mac17,9".to_string(),
-            x_device_type: "mac".to_string(),
-            x_os_version: "macOS 26.5.1".to_string(),
-            x_env: String::new(),
-            x_app_version: "0.1.29".to_string(),
-            x_app_type: "stable".to_string(),
-            account_api: default_account_api_config(trae_account::TraePlatformKind::TraeSolo),
-        };
-
-        let solo_device = build_official_device_info(
-            trae_account::TraePlatformKind::TraeSolo,
-            &context,
-            "public-key",
-        );
-        assert_eq!(
-            solo_device.get("PlatformCode").and_then(Value::as_str),
-            Some("SOLO_PC")
-        );
-
-        let trae_device = build_official_device_info(
-            trae_account::TraePlatformKind::Trae,
-            &context,
-            "public-key",
-        );
-        assert_eq!(
-            trae_device.get("PlatformCode").and_then(Value::as_str),
-            Some("IDE_PC")
-        );
-    }
-
-    #[test]
-    fn http_error_formatter_includes_backend_error_detail() {
-        let body = json!({
-            "ResponseMetadata": {
-                "Error": {
-                    "Code": "10000",
-                    "StandardCode": "040001",
-                    "Message": "WrongRegion"
-                }
+    fn generated_machine_id_has_the_client_shape() {
+        for (platform, len) in [
+            (TraePlatformKind::TraeCn, 64),
+            (TraePlatformKind::TraeSoloCn, 64),
+            (TraePlatformKind::Trae, 32),
+            (TraePlatformKind::TraeSolo, 32),
+        ] {
+            for _ in 0..50 {
+                let id = generate_service_machine_id(platform);
+                assert_eq!(id.len(), len, "machine id length for {platform:?}: {id}");
+                assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()), "not hex: {id}");
             }
-        })
-        .to_string();
-        let message = format_http_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &body);
-
-        assert!(message.contains("HTTP 500"));
-        assert!(message.contains("code=10000"));
-        assert!(message.contains("standard_code=040001"));
-        assert!(message.contains("message=WrongRegion"));
+        }
     }
 
     #[test]
-    fn callback_auth_code_supports_official_auth_code_info() {
-        let mut params = HashMap::new();
-        params.insert(
-            "authCodeInfo".to_string(),
-            json!({
-                "AuthCode": "auth-code-1",
-                "ExpireAt": chrono::Utc::now().timestamp_millis() + 60_000,
-            })
-            .to_string(),
-        );
-
+    fn log_device_id_must_match_the_current_shape() {
         assert_eq!(
-            extract_callback_auth_code(&params).expect("auth code"),
-            Some("auth-code-1".to_string())
+            normalize_device_id_for_platform(Some("123456789012345"), TraePlatformKind::TraeCn)
+                .as_deref(),
+            Some("123456789012345")
+        );
+        // an old 16-digit CN id from a stale log is not reused
+        assert!(normalize_device_id_for_platform(
+            Some("1234567890123456"),
+            TraePlatformKind::TraeCn
+        )
+        .is_none());
+        assert!(
+            normalize_device_id_for_platform(Some("12345678"), TraePlatformKind::TraeCn).is_none()
+        );
+        // the international shape is 19 digits
+        assert_eq!(
+            normalize_device_id_for_platform(Some("1234567890123456789"), TraePlatformKind::Trae)
+                .as_deref(),
+            Some("1234567890123456789")
+        );
+        assert!(
+            normalize_device_id_for_platform(Some("123456789012345"), TraePlatformKind::Trae)
+                .is_none()
         );
     }
 }

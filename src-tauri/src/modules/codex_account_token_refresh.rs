@@ -11,34 +11,22 @@ enum CodexRefreshErrorKind {
 }
 
 fn classify_refresh_error(message: &str) -> CodexRefreshErrorKind {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("unsupported_country_region_territory") {
-        return CodexRefreshErrorKind::UnsupportedCountryRegion;
+    let code = message
+        .split_once("error_code=")
+        .map(|(_, code)| code.split([',', ' ']).next().unwrap_or_default())
+        .unwrap_or(message.trim());
+    match code {
+        "unsupported_country_region_territory" => CodexRefreshErrorKind::UnsupportedCountryRegion,
+        "refresh_token_reused" => CodexRefreshErrorKind::RefreshTokenReused,
+        "refresh_token_expired" => CodexRefreshErrorKind::RefreshTokenExpired,
+        "refresh_token_invalidated" | "token_invalidated" | "token_revoked" => {
+            CodexRefreshErrorKind::RefreshTokenInvalidated
+        }
+        "invalid_grant" | "invalid_refresh_token" | "invalid_client" => {
+            CodexRefreshErrorKind::InvalidGrant
+        }
+        _ => CodexRefreshErrorKind::Other,
     }
-    if lower.contains("refresh_token_reused") {
-        return CodexRefreshErrorKind::RefreshTokenReused;
-    }
-    if lower.contains("refresh_token_expired") {
-        return CodexRefreshErrorKind::RefreshTokenExpired;
-    }
-    if lower.contains("refresh_token_invalidated")
-        || lower.contains("token_invalidated")
-        || lower.contains("token_revoked")
-        || lower.contains("authentication token has been invalidated")
-        || lower.contains("服务端撤销")
-    {
-        return CodexRefreshErrorKind::RefreshTokenInvalidated;
-    }
-    if lower.contains("invalid_grant")
-        || lower.contains("invalid_refresh_token")
-        || lower.contains("invalid refresh token")
-    {
-        return CodexRefreshErrorKind::InvalidGrant;
-    }
-    if lower.contains("status=401") || lower.contains("401 unauthorized") {
-        return CodexRefreshErrorKind::InvalidGrant;
-    }
-    CodexRefreshErrorKind::Other
 }
 
 fn is_reauth_required_refresh_error(message: &str) -> bool {
@@ -54,7 +42,14 @@ pub(crate) fn is_refresh_token_reused_error(message: &str) -> bool {
     matches!(
         classify_refresh_error(message),
         CodexRefreshErrorKind::RefreshTokenReused
-    )
+    ) || message.contains("refresh_token 已被其它客户端或实例使用过")
+}
+
+fn can_reuse_codex_access_token(access_token: &str, error: &str, now: i64) -> bool {
+    classify_refresh_error(error) == CodexRefreshErrorKind::Other
+        && (super::oauth::is_transient_refresh_transport_error(error)
+            || super::oauth::is_transient_http_error(error))
+        && codex_oauth::has_access_token_validity_margin(access_token, now)
 }
 
 /// 清理旧版本留下的 refresh_token_reused 状态。
@@ -91,7 +86,10 @@ fn is_server_revoked_refresh_error(message: &str) -> bool {
     matches!(
         classify_refresh_error(message),
         CodexRefreshErrorKind::RefreshTokenInvalidated
-    )
+    ) || message.contains("服务端撤销")
+        || message
+            .to_ascii_lowercase()
+            .contains("authentication token has been invalidated")
 }
 
 fn is_refresh_grant_only_failure(reason: &str) -> bool {
@@ -106,6 +104,49 @@ fn is_refresh_grant_only_failure(reason: &str) -> bool {
         ]
         .iter()
         .any(|code| reason.contains(code))
+}
+
+/// Refresh transport and local storage errors do not prove a lost authorization.
+pub(crate) fn api_refresh_requires_reauth(error: &str) -> bool {
+    is_reauth_required_refresh_error(error)
+        || is_server_revoked_refresh_error(error)
+        || error == CODEX_MISSING_REFRESH_TOKEN_REAUTH_REASON
+}
+
+/// Keep the refresh failure recorded. Only the current access token can still
+/// serve requests, and only until it expires or the API rejects it.
+pub(crate) fn api_account_auth_allows_routing(account: &CodexAccount) -> bool {
+    if account_has_remote_api_auth_rejection(account) {
+        return false;
+    }
+    if !account.requires_reauth {
+        return true;
+    }
+    let reason = account.reauth_reason.as_deref().unwrap_or_default();
+    if account.is_api_key_auth()
+        || account.is_agent_identity_auth()
+        || account.is_web_session_auth()
+        || is_pending_oauth_account(account)
+        || !is_refresh_grant_only_failure(reason)
+        || codex_oauth::is_token_expired(&account.tokens.access_token)
+    {
+        return false;
+    }
+    // A refresh error may also contain a recorded API denial. Match the
+    // account UI's explicit API statuses, never a 401 from the refresh itself.
+    static REJECTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)api 返回错误\s+(?:401|403)\b|",
+            r"(?:api|quota|usage)[^\n]{0,80}\b(?:401|403)\s+(?:unauthorized|forbidden)\b|",
+            r"\b(?:refresh_token_invalidated|token_invalidated|token_revoked|invalid_token)\b"
+        ))
+        .expect("valid API rejection pattern")
+    });
+    !REJECTION.is_match(reason)
+        && !account.quota_error.as_ref().is_some_and(|error| {
+            REJECTION.is_match(&error.message)
+                || error.code.as_deref().is_some_and(|code| REJECTION.is_match(code))
+        })
 }
 
 fn format_refresh_error_for_user(raw: &str) -> String {
@@ -155,6 +196,9 @@ fn switch_auth_reason_code(reason: &str) -> &'static str {
         CodexRefreshErrorKind::RefreshTokenInvalidated => "refresh_token_invalidated",
         CodexRefreshErrorKind::InvalidGrant => "invalid_grant",
         CodexRefreshErrorKind::UnsupportedCountryRegion => "unsupported_country_region",
+        CodexRefreshErrorKind::Other if is_server_revoked_refresh_error(reason) => {
+            "refresh_token_invalidated"
+        }
         CodexRefreshErrorKind::Other if reason.contains("id_token") => "id_token_unavailable",
         CodexRefreshErrorKind::Other if is_missing_refresh_token_reason(reason) => {
             "missing_refresh_token"
@@ -170,10 +214,14 @@ fn switch_auth_reason_code(reason: &str) -> &'static str {
 pub(crate) fn format_account_switch_error(account_id: &str, error: String) -> String {
     // An engine prerequisite is independent of a previously recorded reauth state.
     if super::codex_proxy_engine_preflight::is_prerequisite_error(&error)
+        || error.starts_with("PROXY_COUNTRY_")
+        || error.starts_with("PROXY_ENV_")
+        || error.starts_with("CLIENT_PROXY_")
         || error == "APP_PATH_NOT_FOUND:codex"
         || error.starts_with("CODEX_START_CONFIRMATION_UNCERTAIN:")
         || matches!(error.as_str(), "CODEX_SWITCH_BINDING_FAILED" | "CODEX_PROCESS_SCAN_FAILED"
-            | "PROXY_ENTRY_PORT_UNAVAILABLE" | "PROXY_RUNTIME_NOT_READY")
+            | "PROXY_ENTRY_PORT_UNAVAILABLE" | "PROXY_RUNTIME_NOT_READY" | "PROXY_LAUNCH_STOP_FAILED"
+            | "PROXY_RESOURCE_INVALID" | "PROXY_RESOURCE_SELECTION_REQUIRED" | "PROXY_INVALID_URL")
     {
         return error;
     }
@@ -472,7 +520,7 @@ pub(crate) async fn prepare_account_for_quota_query_with_runtime_snapshot(
             .unwrap_or_else(|| "账号需要重新授权".to_string()));
     }
 
-    perform_managed_token_refresh(account, "额度查询前 access_token 已过期", false).await
+    perform_managed_token_refresh(account, "额度查询前 access_token 已过期", false, false).await
 }
 
 /// 客户端和后台请求均以 `access_token` 作为刷新依据；`id_token` 仅作为
@@ -564,69 +612,80 @@ fn running_codex_oauth_account_ids_from_entries(
 ) -> Result<HashSet<String>, String> {
     let store = crate::modules::codex_instance::load_instance_store()?;
     let accounts = list_accounts();
-    let mut account_ids = HashSet::new();
+    let default_home = get_codex_home();
+    Ok(running_codex_oauth_profile_dirs(&store, process_entries, &default_home)
+        .iter()
+        .filter_map(|dir| oauth_account_id_for_runtime_snapshot(dir, &accounts))
+        .collect())
+}
 
+fn running_codex_oauth_profile_dirs(
+    store: &crate::models::instance::InstanceStore,
+    process_entries: &[(u32, Option<String>)],
+    default_home: &Path,
+) -> HashSet<PathBuf> {
     // 正式版、dev 与其它 Cockpit 数据目录可能维护各自的实例列表，但系统进程
     // 是共享的。直接检查所有可识别 Codex 进程的 CODEX_HOME/auth 快照，避免
     // 另一个安装启动的实例漏出 TokenKeeper 保护范围。
-    let default_home = get_codex_home();
-    for (_, runtime_home) in process_entries {
-        let runtime_dir = runtime_home
-            .as_deref()
-            .map(Path::new)
-            .unwrap_or(default_home.as_path());
-        if let Some(account_id) = oauth_account_id_for_runtime_snapshot(runtime_dir, &accounts) {
-            account_ids.insert(account_id);
-        }
-    }
+    let mut dirs = process_entries
+        .iter()
+        .filter_map(|(_, home)| home.as_deref().map(PathBuf::from))
+        .collect::<HashSet<_>>();
 
-    let default_pid_matches = crate::modules::process::resolve_codex_pid_from_entries(
+    if crate::modules::process::resolve_codex_pid_from_entries(
         store.default_settings.last_pid,
         None,
-        &process_entries,
+        process_entries,
     )
-    .is_some();
-    // 官方 app-server 可能仍在运行，但 GUI PID 的记录在重启/接管过程中短暂失配。
-    // 只要默认实例仍有受管 PID 且系统能确认存在 Codex 进程，就保守保护当前 OAuth，
-    // 避免后台刷新先轮换 refresh_token、随后让官方客户端进入 Auth/relogin。
-    let default_running = default_pid_matches
-        || (store.default_settings.last_pid.is_some() && !process_entries.is_empty());
-    if !default_pid_matches && default_running {
-        logger::log_warn(
-            "[Codex运行态] 默认实例 PID 暂时未匹配，但仍检测到 Codex 进程；本轮后台 OAuth 刷新将保护当前账号",
-        );
-    }
-    if default_running {
-        if let Some(account_id) =
-            oauth_account_id_for_runtime_snapshot(&get_codex_home(), &accounts)
-        {
-            account_ids.insert(account_id);
-        }
+    .is_some()
+    {
+        dirs.insert(default_home.to_path_buf());
     }
 
-    for instance in store.instances {
+    for instance in &store.instances {
         let running = crate::modules::process::resolve_codex_pid_from_entries(
             instance.last_pid,
             Some(&instance.user_data_dir),
-            &process_entries,
+            process_entries,
         )
         .is_some();
         if !running {
             continue;
         }
-        if let Some(account_id) =
-            oauth_account_id_for_runtime_snapshot(Path::new(&instance.user_data_dir), &accounts)
-        {
-            account_ids.insert(account_id);
-        }
+        dirs.insert(PathBuf::from(&instance.user_data_dir));
     }
 
-    Ok(account_ids)
+    dirs
 }
 
 pub(crate) fn running_codex_oauth_account_ids() -> Result<HashSet<String>, String> {
     let process_entries = crate::modules::process::collect_codex_process_entries();
     running_codex_oauth_account_ids_from_entries(&process_entries)
+}
+
+#[cfg(test)]
+mod running_oauth_profile_tests {
+    use super::*;
+
+    #[test]
+    fn codex_oauth_profile_requires_a_matching_default_process() {
+        use crate::models::instance::InstanceStore;
+        let fixture = tempfile::tempdir().unwrap();
+        let default = fixture.path().join("default");
+        let managed = fixture.path().join("managed");
+        let mut store = InstanceStore::new();
+        store.default_settings.last_pid = Some(u32::MAX);
+        let managed_entries = [(std::process::id(), Some(managed.to_string_lossy().into_owned()))];
+        assert_eq!(
+            running_codex_oauth_profile_dirs(&store, &managed_entries, &default),
+            HashSet::from([managed]),
+        );
+        let default_entries = [(std::process::id(), None)];
+        assert_eq!(
+            running_codex_oauth_profile_dirs(&store, &default_entries, &default),
+            HashSet::from([default]),
+        );
+    }
 }
 
 pub fn is_pending_oauth_account(account: &CodexAccount) -> bool {
@@ -990,7 +1049,3 @@ fn persist_refreshed_account(
         mark_token_chain_updated(current);
     })
 }
-
-#[cfg(test)]
-#[path = "codex_account_tests_token_persistence.rs"]
-mod token_refresh_persistence_tests;

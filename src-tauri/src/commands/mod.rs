@@ -1,8 +1,16 @@
 pub mod account;
 pub(crate) mod cli_launch_path;
+pub(crate) mod desktop_cli;
 pub mod announcement;
+pub mod antigravity_cli_install;
 pub mod antigravity_legacy_instance;
+pub mod antigravity_proxy;
+pub mod platform_account_proxy;
 pub mod antigravity_token_usage;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_accounts;
 pub mod claude;
 pub mod claude_instance;
 pub mod codebuddy;
@@ -18,6 +26,7 @@ pub mod codex_proxy_engine;
 pub mod codex_unified_proxy;
 pub mod codex_pelican;
 pub mod codex_instance;
+pub mod codex_session_usage;
 mod codex_instance_app_exit;
 pub(crate) mod codex_instance_gateway_watchdog;
 mod codex_instance_gateway_watchdog_state;
@@ -34,17 +43,24 @@ pub mod grok_instance;
 pub mod group;
 pub mod import;
 pub mod instance;
+pub mod jetbrains;
 pub mod instance_storage_cleanup;
 pub mod kiro;
 pub mod kiro_instance;
+#[cfg(target_os = "linux")]
+mod linux_terminal;
 pub mod logs;
 pub mod oauth;
+pub mod orca;
 pub mod provider_current;
 pub mod qoder;
+pub mod qoder_cn;
 pub mod qoder_instance;
 pub mod remote_config;
 pub mod ssh_server;
 pub mod system;
+pub mod t3code;
+pub mod t3code_instance;
 pub mod trae;
 pub mod trae_instance;
 pub mod update;
@@ -66,3 +82,7 @@ pub mod codex_client_proxy;
 pub mod codex_capability_fallback;
 
 pub mod codex_multi_agent;
+
+pub mod codex_proxy_country;
+
+pub mod client_extensions;

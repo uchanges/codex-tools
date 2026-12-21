@@ -119,147 +119,13 @@
         }
     }
 
-    fn resolve_codebuddy_plan_badge(
-        account: &crate::models::codebuddy::CodebuddyAccount,
-    ) -> String {
-        const PRO_MON: &str = "TCACA_code_002_AkiJS3ZHF5";
-        const PRO_YEAR: &str = "TCACA_code_003_FAnt7lcmRT";
-        const GIFT: &str = "TCACA_code_006_DbXS0lrypC";
-
-        let profile_type = account
-            .profile_raw
-            .as_ref()
-            .and_then(|value| value.get("type"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(profile_type.as_str(), "ultimate" | "exclusive" | "premise") {
-            return "ENTERPRISE".to_string();
-        }
-
-        let accounts =
-            resource_account_roots(account.quota_raw.as_ref(), account.usage_raw.as_ref());
-        let active: Vec<&Value> = accounts
-            .into_iter()
-            .filter(|item| is_active_resource(item))
-            .collect();
-        if active.iter().any(|item| {
-            matches!(
-                resource_package_code(item).as_deref(),
-                Some(PRO_MON | PRO_YEAR)
-            )
-        }) {
-            return "PRO".to_string();
-        }
-        if active
-            .iter()
-            .any(|item| resource_package_code(item).as_deref() == Some(GIFT))
-        {
-            return "TRIAL".to_string();
-        }
-        if active.is_empty() {
-            let source = first_non_empty(&[
-                account.payment_type.as_deref(),
-                account.plan_type.as_deref(),
-            ])
-            .unwrap_or("");
-            let normalized = source.to_ascii_lowercase();
-            if normalized.contains("enterprise") {
-                return "ENTERPRISE".to_string();
-            }
-            if normalized.contains("trial") {
-                return "TRIAL".to_string();
-            }
-            if normalized.contains("pro") {
-                return "PRO".to_string();
-            }
-            if normalized.contains("free") {
-                return "FREE".to_string();
-            }
-            if !source.is_empty() {
-                return source.to_ascii_uppercase();
-            }
-            return "UNKNOWN".to_string();
-        }
-        "FREE".to_string()
-    }
-
-    fn resolve_workbuddy_plan_badge(
-        account: &crate::models::workbuddy::WorkbuddyAccount,
-    ) -> String {
-        const PRO_MON: &str = "TCACA_code_002_AkiJS3ZHF5";
-        const PRO_YEAR: &str = "TCACA_code_003_FAnt7lcmRT";
-        const GIFT: &str = "TCACA_code_006_DbXS0lrypC";
-
-        let profile_type = account
-            .profile_raw
-            .as_ref()
-            .and_then(|value| value.get("type"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(profile_type.as_str(), "ultimate" | "exclusive" | "premise") {
-            return "ENTERPRISE".to_string();
-        }
-
-        let accounts =
-            resource_account_roots(account.quota_raw.as_ref(), account.usage_raw.as_ref());
-        let active: Vec<&Value> = accounts
-            .into_iter()
-            .filter(|item| is_active_resource(item))
-            .collect();
-        if active.iter().any(|item| {
-            matches!(
-                resource_package_code(item).as_deref(),
-                Some(PRO_MON | PRO_YEAR)
-            )
-        }) {
-            return "PRO".to_string();
-        }
-        if active
-            .iter()
-            .any(|item| resource_package_code(item).as_deref() == Some(GIFT))
-        {
-            return "TRIAL".to_string();
-        }
-        if active.is_empty() {
-            let source = first_non_empty(&[
-                account.payment_type.as_deref(),
-                account.plan_type.as_deref(),
-            ])
-            .unwrap_or("");
-            let normalized = source.to_ascii_lowercase();
-            if normalized.contains("enterprise") {
-                return "ENTERPRISE".to_string();
-            }
-            if normalized.contains("trial") {
-                return "TRIAL".to_string();
-            }
-            if normalized.contains("pro") {
-                return "PRO".to_string();
-            }
-            if normalized.contains("free") {
-                return "FREE".to_string();
-            }
-            if !source.is_empty() {
-                return source.to_ascii_uppercase();
-            }
-            return "UNKNOWN".to_string();
-        }
-        "FREE".to_string()
-    }
-
     fn build_resource_quota_model(
         quota_raw: Option<&Value>,
         usage_raw: Option<&Value>,
     ) -> ResourceQuotaModel {
-        const FREE: &str = "TCACA_code_001_PqouKr6QWV";
-        const PRO_MON: &str = "TCACA_code_002_AkiJS3ZHF5";
-        const PRO_YEAR: &str = "TCACA_code_003_FAnt7lcmRT";
-        const GIFT: &str = "TCACA_code_006_DbXS0lrypC";
-        const ACTIVITY: &str = "TCACA_code_007_nzdH5h4Nl0";
-        const FREE_MON: &str = "TCACA_code_008_cfWoLwvjU4";
-        const EXTRA: &str = "TCACA_code_009_0XmEQc2xOf";
+        let extra_code = modules::codebuddy_plan::package_code("extra");
+        let package_key = |item: &Value| resource_package_code(item)
+            .as_deref().and_then(modules::codebuddy_plan::package_key);
 
         let all: Vec<&Value> = resource_account_roots(quota_raw, usage_raw)
             .into_iter()
@@ -269,7 +135,7 @@
             return ResourceQuotaModel {
                 resources: Vec::new(),
                 extra: ResourceQuotaEntry {
-                    package_code: Some(EXTRA.to_string()),
+                    package_code: Some(extra_code.to_string()),
                     is_base_package: false,
                     ..Default::default()
                 },
@@ -281,35 +147,35 @@
             .copied()
             .filter(|item| {
                 matches!(
-                    resource_package_code(item).as_deref(),
-                    Some(PRO_MON | PRO_YEAR)
+                    package_key(item),
+                    Some("proMon" | "proYear")
                 )
             })
             .collect();
         let extras: Vec<&Value> = all
             .iter()
             .copied()
-            .filter(|item| resource_package_code(item).as_deref() == Some(EXTRA))
+            .filter(|item| package_key(item) == Some("extra"))
             .collect();
         let trial_or_free_mon: Vec<&Value> = all
             .iter()
             .copied()
             .filter(|item| {
                 matches!(
-                    resource_package_code(item).as_deref(),
-                    Some(GIFT | FREE_MON)
+                    package_key(item),
+                    Some("gift" | "freeMon")
                 )
             })
             .collect();
         let free: Vec<&Value> = all
             .iter()
             .copied()
-            .filter(|item| resource_package_code(item).as_deref() == Some(FREE))
+            .filter(|item| package_key(item) == Some("free"))
             .collect();
         let activity: Vec<&Value> = all
             .iter()
             .copied()
-            .filter(|item| resource_package_code(item).as_deref() == Some(ACTIVITY))
+            .filter(|item| package_key(item) == Some("activity"))
             .collect();
 
         let merged_trial_or_free_mon = aggregate_resource_entries(&trial_or_free_mon);
@@ -326,12 +192,12 @@
 
         let resources = ordered
             .into_iter()
-            .map(|item| to_resource_quota_entry(item, EXTRA))
+            .map(|item| to_resource_quota_entry(item, extra_code))
             .collect();
         let extra = aggregate_resource_entries(&extras)
-            .map(|value| to_resource_quota_entry(&value, EXTRA))
+            .map(|value| to_resource_quota_entry(&value, extra_code))
             .unwrap_or(ResourceQuotaEntry {
-                package_code: Some(EXTRA.to_string()),
+                package_code: Some(extra_code.to_string()),
                 is_base_package: false,
                 ..Default::default()
             });
@@ -340,27 +206,27 @@
     }
 
     fn resolve_codebuddy_resource_label(lang: &str, resource: &ResourceQuotaEntry) -> String {
-        match resource.package_code.as_deref() {
-            Some("TCACA_code_009_0XmEQc2xOf") => {
+        match resource.package_code.as_deref().and_then(modules::codebuddy_plan::package_key) {
+            Some("extra") => {
                 translate_or(lang, "codebuddy.extraCredit.title", "加量包", &[])
             }
-            Some("TCACA_code_007_nzdH5h4Nl0") => translate_or(
+            Some("activity") => translate_or(
                 lang,
                 "codebuddy.quotaQuery.packageTitle.activity",
                 "活动赠送包",
                 &[],
             ),
             Some(
-                "TCACA_code_001_PqouKr6QWV"
-                | "TCACA_code_006_DbXS0lrypC"
-                | "TCACA_code_008_cfWoLwvjU4",
+                "free"
+                | "gift"
+                | "freeMon",
             ) => translate_or(
                 lang,
                 "codebuddy.quotaQuery.packageTitle.base",
                 "基础体验包",
                 &[],
             ),
-            Some("TCACA_code_002_AkiJS3ZHF5" | "TCACA_code_003_FAnt7lcmRT") => translate_or(
+            Some("proMon" | "proYear") => translate_or(
                 lang,
                 "codebuddy.quotaQuery.packageTitle.pro",
                 "专业版订阅",
@@ -378,27 +244,27 @@
     }
 
     fn resolve_workbuddy_resource_label(lang: &str, resource: &ResourceQuotaEntry) -> String {
-        match resource.package_code.as_deref() {
-            Some("TCACA_code_009_0XmEQc2xOf") => {
+        match resource.package_code.as_deref().and_then(modules::codebuddy_plan::package_key) {
+            Some("extra") => {
                 translate_or(lang, "workbuddy.extraCredit.title", "加量包", &[])
             }
-            Some("TCACA_code_007_nzdH5h4Nl0") => translate_or(
+            Some("activity") => translate_or(
                 lang,
                 "workbuddy.quotaQuery.packageTitle.activity",
                 "活动赠送包",
                 &[],
             ),
             Some(
-                "TCACA_code_001_PqouKr6QWV"
-                | "TCACA_code_006_DbXS0lrypC"
-                | "TCACA_code_008_cfWoLwvjU4",
+                "free"
+                | "gift"
+                | "freeMon",
             ) => translate_or(
                 lang,
                 "workbuddy.quotaQuery.packageTitle.base",
                 "基础体验包",
                 &[],
             ),
-            Some("TCACA_code_002_AkiJS3ZHF5" | "TCACA_code_003_FAnt7lcmRT") => resource
+            Some("proMon" | "proYear") => resource
                 .package_name
                 .clone()
                 .unwrap_or_else(|| "PRO".to_string()),
@@ -672,6 +538,8 @@
     ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         match platform {
             PlatformId::Antigravity => build_antigravity_cards(lang),
+            PlatformId::T3Code => build_t3code_cards(lang),
+            PlatformId::Orca => build_orca_cards(lang),
             PlatformId::Codex => build_codex_cards(lang),
             PlatformId::Claude => build_claude_cards(lang, true),
             PlatformId::GitHubCopilot => build_ghcp_cards(lang),
@@ -680,6 +548,7 @@
             PlatformId::Cursor => build_cursor_cards(lang),
             PlatformId::Grok => build_grok_cards(lang),
             PlatformId::Qoder => build_qoder_cards(lang),
+            PlatformId::QoderCn => build_qoder_cn_cards(lang),
             PlatformId::Zcode => build_zcode_cards(lang),
             PlatformId::Trae
             | PlatformId::TraeSolo
@@ -690,6 +559,7 @@
             PlatformId::Workbuddy => build_workbuddy_cards(lang),
             PlatformId::MinimaxCode => build_minimax_code_cards(lang),
             PlatformId::Zed => build_zed_cards(lang),
+            PlatformId::GeminiDesktop => build_gemini_desktop_cards(lang),
         }
     }
 
@@ -718,13 +588,14 @@
                 let remaining_percent = if metric.is_empty() {
                     min_quota_progress(&quota_rows, true)
                 } else {
-                    quota.and_then(|quota| selected_antigravity_menu_quota(quota, metric))
-                        .map(|model| model.percentage.clamp(0, 100))
+                    quota.and_then(|quota| selected_antigravity_menu_percentage(quota, metric))
                 };
                 AccountCard {
                     id: account.id,
                     title: account.email,
-                    plan: resolve_antigravity_plan_label(quota),
+                    plan: modules::antigravity_tier::display_label(
+                        quota.and_then(|item| item.subscription_tier.as_deref()),
+                    ),
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -892,10 +763,16 @@
                     "common.apiKeyAccount",
                     &[],
                 ));
+                let plan = match modules::codex_account::acp_source(&account) {
+                    Some((modules::codex_local_access::AcpLaunchPlatform::Antigravity, _)) => {
+                        modules::antigravity_tier::display_label(account.plan_type.as_deref())
+                    }
+                    _ => account.plan_type,
+                };
                 AccountCard {
                     id: account.id,
                     title,
-                    plan: account.plan_type,
+                    plan,
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -1692,9 +1569,23 @@
         (cards, current_id, recommended)
     }
 
+    fn build_qoder_cn_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let accounts = modules::qoder_native::list_accounts();
+        let current_id = modules::qoder_native::resolve_current_account_id(&accounts);
+        build_qoder_cards_for(lang, accounts, current_id)
+    }
+
     fn build_qoder_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
-        let mut accounts = modules::qoder_account::list_accounts();
+        let accounts = modules::qoder_account::list_accounts();
         let current_id = modules::qoder_account::resolve_current_account_id(&accounts);
+        build_qoder_cards_for(lang, accounts, current_id)
+    }
+
+    fn build_qoder_cards_for(
+        lang: &str,
+        mut accounts: Vec<crate::models::qoder::QoderAccount>,
+        current_id: Option<String>,
+    ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
         accounts
             .sort_by_key(|account| std::cmp::Reverse(account.last_used.max(account.created_at)));
         let cards = accounts
@@ -2064,7 +1955,7 @@
                 AccountCard {
                     id: account.id.clone(),
                     title,
-                    plan: Some(resolve_codebuddy_plan_badge(&account)),
+                    plan: Some(modules::codebuddy_plan::codebuddy_label(&account).unwrap_or_else(|| "UNKNOWN".into())),
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -2128,7 +2019,7 @@
                 AccountCard {
                     id: account.id.clone(),
                     title,
-                    plan: Some(resolve_codebuddy_plan_badge(&account)),
+                    plan: Some(modules::codebuddy_plan::codebuddy_label(&account).unwrap_or_else(|| "UNKNOWN".into())),
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -2192,7 +2083,7 @@
                 AccountCard {
                     id: account.id.clone(),
                     title,
-                    plan: Some(resolve_workbuddy_plan_badge(&account)),
+                    plan: Some(modules::codebuddy_plan::workbuddy_label(&account).unwrap_or_else(|| "UNKNOWN".into())),
                     updated_at: display_updated_at(
                         account.usage_updated_at,
                         account.last_used,
@@ -2396,5 +2287,152 @@
             })
             .collect();
         (cards, current_id, recommended)
+    }
+
+    fn build_t3code_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let summaries = modules::t3code_provider_bindings::list_default_tray_provider_summaries();
+        build_t3code_cards_from_summaries(&summaries, lang)
+    }
+
+    fn build_orca_cards(lang: &str) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let summaries = modules::orca::list_orca_tray_summaries();
+        build_t3code_cards_from_summaries(&summaries, lang)
+    }
+
+    fn build_t3code_cards_from_summaries(
+        summaries: &[modules::t3code_provider_bindings::T3CodeTrayProviderSummary],
+        lang: &str,
+    ) -> (Vec<AccountCard>, Option<String>, Option<String>) {
+        let cards: Vec<AccountCard> = summaries
+            .iter()
+            .map(|summary| {
+                let account_label = if summary.bound_is_api_service {
+                    translate_or(lang, "common.apiBudget.gatewayName", "Codex API Service", &[])
+                } else {
+                    summary
+                        .bound_account_email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| summary.display_name.clone())
+                };
+                let title = if account_label == summary.display_name {
+                    summary.display_name.clone()
+                } else {
+                    format!("{} · {}", summary.display_name, account_label)
+                };
+                let windows = modules::t3code_provider_bindings::resolve_t3code_summary_windows(
+                    &summary.driver,
+                    &summary.windows,
+                    summary.quota_summary_groups.as_deref(),
+                    6,
+                );
+                let mut rows = Vec::with_capacity(windows.len());
+                for window in &windows {
+                    let label = if window.id == "credits" {
+                        translate_or(lang, "accounts.credits.label", "Credits", &[])
+                    } else if summary.driver == modules::t3code_provider_bindings::DRIVER_CODEX
+                        && (window.id == "weekly" || window.label == "7d")
+                    {
+                        localize_codex_pool_window_label(lang, "Weekly")
+                    } else {
+                        window.label.clone()
+                    };
+                    let subtext = modules::t3code_provider_bindings::parse_t3code_reset_ts(
+                        window.reset_time.as_deref(),
+                    )
+                    .and_then(|ts| format_reset_subtext(lang, Some(ts)));
+                    match &window.remaining {
+                        crate::models::t3code::T3CodeQuotaRemaining::Percent {
+                            remaining_percent,
+                        } => {
+                            let pct = (*remaining_percent).clamp(0, 100);
+                            rows.push(make_progress_row(
+                                label,
+                                format!("{}%", (*remaining_percent).max(0)),
+                                pct,
+                                subtext,
+                                remaining_balance_tone(pct),
+                            ));
+                        }
+                        crate::models::t3code::T3CodeQuotaRemaining::Amount {
+                            remaining_amount,
+                        } => {
+                            rows.push(make_text_row(
+                                label,
+                                format_quota_number(*remaining_amount),
+                                subtext,
+                            ));
+                        }
+                    }
+                }
+                if rows.is_empty() {
+                    if let Some(value) = summary
+                        .provider_quota
+                        .as_ref()
+                        .and_then(|quota| quota.summary_value_text())
+                    {
+                        rows.push(make_text_row(summary.display_name.clone(), value, None));
+                    }
+                }
+                let remaining_percent = min_quota_progress(&rows, true);
+                AccountCard {
+                    id: summary.instance_id.clone(),
+                    title,
+                    plan: if summary.driver == modules::t3code_provider_bindings::DRIVER_ANTIGRAVITY
+                        || (summary.driver == modules::t3code_provider_bindings::DRIVER_CODEX
+                            && summary.bound_account_id.as_deref().is_some_and(|id| id.starts_with("codex_antigravity_")))
+                    {
+                        modules::antigravity_tier::display_label(
+                            summary.bound_account_plan.as_deref(),
+                        )
+                    } else {
+                        summary
+                            .bound_account_plan
+                            .clone()
+                            .filter(|value| !value.trim().is_empty())
+                    },
+                    updated_at: summary.bound_updated_at,
+                    quota_rows: rows,
+                    remaining_percent,
+                }
+            })
+            .collect();
+        let current_id = cards.first().map(|card| card.id.clone());
+        (cards, current_id, None)
+    }
+
+    #[test]
+    fn native_menu_maps_only_antigravity_provider_tiers() {
+        use crate::modules::t3code_provider_bindings::{
+            T3CodeTrayProviderSummary, DRIVER_ANTIGRAVITY, DRIVER_CODEX,
+        };
+
+        let summary = |driver: &str, plan: &str| T3CodeTrayProviderSummary {
+            instance_id: driver.into(),
+            driver: driver.into(),
+            display_name: driver.into(),
+            bound_account_id: None,
+            bound_account_email: None,
+            bound_account_plan: Some(plan.into()),
+            bound_is_api_service: false,
+            bound_updated_at: None,
+            windows: vec![],
+            quota_summary_groups: None,
+            provider_quota: None,
+        };
+        let providers = [
+            summary(DRIVER_ANTIGRAVITY, "G1_ULTRA_LITE_TIER"),
+            summary(DRIVER_CODEX, "pro-200"),
+            T3CodeTrayProviderSummary {
+                bound_account_id: Some(modules::codex_local_access::AcpLaunchPlatform::Antigravity.account_id("fixture")),
+                ..summary(DRIVER_CODEX, "G1_ULTRA_TIER")
+            },
+        ];
+        let (cards, _, _) = build_t3code_cards_from_summaries(&providers, "en");
+        assert_eq!(cards[0].plan.as_deref(), Some("ULTRA 5X"));
+        assert_eq!(cards[1].plan.as_deref(), Some("pro-200"));
+        assert_eq!(cards[2].plan.as_deref(), Some("ULTRA 20X"));
     }
 

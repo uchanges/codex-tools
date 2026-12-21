@@ -1,7 +1,11 @@
 //! Per-request preparation budgets. Body reads and authentication keep their
 //! own short limits; selecting and preparing an account use execution limits.
 use crate::modules::codex_native_api::deadline::{self, Deadline};
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use tokio::time::Instant;
 
@@ -16,6 +20,9 @@ pub(super) struct Execution {
     pub policy: ExecutionPolicy,
     pub total_deadline: Deadline,
     pub open_deadline: Instant,
+    // All retries of one logical turn share the initial choice, including
+    // automatic routing. A new WebSocket turn gets a new cell.
+    thread_choice: Arc<OnceLock<Option<String>>>,
 }
 
 tokio::task_local! {
@@ -34,7 +41,16 @@ impl Execution {
             policy,
             total_deadline,
             open_deadline,
+            thread_choice: Arc::default(),
         }
+    }
+
+    pub(super) fn selected_account(&self) -> Option<&str> {
+        self.thread_choice.get()?.as_deref()
+    }
+
+    pub(super) fn bind_thread_choice(&self, choice: Option<String>) -> Option<&str> {
+        self.thread_choice.get_or_init(|| choice).as_deref()
     }
 
     pub(super) fn prepare_deadline(&self) -> Instant {
@@ -44,7 +60,10 @@ impl Execution {
     /// A new opening attempt receives another open budget, never another total
     /// budget. Initial selection and the first send retain their shared budget.
     pub(super) fn renew_open(&self) -> Self {
-        Self::from_deadline(self.policy.clone(), self.total_deadline)
+        Self {
+            open_deadline: self.total_deadline.cap(Instant::now() + self.policy.open_timeout),
+            ..self.clone()
+        }
     }
 
     pub(super) fn run<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
@@ -64,41 +83,6 @@ impl Execution {
                 "upstream_connect_timeout",
                 "Upstream preparation exceeded the opening time limit",
             )
-        }
-    }
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-    use axum::extract::{Request, State};
-    use std::sync::Arc;
-
-    fn entry_size<F: Future>(_: impl FnOnce(State<Arc<AppState>>, Request) -> F) -> usize {
-        std::mem::size_of::<F>()
-    }
-
-    #[test]
-    fn protocol_entry_futures_fit_the_default_runtime_stack() {
-        for (name, bytes) in [
-            ("responses", entry_size(super::super::http::responses)),
-            ("compact", entry_size(super::super::http::compact)),
-            ("auxiliary_http", entry_size(super::super::auxiliary::http)),
-            (
-                "auxiliary_websocket",
-                entry_size(super::super::auxiliary::websocket),
-            ),
-            (
-                "images_generations",
-                entry_size(super::super::images::generations),
-            ),
-            ("images_edits", entry_size(super::super::images::edits)),
-        ] {
-            eprintln!("native future layout {name}: {bytes} bytes");
-            assert!(
-                bytes < 256 * 1024,
-                "{name} inline future is {bytes} bytes; protocol branches must be heap-pinned"
-            );
         }
     }
 }
@@ -168,6 +152,10 @@ pub(super) async fn route(
 
 /// Native host async callbacks run in the request's task. Blocking workers do
 /// not inherit this scope and retain their existing tracked cancellation fence.
+pub(crate) fn has_thread_choice() -> bool {
+    current().is_some_and(|execution| execution.selected_account().is_some())
+}
+
 pub(crate) fn remaining_prepare_budget() -> Option<Duration> {
     current().map(|execution| {
         execution

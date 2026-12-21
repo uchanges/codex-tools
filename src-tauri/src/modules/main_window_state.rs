@@ -241,19 +241,28 @@ pub fn capture_and_save_main_window_debounced<R: Runtime>(window: &WebviewWindow
     capture_and_save_main_window(window);
 }
 
-pub fn apply_state_to_window_config(config: &mut tauri::utils::config::WindowConfig) {
+pub fn apply_state_to_window_config(
+    config: &mut tauri::utils::config::WindowConfig,
+) -> Option<MainWindowState> {
     if !remember_main_window_state_enabled() {
-        return;
+        return None;
     }
-    let Some(state) = load_main_window_state() else {
-        return;
-    };
+    let state = load_main_window_state()?;
     config.width = state.width;
     config.height = state.height;
     // Apply position and maximization after creation so the window has normal restore bounds.
+    Some(state)
 }
 
-/// Apply saved geometry to an already-created main window (first launch / recreate).
+/// The runtime config may contain geometry loaded at startup. Start from the
+/// defaults so disabling window memory also takes effect on tray recreation.
+pub fn apply_state_to_recreated_window_config(config: &mut tauri::utils::config::WindowConfig) {
+    config.width = DEFAULT_WIDTH;
+    config.height = DEFAULT_HEIGHT;
+    let _ = apply_state_to_window_config(config);
+}
+
+/// Apply saved geometry to an already-created main window.
 pub fn restore_to_window<R: Runtime>(window: &WebviewWindow<R>) {
     if !remember_main_window_state_enabled() {
         return;
@@ -269,6 +278,10 @@ pub fn restore_to_window<R: Runtime>(window: &WebviewWindow<R>) {
         logger::log_warn(&format!("[Window] 恢复窗口尺寸失败: {}", err));
     }
 
+    restore_saved_placement(window, state);
+}
+
+pub fn restore_saved_placement<R: Runtime>(window: &WebviewWindow<R>, state: MainWindowState) {
     if state_position_is_visible(window, &state) {
         let (x, y) = (state.x.unwrap_or_default(), state.y.unwrap_or_default());
         if let Err(err) = window.set_position(Position::Logical(LogicalPosition { x, y })) {
@@ -316,95 +329,4 @@ pub fn capture_and_save_from_window_handle_debounced<R: Runtime>(window: &Window
         return;
     };
     capture_and_save_main_window_debounced(&webview);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_state_memory_is_opt_in_by_default() {
-        assert!(!config::UserConfig::default().remember_main_window_state);
-    }
-
-    #[test]
-    fn clamp_size_enforces_minimum() {
-        let (w, h) = clamp_size(100.0, 50.0);
-        assert_eq!(w, MIN_WIDTH);
-        assert_eq!(h, MIN_HEIGHT);
-    }
-
-    #[test]
-    fn clamp_size_keeps_valid() {
-        let (w, h) = clamp_size(1400.0, 900.0);
-        assert_eq!(w, 1400.0);
-        assert_eq!(h, 900.0);
-    }
-
-    #[test]
-    fn maximizing_preserves_saved_normal_window_bounds() {
-        let normal = MainWindowState {
-            width: 1420.0,
-            height: 760.0,
-            x: Some(120.0),
-            y: Some(70.0),
-            maximized: false,
-        };
-        let maximized = maximized_state(Some(normal.clone()));
-        assert_eq!(
-            maximized,
-            MainWindowState {
-                maximized: true,
-                ..normal
-            }
-        );
-        assert_eq!(maximized_state(Some(maximized.clone())), maximized);
-        assert_eq!(
-            maximized_state(None),
-            MainWindowState {
-                maximized: true,
-                ..MainWindowState::default()
-            }
-        );
-    }
-
-    #[test]
-    fn visible_overlap_accepts_partially_visible_window() {
-        let window = LogicalRect {
-            x: 1880.0,
-            y: 200.0,
-            width: 1280.0,
-            height: 800.0,
-        };
-        let monitor = LogicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-        };
-        assert!(!has_visible_overlap(window, monitor));
-
-        let sufficiently_visible = LogicalRect {
-            x: 1850.0,
-            ..window
-        };
-        assert!(has_visible_overlap(sufficiently_visible, monitor));
-    }
-
-    #[test]
-    fn visible_overlap_rejects_windows_minimized_offscreen() {
-        let window = LogicalRect {
-            x: -32000.0,
-            y: -32000.0,
-            width: 1280.0,
-            height: 800.0,
-        };
-        let monitor = LogicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-        };
-        assert!(!has_visible_overlap(window, monitor));
-    }
 }

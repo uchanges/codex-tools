@@ -4,13 +4,15 @@ export interface VersionJumpInfo {
 }
 
 export type UpdateCheckSource = 'auto' | 'manual';
-export type UpdateActionState = 'hidden' | 'available' | 'downloading' | 'installing' | 'ready';
+export type UpdateActionState = 'hidden' | 'available' | 'downloading' | 'authorizing' | 'installing' | 'ready';
 
 export type UpdateRuntimeInfo = {
   platform: string;
   linux_install_kind: string;
   linux_managed_install_supported: boolean;
   updater_target?: string | null;
+  macos_translocated?: boolean;
+  windows_portable?: boolean;
 };
 
 export type LinuxUpdateProgressPhase =
@@ -25,6 +27,7 @@ export type LinuxUpdateProgressPayload = {
   version: string;
   phase: LinuxUpdateProgressPhase;
   progress?: number | null;
+  package_path?: string;
 };
 
 export type UpdateAction = {
@@ -32,4 +35,5 @@ export type UpdateAction = {
   version: string | null;
   progress: number;
   requiresInstall: boolean;
+  debPackagePath?: string;
 };

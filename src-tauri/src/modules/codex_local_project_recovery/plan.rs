@@ -147,6 +147,17 @@ fn cloud_root(path: &str) -> bool {
 fn projectless(state: &Value) -> HashSet<String> {
     let mut result = ids(&state["projectless-thread-ids"]);
     result.extend(object(&state["thread-projectless-output-directories"]).into_keys());
+    if let Some(map) = state.as_object() {
+        for (key, value) in map {
+            if key.starts_with("electron-owner-value:projectless-thread-ids:") {
+                result.extend(ids(value));
+            } else if key
+                .starts_with("electron-owner-value:thread-projectless-output-directories:")
+            {
+                result.extend(object(value).into_keys());
+            }
+        }
+    }
     result
 }
 
@@ -234,6 +245,7 @@ fn catalog_paths(home: &Path, quick: bool) -> Vec<PathBuf> {
 fn catalog_memberships(
     home: &Path,
     quick: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<HashMap<String, HashSet<String>>, String> {
     let mut memberships: HashMap<String, HashSet<String>> = HashMap::new();
     for path in catalog_paths(home, quick) {
@@ -241,6 +253,7 @@ fn catalog_memberships(
             continue;
         }
         let db = open(&path, false)?;
+        super::limit_launch_read(&db, deadline)?;
         let columns = super::table_columns(&db, "local_thread_catalog")?;
         if !["thread_id", "host_id", "project_id"]
             .iter()
@@ -260,11 +273,6 @@ fn catalog_memberships(
         }
     }
     Ok(memberships)
-}
-
-#[cfg(test)]
-pub(super) fn scan(home: &Path, selected: Option<&HashSet<String>>) -> Result<Plan, String> {
-    scan_with_roots(home, selected, &|p| Path::new(p).is_dir())
 }
 
 fn project_database(home: &Path) -> Result<Option<PathBuf>, String> {
@@ -298,30 +306,46 @@ pub(super) fn scan_for_repair(
     home: &Path,
     selected: Option<&HashSet<String>>,
     quick: bool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Option<Plan>, String> {
+    super::check_launch_maintenance_budget(deadline)?;
     if project_database(home)?.is_none() {
         return Ok(None);
     }
-    scan_impl(home, selected, quick, &|p| quick || Path::new(p).is_dir()).map(Some)
-}
-
-#[cfg(test)]
-fn scan_with_roots(
-    home: &Path,
-    selected: Option<&HashSet<String>>,
-    exists: &dyn Fn(&str) -> bool,
-) -> Result<Plan, String> {
-    scan_impl(home, selected, false, exists)
+    scan_impl(home, selected, quick, deadline, &|p| quick || Path::new(p).is_dir()).map(Some)
 }
 
 fn scan_impl(
     home: &Path,
     selected: Option<&HashSet<String>>,
     quick: bool,
+    deadline: Option<std::time::Instant>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Result<Plan, String> {
     let before_bytes = read_bytes(&home.join(STATE))?;
-    let before = decode(before_bytes.as_deref())?;
+    let mut before = decode(before_bytes.as_deref())?;
+    if let Some(mut sqlite_state) =
+        crate::modules::ssh_server_desktop_state::load_optional_sqlite_state(home)?
+    {
+        if sqlite_state.get("local-projects").is_some()
+            || crate::modules::ssh_server_identity::has_scoped_owner_state(&sqlite_state)
+        {
+            let owner = crate::modules::ssh_server_identity::renderer_owner(&sqlite_state)
+                .unwrap_or(crate::modules::ssh_server_identity::SIGNED_OUT_OWNER)
+                .to_owned();
+            crate::modules::ssh_server_identity::inherit_scoped_owner_local_state(
+                &mut sqlite_state,
+                &owner,
+            );
+            if let (Some(before_map), Some(sqlite_map)) =
+                (before.as_object_mut(), sqlite_state.as_object())
+            {
+                for (key, value) in sqlite_map {
+                    before_map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
     for key in ["local-projects", MAP, ASSIGN, HOSTS, MIGRATION] {
         if before.get(key).is_some_and(|value| !value.is_object()) {
             return Err("CODEX_PROJECT_SCHEMA_UNSUPPORTED".into());
@@ -339,10 +363,11 @@ fn scan_impl(
     let old_host = host_key(&old, home);
     let primary = project_database(home)?.ok_or("CODEX_PROJECT_SCHEMA_UNSUPPORTED")?;
     let db = open(&home.join(&primary), false)?;
+    super::limit_launch_read(&db, deadline)?;
     db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
     let db_projects = read_projects(&db)?;
     let db_threads = read_threads(&db, None)?;
-    let catalog_memberships = catalog_memberships(home, quick)?;
+    let catalog_memberships = catalog_memberships(home, quick, deadline)?;
     let project_fingerprint = fingerprint(&db_projects);
     let mut after = before.clone();
     let mut recovered = object(&before["local-projects"]);
@@ -361,11 +386,19 @@ fn scan_impl(
     let mut allowed: BTreeMap<String, String> = BTreeMap::new();
     let mut counts = Counts::default();
     for project in &db_projects {
+        super::check_launch_maintenance_budget(deadline)?;
         let roots: HashSet<_> = project.roots.iter().map(|p| path_key(p)).collect();
         let explicit: Vec<_> = mapping
             .iter()
             .filter(|(id, v)| v.as_str() == Some(&project.id) && saved.contains_key(*id))
             .map(|(id, _)| id.clone())
+            .chain(
+                (!mapping.contains_key(&project.id)
+                    && saved
+                        .get(&project.id)
+                        .is_some_and(|p| !roots.is_empty() && root_set(&p["rootPaths"]) == roots))
+                .then(|| project.id.clone()),
+            )
             .collect();
         let by_roots: Vec<_> = saved
             .iter()
@@ -388,6 +421,13 @@ fn scan_impl(
                         .is_some_and(|p| !cloud(p) && root_set(&p["rootPaths"]) == roots)
             })
             .map(|(id, _)| id.clone())
+            .chain(
+                (!old_mapping.contains_key(&project.id)
+                    && old_projects
+                        .get(&project.id)
+                        .is_some_and(|p| !cloud(p) && root_set(&p["rootPaths"]) == roots))
+                .then(|| project.id.clone()),
+            )
             .collect();
         let legacy = current
             .or_else(|| {
@@ -483,6 +523,7 @@ fn scan_impl(
     let mut rows = Vec::new();
     let mut migrated = Vec::new();
     for thread in db_threads {
+        super::check_launch_maintenance_budget(deadline)?;
         if !thread.root
             || selected.is_some_and(|ids| !ids.contains(&thread.id))
             || current_projectless.contains(&thread.id)
@@ -501,10 +542,26 @@ fn scan_impl(
             if assignment["projectKind"] != "local" {
                 continue;
             }
-            assignment["projectId"]
+            let assigned_pid = assignment["projectId"]
                 .as_str()
                 .filter(|id| allowed.contains_key(*id))
-                .map(str::to_string)
+                .map(str::to_string);
+            if let Some(server) = &thread.project {
+                if assigned_pid
+                    .as_ref()
+                    .is_some_and(|id| allowed.get(id) == Some(server))
+                {
+                    assigned_pid
+                } else {
+                    allowed
+                        .iter()
+                        .find(|(_, s)| *s == server)
+                        .map(|(id, _)| id.clone())
+                        .or(assigned_pid)
+                }
+            } else {
+                assigned_pid
+            }
         } else if let Some(server) = &thread.project {
             allowed
                 .iter()
@@ -617,6 +674,7 @@ fn scan_impl(
             .cloned()
             .unwrap_or_default();
         for id in migrated {
+            super::check_launch_maintenance_budget(deadline)?;
             if !pending.contains(&id) {
                 pending.push(id);
             }
@@ -635,6 +693,7 @@ fn scan_impl(
             continue;
         }
         let db = open(&path, false)?;
+        super::limit_launch_read(&db, deadline)?;
         let cols = super::table_columns(&db, "local_thread_catalog")?;
         if !["thread_id", "host_id", "project_id", "cwd"]
             .iter()

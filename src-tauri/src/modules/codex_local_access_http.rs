@@ -556,11 +556,6 @@ fn resolve_upstream_target(target: &str) -> Result<String, String> {
 
 fn account_upstream_base_url(account: &CodexAccount) -> String {
     if !account.is_api_key_auth() {
-        // Test-only loopback target for the real account-scoped background path.
-        #[cfg(test)]
-        if let Ok(base) = std::env::var("CODEX_BACKGROUND_TEST_SERVER") {
-            return base;
-        }
         return UPSTREAM_CODEX_BASE_URL.to_string();
     }
 
@@ -2209,11 +2204,6 @@ fn build_account_scoped_upstream_body<'a>(
         .map_err(|e| format!("序列化账号级 responses 请求体失败: {}", e))
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static TEST_DIRECT_CODEX_ORIGIN: std::net::SocketAddr;
-}
-
 async fn send_upstream_request(
     method: &str,
     target: &str,
@@ -2227,13 +2217,9 @@ async fn send_upstream_request(
     request_kind: CodexLocalAccessRequestKind,
 ) -> Result<reqwest::Response, String> {
     let url = build_upstream_url(account, target)?;
-    #[cfg(test)]
-    let url = TEST_DIRECT_CODEX_ORIGIN
-        .try_with(|origin| format!("http://{origin}{target}"))
-        .unwrap_or(url);
     let upstream_token = account_upstream_token(account)?;
     let authorization = format!("Bearer {}", upstream_token);
-    send_upstream_request_with_authorization_url(
+    Box::pin(send_upstream_request_with_authorization_url(
         method,
         &url,
         target,
@@ -2246,7 +2232,7 @@ async fn send_upstream_request(
         timeouts,
         image_generation_mode,
         request_kind,
-    )
+    ))
     .await
 }
 
@@ -2273,7 +2259,7 @@ async fn send_upstream_request_with_authorization_url(
         image_generation_mode,
         request_kind,
     )?;
-    let (client, upstream_body, headers) = prepare_direct_account_transport(
+    let (client, upstream_body, headers) = Box::pin(prepare_direct_account_transport(
         account,
         url,
         headers,
@@ -2281,7 +2267,7 @@ async fn send_upstream_request_with_authorization_url(
         authorization,
         upstream_proxy_url,
         connect_timeout,
-    )
+    ))
     .await?;
     let max_send_retries = timeouts.upstream_send_retry_attempts as usize;
     for retry_attempt in 0..=max_send_retries {
@@ -2342,7 +2328,7 @@ async fn send_upstream_request_with_authorization_url(
             request = request.body(upstream_body.clone());
         }
 
-        match request.send().await {
+        match Box::pin(request.send()).await {
             Ok(response) => return Ok(response),
             Err(error) => {
                 let should_retry =

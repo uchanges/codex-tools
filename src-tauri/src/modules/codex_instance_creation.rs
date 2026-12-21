@@ -196,11 +196,9 @@ fn create_instance_with_profile_copy(
             }
         }
 
-        if !source_dir.exists() {
-            return Err("未找到复制来源目录，请先确保来源实例已初始化".to_string());
-        }
-
         if copy_cli_config {
+            // A first CLI launch can precede creation of the default home.
+            // Only config.toml is optional. Other read errors still matter.
             let config = match fs::read_to_string(source_dir.join("config.toml")) {
                 Ok(content) => Some(content),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -215,6 +213,9 @@ fn create_instance_with_profile_copy(
                 )?;
             }
         } else {
+            if !source_dir.exists() {
+                return Err("未找到复制来源目录，请先确保来源实例已初始化".to_string());
+            }
             copy_profile(&source_dir, &user_dir_path)?;
         }
     }
@@ -236,11 +237,7 @@ fn create_instance_with_profile_copy(
         user_data_dir,
         working_dir: params.working_dir,
         extra_args: params.extra_args.trim().to_string(),
-        bind_account_id: if create_empty {
-            None
-        } else {
-            params.bind_account_id
-        },
+        bind_account_id: params.bind_account_id,
         model_routing: if create_empty {
             None
         } else {

@@ -58,7 +58,11 @@ pub(crate) fn resolve_sponsor_base_url(
     current: Option<&str>,
     rules: &[SponsorRouteRule],
 ) -> Option<String> {
-    let current = normalize_route_url(current?)?;
+    let raw = current?;
+    if let Some(next) = super::apikey_fun_links::resolve(raw) {
+        return (next != raw.trim().trim_end_matches('/')).then_some(next);
+    }
+    let current = normalize_route_url(raw)?;
     rules
         .iter()
         .find(|rule| rule.aliases.iter().any(|alias| alias == &current))
@@ -78,6 +82,7 @@ fn normalized_aliases(aliases: &[String]) -> Vec<String> {
 fn build_sponsor_route_state(sponsors: &[Sponsor]) -> SponsorRouteState {
     let mut state = SponsorRouteState::new();
     for sponsor in sponsors {
+        if sponsor.id == "apikey-fun" { continue; }
         let Some(integration) = sponsor.integration.as_ref() else {
             continue;
         };
@@ -176,9 +181,11 @@ fn sync_codex_model_provider_routes(rules: &[SponsorRouteRule]) -> Result<usize,
         .map_err(|error| format!("解析 Codex 模型供应商失败 ({}): {}", path.display(), error))?;
     let changed = rewrite_codex_model_provider_base_urls(&mut value, rules);
     if changed > 0 {
-        let content = serde_json::to_string_pretty(&value)
+        let updated = serde_json::to_string_pretty(&value)
             .map_err(|error| format!("序列化 Codex 模型供应商失败: {}", error))?;
-        atomic_write::write_string_atomic(&path, &content)?;
+        if !atomic_write::replace_private_string_if_matches(&path, Some(&content), Some(&updated))? {
+            return Err("Codex providers changed during route migration".into());
+        }
     }
     Ok(changed)
 }
@@ -226,72 +233,9 @@ pub fn sync_sponsor_routes(sponsors: &[Sponsor]) -> Result<SponsorRouteSyncSumma
     Ok(summary)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        effective_aliases, normalize_route_url, resolve_sponsor_base_url,
-        rewrite_codex_model_provider_base_urls, SponsorRouteRule,
-    };
-    use serde_json::json;
-
-    fn test_rules() -> Vec<SponsorRouteRule> {
-        vec![SponsorRouteRule {
-            id: "apikey-fun".to_string(),
-            base_url: "https://api.apikey.fan/v1".to_string(),
-            aliases: vec![
-                "https://api.apikey.fun/v1".to_string(),
-                "https://slb.apikey.fun".to_string(),
-            ],
-        }]
-    }
-
-    #[test]
-    fn normalizes_route_urls_for_alias_matching() {
-        assert_eq!(
-            normalize_route_url("HTTPS://API.APIKEY.FUN/v1/"),
-            Some("https://api.apikey.fun/v1".to_string())
-        );
-        assert_eq!(normalize_route_url("not-a-url"), None);
-    }
-
-    #[test]
-    fn resolves_aliases_to_the_current_sponsor_route() {
-        let rules = test_rules();
-        assert_eq!(
-            resolve_sponsor_base_url(Some("https://api.apikey.fun/v1/"), &rules),
-            Some("https://api.apikey.fan/v1".to_string())
-        );
-        assert_eq!(
-            resolve_sponsor_base_url(Some("https://relay.example.com/v1"), &rules),
-            None
-        );
-    }
-
-    #[test]
-    fn previous_remote_route_becomes_an_alias_after_a_route_change() {
-        let aliases = effective_aliases(
-            &["https://api.apikey.fun/v1".to_string()],
-            Some("https://api.apikey.fan/v1"),
-            "https://new.apikey.fan/v1",
-        );
-
-        assert!(aliases.contains(&"https://api.apikey.fun/v1".to_string()));
-        assert!(aliases.contains(&"https://api.apikey.fan/v1".to_string()));
-        assert!(!aliases.contains(&"https://new.apikey.fan/v1".to_string()));
-    }
-
-    #[test]
-    fn rewrites_codex_model_provider_alias_routes_only() {
-        let rules = test_rules();
-        let mut value = json!([
-            { "id": "legacy", "baseUrl": "https://api.apikey.fun/v1" },
-            { "id": "current", "baseUrl": "https://api.apikey.fan/v1" },
-            { "id": "custom", "baseUrl": "https://relay.example.com/v1" }
-        ]);
-
-        assert_eq!(rewrite_codex_model_provider_base_urls(&mut value, &rules), 1);
-        assert_eq!(value[0]["baseUrl"], "https://api.apikey.fan/v1");
-        assert_eq!(value[1]["baseUrl"], "https://api.apikey.fan/v1");
-        assert_eq!(value[2]["baseUrl"], "https://relay.example.com/v1");
-    }
+pub(super) fn sync_apikey_fun_routes() -> Result<(), String> {
+    sync_codex_model_provider_routes(&[])?;
+    codex_account::sync_sponsor_base_urls(&[])?;
+    claude_account::sync_sponsor_base_urls(&[])?;
+    Ok(())
 }

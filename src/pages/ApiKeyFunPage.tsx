@@ -22,7 +22,7 @@ import {
   type ModelProviderUsageSummary,
 } from '../services/modelProviderUsageService';
 import {
-  APIKEY_FUN_GLOBAL_ENDPOINT,
+  APIKEY_FUN_GLOBAL_ENDPOINT, APIKEY_FUN_DIRECT_ENDPOINT, relayRoute,
   APIKEY_FUN_SOURCE_TAG,
   buildApiKeyFunProviderBaseUrl,
 } from '../utils/apikeyFunLinks';
@@ -31,11 +31,12 @@ import {
   getApiKeyFunPrefillPage,
   type ApiKeyFunPrefillTarget,
 } from '../utils/apiKeyFunPrefill';
-import { resolveApiKeyFunGrokModel } from '../utils/apikeyFunClientConfigs';
+import { isApiKeyFunGeminiModel, resolveApiKeyFunGrokModel } from '../utils/apikeyFunClientConfigs';
 import { ApiKeyFunKeyConfigModal } from '../components/apiKeyFun/ApiKeyFunKeyConfigModal';
 import { ApiKeyFunPromotionHeader } from '../components/apiKeyFun/ApiKeyFunPromotionHeader';
 import { ModalErrorMessage, useModalErrorState } from '../components/ModalErrorMessage';
-import { useSponsorStore } from '../stores/useSponsorStore';
+import { useRemoteConfigStore } from '../stores/useRemoteConfigStore';
+import { RelayRouteSelect } from '../components/apiKeyFun/RelayRouteSelect';
 import {
   exportLegacyApiKeyFunVault,
   initializeApiKeyFunVault,
@@ -119,7 +120,8 @@ function isClaudeModelId(value: string): boolean {
 
 export function ApiKeyFunPage() {
   const { t } = useTranslation();
-  const sponsorModule = useSponsorStore((state) => state.state.sponsorModule);
+  useRemoteConfigStore(state => state.state.relayRoutes?.revision);
+  const [mainland, setMainland] = useState(false);
   const [apiKey, setApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
   const [usage, setUsage] = useState<ModelProviderUsageSummary | null>(null);
@@ -152,26 +154,15 @@ export function ApiKeyFunPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [configKey, setConfigKey] = useState<ManagedApiKey | null>(null);
   const [configModels, setConfigModels] = useState<string[]>([]);
+  const configRequest = useRef(0);
   const [configModelsLoading, setConfigModelsLoading] = useState(false);
   const [pendingDeleteKey, setPendingDeleteKey] = useState<ManagedApiKey | null>(null);
   const [deletingKey, setDeletingKey] = useState(false);
   const deletingKeyRef = useRef(false);
   const deleteError = useModalErrorState();
 
-  const sponsorIntegration = useMemo(
-    () => sponsorModule?.sponsors.find((item) => item.id === 'apikey-fun')?.integration ?? null,
-    [sponsorModule],
-  );
-  const providerBaseUrl = useMemo(() => {
-    const remoteBaseUrl = sponsorIntegration?.enabled
-      ? sponsorIntegration.baseUrl?.trim()
-      : '';
-    return remoteBaseUrl || buildApiKeyFunProviderBaseUrl(APIKEY_FUN_GLOBAL_ENDPOINT);
-  }, [sponsorIntegration]);
-  const claudeBaseUrl = useMemo(
-    () => providerBaseUrl.replace(/\/+$/, '').replace(/\/v1$/i, ''),
-    [providerBaseUrl],
-  );
+  const claudeBaseUrl = mainland ? APIKEY_FUN_DIRECT_ENDPOINT : APIKEY_FUN_GLOBAL_ENDPOINT;
+  const providerBaseUrl = buildApiKeyFunProviderBaseUrl(claudeBaseUrl);
   const maskedApiKey = useMemo(() => maskKey(apiKey), [apiKey]);
   const currentKey = apiKey.trim();
   const currentSavedKey = useMemo(
@@ -189,7 +180,9 @@ export function ApiKeyFunPage() {
   const canAddCurrentKeyToCodex = modelCatalogText.includes('gpt');
   const canAddCurrentKeyToClaude = apiKeyFunModelCatalog.some(isClaudeModelId);
   const canAddCurrentKeyToGrok = Boolean(resolveApiKeyFunGrokModel(apiKeyFunModelCatalog));
-  const canShowTargetActions = canAddCurrentKeyToCodex || canAddCurrentKeyToClaude || canAddCurrentKeyToGrok;
+  const geminiModels = apiKeyFunModelCatalog.filter(isApiKeyFunGeminiModel);
+  const canAddCurrentKeyToGemini = geminiModels.length > 0;
+  const canShowTargetActions = canAddCurrentKeyToCodex || canAddCurrentKeyToClaude || canAddCurrentKeyToGrok || canAddCurrentKeyToGemini;
   const canPrefillCurrentKey =
     Boolean(currentSavedKey) && !queryingModels && apiKeyFunModelCatalog.length > 0;
 
@@ -307,6 +300,7 @@ export function ApiKeyFunPage() {
     }
 
     let cancelled = false;
+    setUsage(null);
     setUsageError(null);
     setModelsError(null);
     setApiKeyModels([]);
@@ -483,9 +477,14 @@ export function ApiKeyFunPage() {
     });
   }, [apiKeyFunModelCatalog, claudeBaseUrl, providerBaseUrl, setManagedKeyAction, t]);
 
-  /** 「使用密钥」：按这把 Key 真实返回的模型渲染配置弹窗（只读 + 复制）。 */
-  const handleOpenKeyConfig = useCallback(async (item: ManagedApiKey) => {
+  const handleOpenKeyConfig = useCallback(async (item: ManagedApiKey, knownModels?: string[]) => {
+    const request = ++configRequest.current;
     setConfigKey(item);
+    if (knownModels) {
+      setConfigModels(knownModels);
+      setConfigModelsLoading(false);
+      return;
+    }
     setConfigModels([]);
     setConfigModelsLoading(true);
     try {
@@ -493,11 +492,12 @@ export function ApiKeyFunPage() {
         baseUrl: providerBaseUrl,
         apiKey: item.key,
       });
+      if (request !== configRequest.current) return;
       setConfigModels([...new Set(models.map((model) => model.id.trim()).filter(Boolean))]);
     } catch {
-      setConfigModels([]);
+      if (request === configRequest.current) setConfigModels([]);
     } finally {
-      setConfigModelsLoading(false);
+      if (request === configRequest.current) setConfigModelsLoading(false);
     }
   }, [providerBaseUrl]);
 
@@ -594,6 +594,7 @@ export function ApiKeyFunPage() {
               <div>
                 <h2>{t('apiKeyFun.queryTitle', '密钥额度查询')}</h2>
               </div>
+              <RelayRouteSelect value={claudeBaseUrl} root onChange={url => setMainland(relayRoute(url) === 'mainland')} />
               <div className="apikey-fun-key-preview">
                 <KeyRound size={14} />
                 <span>{maskedApiKey || t('apiKeyFun.keyNotSet', '未输入秘钥')}</span>
@@ -680,6 +681,18 @@ export function ApiKeyFunPage() {
                       }}
                     >
                       <span>{t('apiKeyFun.keyManager.addToGrok', 'Add to Grok')}</span>
+                    </button>
+                  )}
+                  {canAddCurrentKeyToGemini && (
+                    <button
+                      type="button"
+                      className="btn apikey-fun-target-btn"
+                      disabled={!canPrefillCurrentKey}
+                      onClick={() => {
+                        if (currentSavedKey) void handleOpenKeyConfig(currentSavedKey, geminiModels);
+                      }}
+                    >
+                      <span>{t('apiKeyFun.keyManager.addToGeminiCli', '添加到 Gemini CLI')}</span>
                     </button>
                   )}
                   {canAddCurrentKeyToCodex && (
@@ -966,6 +979,7 @@ export function ApiKeyFunPage() {
       </div>
       {configKey && (
         <ApiKeyFunKeyConfigModal
+          endpoint={claudeBaseUrl}
           keyName={configKey.name}
           apiKey={configKey.key}
           models={configModels}

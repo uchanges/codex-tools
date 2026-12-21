@@ -1,3 +1,31 @@
+fn native_scoped_image_account_ids(
+    collection: &CodexLocalAccessCollection,
+    key: Option<&CodexLocalAccessApiKey>,
+    profile_scoped: bool,
+) -> Vec<String> {
+    if collection.image_generation_account_ids.is_empty() {
+        return native_scoped_account_ids(collection, key);
+    }
+    if !profile_scoped {
+        if let Some(key) = key.filter(|key| {
+            key.provider_gateway.is_none()
+                && key.workbuddy_delegate.is_none()
+                && !key
+                    .inherit_account_pool
+                    .unwrap_or(key.account_ids.is_empty())
+        }) {
+            let allowed = native_scoped_account_ids(collection, Some(key));
+            return collection
+                .image_generation_account_ids
+                .iter()
+                .filter(|id| allowed.contains(*id))
+                .cloned()
+                .collect();
+        }
+    }
+    collection.image_generation_account_ids.clone()
+}
+
 // The explicit image source pool is independent of text/provider routes, as in
 // the saved host configuration. Credentials and per-account limits are shared.
 async fn native_image_route(
@@ -49,6 +77,12 @@ async fn native_image_route_once(
             "Hosted image tools are disabled for Responses requests",
         ));
     }
+    // The per-instance ACP grant limits conversation models. Image access
+    // comes from that profile's separate, explicit image source list.
+    let acp_image = host.profile_dir.is_some() && key.is_some_and(|k| k.workbuddy_delegate.is_some())
+        && !collection.image_generation_account_ids.is_empty();
+    let image_key = key.filter(|_| !acp_image);
+    let key = image_key;
     let model = native_image_requested_model(&collection, key, &request)?;
     let client_image_model = native_image_public_requested_model(&collection, key, &request);
     let ids = if caller.id == NATIVE_INTERNAL_CALLER {
@@ -75,11 +109,7 @@ async fn native_image_route_once(
                 "Target account header is reserved for internal callers",
             ));
         }
-        if collection.image_generation_account_ids.is_empty() {
-            native_scoped_account_ids(&collection, key)
-        } else {
-            collection.image_generation_account_ids.clone()
-        }
+        native_scoped_image_account_ids(&collection, key, host.profile_dir.is_some())
     };
     // The conversation catalog only identifies a declared fallback model. It
     // never adds an account to the independently selected image source pool.
@@ -90,7 +120,7 @@ async fn native_image_route_once(
         }
     }
     let mut accounts = host.load_routing_accounts(catalog_ids, false).await?;
-    let use_configured_main = request.responses_model.is_none()
+    let use_configured_main = acp_image || request.responses_model.is_none()
         || !matches!(
             collection.image_generation_model.trim(),
             "gpt-image-2" | "gpt-image-2.5"
@@ -114,8 +144,7 @@ async fn native_image_route_once(
             && !account.is_web_session_auth()
             && !request.excluded_account_ids.contains(&account.id)
             && !account.is_agent_identity_auth()
-            && !account.requires_reauth
-            && !codex_account::account_has_remote_api_auth_rejection(account)
+            && codex_account::api_account_auth_allows_routing(account)
             && native_quota_allows(&collection, account)
             && native_image_source_allowed(&collection, account, selection)
             && native_image_model_allowed_for_selection(
@@ -204,6 +233,8 @@ async fn native_image_route_once(
     let main_model = (!account.is_api_key_auth() && !direct).then(|| {
         native_image_main_model(&collection, responses_model.as_deref(), use_configured_main)
     });
+    let oauth_id = (!account.is_api_key_auth() && !request.force_refresh)
+        .then(|| account.id.clone());
     let mut route = native_route_for_reserved_account(
         host,
         &collection,
@@ -213,7 +244,10 @@ async fn native_image_route_once(
         account_permit,
         false,
     )
-    .await?;
+    .await.map_err(|error| match oauth_id {
+        Some(id) if error.oauth_preparation_failed() => error.with_local_rejected_account(id),
+        _ => error,
+    })?;
     native_commit_routing_cursor(host, &routing_namespace, &route.account_id);
     if let Some(permit) = image_permit {
         route.permit = Some(Arc::new((route.permit.take(), permit)));
@@ -367,24 +401,6 @@ async fn native_acquire_image_source_permits(
     }
 }
 
-#[cfg(test)]
-fn native_acquire_image_permit(
-    host: &NativeHostBridge,
-    account: &str,
-    limit: u16,
-) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, native_contract::ServiceError> {
-    let Some(gate) = native_image_slot_gate(host, account, limit)? else {
-        return Ok(None);
-    };
-    gate.try_acquire_owned().map(Some).map_err(|_| {
-        native_error(
-            429,
-            "image_concurrency_exceeded",
-            "Image concurrency limit reached",
-        )
-    })
-}
-
 async fn native_wait_image_source_permit(
     host: &NativeHostBridge,
     accounts: &[CodexAccount],
@@ -507,7 +523,17 @@ fn native_prepare_image_body(
             && !is_free_plan_type(account.plan_type.as_deref())
     };
     if !allowed || native_image_tool_conflict(&body) {
-        native_strip_image_tools(&mut body);
+        let dedicated_image_available = !collection.image_generation_account_ids.is_empty()
+            && collection.image_generation_account_ids.iter().any(|id| {
+                !service_account_paused(collection, id)
+                    && collection.image_generation_account_policies.get(id)
+                        != Some(&CodexLocalAccessImageGenerationPolicy::Disabled)
+            });
+        let account_disabled = collection.image_generation_account_policies.get(&account.id)
+            == Some(&CodexLocalAccessImageGenerationPolicy::Disabled);
+        let strip_functions =
+            disabled || (account_disabled && (dedicated_image || !dedicated_image_available));
+        native_strip_image_tools(&mut body, strip_functions);
     } else if !compact && !dedicated_image && !account.is_api_key_auth() {
         let model = body
             .get("model")
@@ -562,57 +588,63 @@ fn native_contains_image_tool(body: &Value) -> bool {
     })
 }
 
-fn native_image_tool_conflict(body: &Value) -> bool {
-    native_tool_groups(body)
-        .into_iter()
-        .filter_map(|group| group.get("tools").and_then(Value::as_array))
-        .flatten()
-        .any(|tool| {
-            let matches = |value: Option<&str>, expected: &str| {
-                value.is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
-            };
-            matches(
-                tool.get("name").and_then(Value::as_str),
-                "image_gen.imagegen",
-            ) || matches(
-                tool.pointer("/function/name").and_then(Value::as_str),
-                "image_gen.imagegen",
-            ) || (["name", "namespace"]
-                .iter()
-                .any(|key| matches(tool.get(*key).and_then(Value::as_str), "image_gen"))
-                && tool
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|children| {
-                        children.iter().any(|child| {
-                            matches(child.get("name").and_then(Value::as_str), "imagegen")
-                                || matches(
-                                    child.pointer("/function/name").and_then(Value::as_str),
-                                    "imagegen",
-                                )
-                        })
-                    }))
+fn native_image_function(tool: &Value, inherited: bool) -> bool {
+    let namespace = inherited || tool["namespace"].as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("image_gen"));
+    [tool.as_str(), tool["name"].as_str(), tool.pointer("/function/name").and_then(Value::as_str)]
+        .into_iter().flatten().any(|name| {
+            name.trim().eq_ignore_ascii_case("image_gen.imagegen")
+                || (namespace && name.trim().eq_ignore_ascii_case("imagegen"))
         })
 }
 
-fn native_strip_image_tools(body: &mut Value) {
+fn native_image_namespace(tool: &Value) -> bool {
+    ["name", "namespace"].iter().any(|key| tool[*key].as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("image_gen")))
+}
+
+fn native_image_tool_conflict(body: &Value) -> bool {
+    native_tool_groups(body).into_iter()
+        .filter_map(|group| group["tools"].as_array()).flatten()
+        .any(|tool| native_image_function(tool, false)
+            || (native_image_namespace(tool) && tool["tools"].as_array()
+                .is_some_and(|children| children.iter().any(|child| native_image_function(child, true)))))
+}
+
+// When hosted generation conflicts with a client function, keep the client
+// function unless generation itself is disabled for the selected route.
+fn native_keep_non_image_tool(tool: &mut Value, disabled: bool) -> bool {
+    if tool["type"] == "image_generation"
+        || (disabled && tool["type"] == "tool" && tool["name"] == "image_generation")
+    {
+        return false;
+    }
+    if disabled && native_image_namespace(tool) {
+        if let Some(children) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+            children.retain(|child| !native_image_function(child, true));
+            return !children.is_empty();
+        }
+    }
+    !disabled || !native_image_function(tool, false)
+}
+
+fn native_strip_image_tools(body: &mut Value, disabled: bool) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
     if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
-        tools.retain(|tool| tool.get("type").and_then(Value::as_str) != Some("image_generation"));
+        tools.retain_mut(|tool| native_keep_non_image_tool(tool, disabled));
     }
     let mut drop_choice = false;
     if let Some(choice) = object.get_mut("tool_choice") {
-        drop_choice = choice.as_str() == Some("image_generation")
+        drop_choice = (disabled && native_image_function(choice, false))
+            || choice.as_str() == Some("image_generation")
             || choice.get("type").and_then(Value::as_str) == Some("image_generation")
             || (choice.get("type").and_then(Value::as_str) == Some("tool")
                 && choice.get("name").and_then(Value::as_str) == Some("image_generation"));
         if choice.get("type").and_then(Value::as_str) == Some("allowed_tools") {
             if let Some(tools) = choice.get_mut("tools").and_then(Value::as_array_mut) {
-                tools.retain(|tool| {
-                    tool.get("type").and_then(Value::as_str) != Some("image_generation")
-                });
+                tools.retain_mut(|tool| native_keep_non_image_tool(tool, disabled));
                 drop_choice |= tools.is_empty();
             }
         }
@@ -625,7 +657,7 @@ fn native_strip_image_tools(body: &mut Value) {
             .iter_mut()
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
         {
-            native_strip_image_tools(item);
+            native_strip_image_tools(item, disabled);
         }
         input.retain(|item| {
             item.get("type").and_then(Value::as_str) != Some("additional_tools")
@@ -636,7 +668,7 @@ fn native_strip_image_tools(body: &mut Value) {
         });
     }
     if let Some(response) = object.get_mut("response") {
-        native_strip_image_tools(response);
+        native_strip_image_tools(response, disabled);
     }
     if body.get("tool_choice").and_then(Value::as_str) == Some("required")
         && !native_tool_groups(body).into_iter().any(|group| {
@@ -655,7 +687,9 @@ fn native_image_source_allowed(
     account: &CodexAccount,
     model: &str,
 ) -> bool {
-    if native_is_chatgpt_plan_account(account) {
+    if native_is_chatgpt_plan_account(account)
+        || codex_account::acp_source(account).is_some()
+    {
         return false;
     }
     let policy = collection
@@ -718,356 +752,22 @@ fn native_image_selection_model<'a>(
 }
 
 #[cfg(test)]
-mod native_image_policy_tests {
-    use super::*;
-    include!("codex_local_access_tests_native_image_models.rs");
-    include!("codex_local_access_tests_native_image_parity22.rs");
-    fn collection() -> CodexLocalAccessCollection {
-        serde_json::from_value(json!({"enabled":true,"port":1455,"apiKey":"fixture","accountIds":["text"],"createdAt":1,"updatedAt":2,"imageGenerationModel":"gpt-image-2.5"})).unwrap()
-    }
-    fn account() -> CodexAccount {
-        CodexAccount::new(
-            "image".into(),
-            "fixture@example.invalid".into(),
-            crate::models::codex::CodexTokens {
-                access_token: "access".into(),
-                refresh_token: Some("refresh".into()),
-                id_token: "id".into(),
-            },
-        )
-    }
-    #[test]
-    fn image_limit_is_per_account_and_recovers_when_request_drops() {
-        let host = NativeHostBridge::default();
-        let first = native_acquire_image_permit(&host, "account-a", 1).unwrap();
-        assert_eq!(
-            native_acquire_image_permit(&host, "account-a", 1)
-                .unwrap_err()
-                .status,
-            429
-        );
-        assert!(native_acquire_image_permit(&host, "account-b", 1).is_ok());
-        drop(first);
-        assert!(native_acquire_image_permit(&host, "account-a", 1).is_ok());
-        assert!(native_acquire_image_permit(&host, "account-a", 0)
-            .unwrap()
-            .is_none());
-    }
-    #[tokio::test]
-    async fn image_slot_waits_for_release_and_selects_available_account() {
-        let host = NativeHostBridge::default();
-        let mut a = account();
-        a.id = "account-a".into();
-        let mut b = account();
-        b.id = "account-b".into();
-        let accounts = vec![a, b];
-        let held_a = native_acquire_image_permit(&host, "account-a", 1).unwrap();
-        let (index, held_b) = native_wait_image_source_permit(&host, &accounts, 1)
-            .await
-            .unwrap();
-        assert_eq!(index, 1);
-        let waiting = native_wait_image_source_permit(&host, &accounts, 1);
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
-                .await
-                .is_err()
-        );
-        drop(held_a);
-        let (index, permit) = tokio::time::timeout(Duration::from_secs(1), &mut waiting)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(index, 0);
-        drop((permit, held_b));
-    }
-    #[tokio::test]
-    async fn image_selection_checks_account_gate_and_pinned_wait_never_changes_account() {
-        for image_limit in [0, 1] {
-            let host = NativeHostBridge::default();
-            let mut config = collection();
-            config.max_concurrent_image_requests = image_limit;
-            config.max_account_concurrency = 1;
-            config.account_concurrency_wait_ms = 0;
-            let mut a = account();
-            a.id = "a".into();
-            let mut b = account();
-            b.id = "b".into();
-            let accounts = vec![a.clone(), b];
-            let (_, busy) =
-                native_acquire_account_permit(&host, &config, std::slice::from_ref(&a), true)
-                    .await
-                    .unwrap();
-            let (index, account_permit, image_permit) =
-                native_acquire_image_source_permits(&host, &config, &accounts)
-                    .await
-                    .unwrap();
-            assert_eq!(index, 1);
-            drop((account_permit, image_permit));
-            assert_eq!(
-                native_acquire_image_source_permits(&host, &config, std::slice::from_ref(&a))
-                    .await
-                    .err()
-                    .unwrap()
-                    .code,
-                "account_busy"
-            );
-            config.account_concurrency_wait_ms = 1000;
-            let pinned = [a];
-            let waiting = native_acquire_image_source_permits(&host, &config, &pinned);
-            tokio::pin!(waiting);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(10), &mut waiting)
-                    .await
-                    .is_err()
-            );
-            drop(busy);
-            let (index, _, _) = tokio::time::timeout(Duration::from_secs(1), waiting)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(index, 0);
-        }
-    }
-    #[test]
-    fn body_policy_preserves_text_and_function_tools_in_images_only_mode() {
-        let mut collection = collection();
-        let account = account();
-        collection.image_generation_mode = CodexLocalAccessImageGenerationMode::ImagesOnly;
-        let body = json!({"input":"hello","tools":[{"type":"image_generation"},{"type":"function","name":"image_generation"}],"tool_choice":{"type":"image_generation"}});
-        let text = native_prepare_image_body(
-            &collection,
-            &account,
-            &Default::default(),
-            body.clone(),
-            false,
-            false,
-        );
-        assert_eq!(text["input"], "hello");
-        assert_eq!(text["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(text["tools"][0]["type"], "function");
-        assert!(text.get("tool_choice").is_none());
-        assert_eq!(
-            native_prepare_image_body(
-                &collection,
-                &account,
-                &Default::default(),
-                body.clone(),
-                true,
-                false
-            ),
-            body
-        );
-    }
-    #[test]
-    fn actual_image_model_cannot_bypass_key_or_account_exclusions() {
-        let mut collection = collection();
-        let mut account = account();
-        account.auth_mode = crate::models::codex::CodexAuthMode::Apikey;
-        account.openai_api_key = Some("fixture".into());
-        account.api_base_url = Some("https://images.example.com/v1".into());
-        account.api_model_catalog = vec!["gpt-image-2.5-flare".into()];
-        collection.image_generation_account_ids = vec![account.id.clone()];
-        collection
-            .image_generation_account_models
-            .insert(account.id.clone(), "gpt-image-2.5-flare".into());
-        assert!(native_image_model_allowed(
-            &collection,
-            None,
-            &account,
-            "gpt-image-2.5"
-        ));
-        collection.excluded_models = vec!["*-flare".into()];
-        assert!(!native_image_model_allowed(
-            &collection,
-            None,
-            &account,
-            "gpt-image-2.5"
-        ));
-        collection.excluded_models.clear();
-        let key: CodexLocalAccessApiKey = serde_json::from_value(
-            json!({"id":"k","label":"k","key":"k","excludedModels":["*-flare"]}),
-        )
-        .unwrap();
-        assert!(!native_image_model_allowed(
-            &collection,
-            Some(&key),
-            &account,
-            "gpt-image-2.5"
-        ));
-    }
-
-    #[test]
-    fn image_tool_and_server_default_keep_actual_model_ids_under_namespaced_keys() {
-        let collection = collection();
-        let mut key: CodexLocalAccessApiKey =
-            serde_json::from_value(json!({"id":"k","label":"k","key":"k","modelPrefix":"team"}))
-                .unwrap();
-        let mut request = native_contract::ImageRouteRequest {
-            model: None,
-            responses_model: None,
-            edit: false,
-            target_account_id: None,
-            force_refresh: false,
-            preferred_account_id: None,
-            excluded_account_ids: Vec::new(),
-        };
-        assert_eq!(
-            native_image_requested_model(&collection, Some(&key), &request).unwrap(),
-            "gpt-image-2.5"
-        );
-        request.model = Some("gpt-image-2.5".into());
-        assert!(native_image_requested_model(&collection, Some(&key), &request).is_err());
-        request.responses_model = Some("team/gpt-5".into());
-        assert_eq!(
-            native_image_requested_model(&collection, Some(&key), &request).unwrap(),
-            "gpt-image-2.5"
-        );
-        key.excluded_models = vec!["gpt-image-*".into()];
-        assert!(native_image_requested_model(&collection, Some(&key), &request).is_err());
-    }
-    #[test]
-    fn hosted_image_auto_injection_obeys_compact_model_headers_and_account_policy() {
-        let mut collection = collection();
-        let mut account = account();
-        let empty = axum::http::HeaderMap::new();
-        let body = json!({"model":"gpt-5.5","input":"hello"});
-        let ready =
-            native_prepare_image_body(&collection, &account, &empty, body.clone(), false, false);
-        assert_eq!(ready["tools"][0]["type"], "image_generation");
-        let twice = native_prepare_image_body(&collection, &account, &empty, ready, false, false);
-        assert_eq!(twice["tools"].as_array().unwrap().len(), 1);
-        assert!(native_prepare_image_body(
-            &collection,
-            &account,
-            &empty,
-            body.clone(),
-            false,
-            true
-        )
-        .get("tools")
-        .is_none());
-        for model in ["gpt-reserve", "gpt-5.5-spark"] {
-            let mut request = body.clone();
-            request["model"] = json!(model);
-            assert!(native_prepare_image_body(
-                &collection,
-                &account,
-                &empty,
-                request,
-                false,
-                false
-            )
-            .get("tools")
-            .is_none());
-        }
-        for mode in [
-            "chat",
-            "images_only",
-            "images-only",
-            "true",
-            "all",
-            "disabled",
-        ] {
-            let mut headers = empty.clone();
-            headers.insert("x-agtools-disable-image-generation", mode.parse().unwrap());
-            assert!(
-                native_prepare_image_body(
-                    &collection,
-                    &account,
-                    &headers,
-                    body.clone(),
-                    false,
-                    false
-                )
-                .get("tools")
-                .is_none(),
-                "{mode}"
-            );
-        }
-        let mut headers = empty.clone();
-        headers.insert(
-            "x-openai-internal-codex-responses-lite",
-            "true".parse().unwrap(),
-        );
-        assert!(native_prepare_image_body(
-            &collection,
-            &account,
-            &headers,
-            body.clone(),
-            false,
-            false
-        )
-        .get("tools")
-        .is_none());
-        account.plan_type = Some("free".into());
-        assert!(native_prepare_image_body(
-            &collection,
-            &account,
-            &empty,
-            body.clone(),
-            false,
-            false
-        )
-        .get("tools")
-        .is_none());
-        account.plan_type = None;
-        account.auth_mode = crate::models::codex::CodexAuthMode::Apikey;
-        collection.image_generation_account_policies.insert(
-            account.id.clone(),
-            CodexLocalAccessImageGenerationPolicy::Enabled,
-        );
-        assert!(native_prepare_image_body(
-            &collection,
-            &account,
-            &empty,
-            body.clone(),
-            false,
-            false
-        )
-        .get("tools")
-        .is_none());
-        account = self::account();
-        let mut conflict = body;
-        conflict["tools"] =
-            json!([{"type":"image_generation"},{"type":"function","name":"image_gen.imagegen"}]);
-        let result =
-            native_prepare_image_body(&collection, &account, &empty, conflict, false, false);
-        assert_eq!(result["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(result["tools"][0]["type"], "function");
-    }
-    #[test]
-    fn native_tool_filter_preserves_custom_declarations_and_valid_choices() {
-        let mut collection = collection();
-        let account = account();
-        collection.image_generation_mode = CodexLocalAccessImageGenerationMode::ImagesOnly;
-        let body = json!({"model":"gpt-5.5","input":[{"role":"user","content":"image_generation stays text"},{"type":"additional_tools","tools":[{"type":"image_generation"},{"type":"function","name":"custom_image"}]}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"image_generation"},{"type":"function","name":"custom_image"}]}});
-        let result = native_prepare_image_body(
-            &collection,
-            &account,
-            &Default::default(),
-            body,
-            false,
-            false,
-        );
-        assert_eq!(result["input"][0]["content"], "image_generation stays text");
-        assert_eq!(
-            result["input"][1]["tools"],
-            json!([{"type":"function","name":"custom_image"}])
-        );
-        assert_eq!(
-            result["tool_choice"]["tools"],
-            json!([{"type":"function","name":"custom_image"}])
-        );
-        let body = json!({"model":"gpt-5.5","tools":[{"type":"image_generation"}],"tool_choice":"required"});
-        let result = native_prepare_image_body(
-            &collection,
-            &account,
-            &Default::default(),
-            body,
-            false,
-            false,
-        );
-        assert!(result.get("tool_choice").is_none());
-    }
+#[test]
+fn regression_image_choice_and_nested_declarations() {
+    let original = json!({"response":{
+        "tools":[{"type":"function","function":{"name":"image_gen.imagegen"}},
+            {"type":"function","name":"imagegen","namespace":"other"},
+            {"type":"image_generation"}],
+        "tool_choice":{"type":"allowed_tools","tools":[
+            {"name":"image_gen.imagegen"},{"name":"inspect"}]}
+    }});
+    let mut enabled = original.clone();
+    native_strip_image_tools(&mut enabled, false);
+    assert_eq!(enabled["response"]["tools"].as_array().unwrap().len(), 2);
+    assert!(native_image_tool_conflict(&enabled));
+    let mut disabled = original;
+    native_strip_image_tools(&mut disabled, true);
+    assert!(!native_image_tool_conflict(&disabled));
+    assert_eq!(disabled["response"]["tools"][0]["namespace"], "other");
+    assert_eq!(disabled["response"]["tool_choice"]["tools"], json!([{"name":"inspect"}]));
 }

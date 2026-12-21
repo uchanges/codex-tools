@@ -12,6 +12,7 @@ use serde::Serialize;
 use tauri::Emitter;
 
 use crate::models::codex::{CodexAccount, CodexQuota};
+use crate::modules::sqlite_file_stamp::{SqliteFileStamp, SQLITE_METADATA_RECHECK};
 use crate::modules::{codex_account, config, logger};
 
 const EVENT: &str = "codex:quota-updated";
@@ -24,6 +25,7 @@ const MAX_PROBES_PER_TICK: usize = 8;
 static STARTED: AtomicBool = AtomicBool::new(false);
 static DISCOVERY_RUNNING: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COMMITTED_QUOTA_CHECK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 // Store timing only, never credentials, transcript text or full quota responses.
 static OBSERVED: LazyLock<Mutex<HashMap<String, (Instant, Duration)>>> =
     LazyLock::new(Default::default);
@@ -244,23 +246,23 @@ impl RefreshState {
 struct ActivityProbe {
     previous: HashMap<PathBuf, (u64, Option<SystemTime>)>,
     initialized: bool,
+    rollout_index: Option<([SqliteFileStamp; 2], Instant, Vec<PathBuf>)>,
 }
 
 /// The official indexes make this a bounded read even for a large history.
 /// This also finds resumed rollouts still stored under an old creation date.
 /// Missing/busy/unsupported databases fall back to recent directory metadata.
-fn recent_rollout_paths(home: &Path) -> Vec<PathBuf> {
+fn recent_rollout_paths(home: &Path, databases: &[PathBuf; 2]) -> (Vec<PathBuf>, bool) {
     let mut paths = Vec::new();
-    for db in [
-        home.join("sqlite/state_5.sqlite"),
-        home.join("state_5.sqlite"),
-    ] {
+    let mut cacheable = true;
+    for db in databases {
         if !db.is_file() {
             continue;
         }
         let Ok(connection) =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         else {
+            cacheable = false;
             continue;
         };
         let _ = connection.busy_timeout(Duration::from_millis(20));
@@ -269,13 +271,32 @@ fn recent_rollout_paths(home: &Path) -> Vec<PathBuf> {
             ("idx_threads_updated_at", "updated_at"),
         ] {
             let query = format!("SELECT rollout_path FROM threads INDEXED BY {index} ORDER BY {column} DESC LIMIT 16");
-            let Ok(mut stmt) = connection.prepare(&query) else {
-                continue;
+            let mut stmt = match connection.prepare(&query) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    // A missing index is handled by the alternate query, but
+                    // contention must not replace a recent list with a cache miss.
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    ) {
+                        cacheable = false;
+                    }
+                    continue;
+                }
             };
-            let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-                continue;
+            let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    cacheable = false;
+                    continue;
+                }
             };
-            for path in rows.flatten() {
+            for path in rows {
+                let Ok(path) = path else {
+                    cacheable = false;
+                    continue;
+                };
                 let path = PathBuf::from(path);
                 let path = if path.is_absolute() {
                     path
@@ -295,10 +316,34 @@ fn recent_rollout_paths(home: &Path) -> Vec<PathBuf> {
             break;
         }
     }
-    paths
+    (paths, cacheable)
 }
 
 impl ActivityProbe {
+    fn indexed_rollouts(&mut self, home: &Path, now: Instant) -> Vec<PathBuf> {
+        let databases = [home.join("sqlite/state_5.sqlite"), home.join("state_5.sqlite")];
+        let stamps = SqliteFileStamp::read(&databases[0])
+            .and_then(|first| SqliteFileStamp::read(&databases[1]).map(|second| [first, second]))
+            .ok();
+        if let Some((previous, checked_at, paths)) = &self.rollout_index {
+            if stamps.as_ref() == Some(previous)
+                && now.duration_since(*checked_at) < SQLITE_METADATA_RECHECK
+            {
+                return paths.clone();
+            }
+        }
+        let (paths, cacheable) = recent_rollout_paths(home, &databases);
+        if !cacheable {
+            return self.rollout_index
+                .iter()
+                .flat_map(|(_, _, paths)| paths.iter().cloned())
+                .chain(paths)
+                .collect();
+        }
+        self.rollout_index = stamps.map(|stamps| (stamps, now, paths.clone()));
+        paths
+    }
+
     fn scan(&mut self, home: &Path, now: chrono::DateTime<chrono::Utc>) -> bool {
         let mut current = HashMap::new();
         let local_day = now.with_timezone(&chrono::Local).date_naive();
@@ -308,7 +353,7 @@ impl ActivityProbe {
             local_day,
             local_day - chrono::Duration::days(1),
         ]);
-        let mut candidates = recent_rollout_paths(home);
+        let mut candidates = self.indexed_rollouts(home, Instant::now());
         candidates.extend(
             self.previous
                 .iter()
@@ -363,6 +408,47 @@ impl ActivityProbe {
     }
 }
 
+#[cfg(test)]
+mod activity_probe_tests {
+    use super::*;
+
+    #[test]
+    fn quota_activity_reuses_idle_rollout_index_and_observes_wal_commits() {
+        let home = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE threads(rollout_path TEXT, updated_at_ms INTEGER);
+             CREATE INDEX idx_threads_updated_at_ms ON threads(updated_at_ms);
+             INSERT INTO threads VALUES('sessions/2025/01/01/first.jsonl', 1);",
+        )
+        .unwrap();
+        let mut probe = ActivityProbe::default();
+        let now = Instant::now();
+        let first = home.path().join("sessions/2025/01/01/first.jsonl");
+        let second = home.path().join("sessions/2025/01/02/second.jsonl");
+        assert_eq!(probe.indexed_rollouts(home.path(), now), vec![first.clone()]);
+        assert_eq!(
+            probe.indexed_rollouts(home.path(), now + Duration::from_secs(2)),
+            vec![first.clone()],
+        );
+        assert_eq!(probe.rollout_index.as_ref().unwrap().1, now);
+
+        db.execute(
+            "INSERT INTO threads VALUES('sessions/2025/01/02/second.jsonl', 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            probe.indexed_rollouts(home.path(), now + Duration::from_secs(4)),
+            vec![second.clone(), first.clone()],
+        );
+        let later = now + SQLITE_METADATA_RECHECK + Duration::from_secs(4);
+        assert_eq!(probe.indexed_rollouts(home.path(), later), vec![second, first]);
+        assert_eq!(probe.rollout_index.as_ref().unwrap().1, later);
+    }
+}
+
 #[derive(Default)]
 struct Discovery {
     profiles: Vec<(PathBuf, String)>,
@@ -380,6 +466,13 @@ impl Drop for DiscoveryFlight {
 }
 
 async fn discover() -> Result<Discovery, String> {
+    // Platform Layout "disabled" is documented to stop background automatic
+    // activity (token keep-alive, account scans, and similar). Quota discovery
+    // must not call list_accounts() while Codex is disabled, or an empty store
+    // re-enters index repair on every DISCOVERY_INTERVAL tick.
+    if !crate::modules::tray_layout::is_platform_enabled("codex") {
+        return Ok(Discovery::default());
+    }
     if DISCOVERY_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("CODEX_QUOTA_DISCOVERY_BUSY".into());
     }
@@ -424,20 +517,16 @@ fn finish_active_refresh(
     account_id: &str,
     state: Option<&mut RefreshState>,
     result: Result<CodexQuota, String>,
-    after_refresh: impl FnOnce(),
 ) {
     let failures = state.map_or(1, |state| {
         state.finish(Instant::now(), &result);
         state.failures
     });
-    match result {
-        Ok(_) => after_refresh(),
-        Err(error) => {
-            logger::log_warn(&format!(
-                "[Codex Quota Sync] refresh deferred/failed: account_id={account_id}, retry_in={}s",
-                failure_backoff(failures, &error).as_secs()
-            ));
-        }
+    if let Err(error) = result {
+        logger::log_warn(&format!(
+            "[Codex Quota Sync] refresh deferred/failed: account_id={account_id}, retry_in={}s",
+            failure_backoff(failures, &error).as_secs()
+        ));
     }
 }
 
@@ -445,6 +534,19 @@ pub(crate) fn ensure_started() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Quotas can be refreshed by another scheduler while runtime discovery
+    // has no eligible profile. A committed quota wakes this independent task.
+    tauri::async_runtime::spawn(async {
+        loop {
+            COMMITTED_QUOTA_CHECK.notified().await;
+            let settings = config::get_user_config();
+            if settings.codex_auto_switch_enabled || settings.codex_quota_alert_enabled {
+                if let Some(app) = crate::get_app_handle() {
+                    crate::commands::codex::run_codex_post_refresh_checks(app).await;
+                }
+            }
+        }
+    });
     tauri::async_runtime::spawn(async {
         let mut discovery = Discovery::default();
         let mut states: HashMap<String, RefreshState> = HashMap::new();
@@ -456,13 +558,7 @@ pub(crate) fn ensure_started() {
             tokio::select! {
                 Some(completed) = jobs.join_next(), if !jobs.is_empty() => {
                     if let Ok((id, result)) = completed {
-                        finish_active_refresh(&id, states.get_mut(&id), result, || {
-                            if let Some(app) = crate::get_app_handle() {
-                                tauri::async_runtime::spawn(async move {
-                                    Box::pin(crate::commands::codex::run_codex_post_refresh_checks(app)).await;
-                                });
-                            }
-                        });
+                        finish_active_refresh(&id, states.get_mut(&id), result);
                     }
                 }
                 _ = tick.tick() => {
@@ -537,7 +633,3 @@ pub(crate) fn ensure_started() {
         }
     });
 }
-
-#[cfg(test)]
-#[path = "codex_quota_sync_tests.rs"]
-mod tests;

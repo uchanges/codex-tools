@@ -1,3 +1,4 @@
+import { APIKEY_FUN_GLOBAL_ENDPOINT, APIKEY_FUN_PROVIDER_BASE_URL } from './apikeyFunLinks';
 /**
  * APIKEY.FUN「使用 API 密钥」弹窗的配置模板。
  *
@@ -21,7 +22,8 @@ export type ApiKeyFunClientId =
   | "codex_app"
   | "codex_cli"
   | "claude_code"
-  | "claude_desktop";
+  | "claude_desktop"
+  | "gemini_cli";
 
 export type ApiKeyFunPlatform = "macos" | "windows" | "linux";
 
@@ -61,8 +63,8 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["gemini-3-pro-preview", "gemini-2.5-pro", "gemini-2.5-flash"],
     fallbackModel: "gemini-2.0-flash",
     contextWindow: 1048576,
-    codexBaseUrl: "https://api.apikey.fan/v1",
-    clients: [],
+    get codexBaseUrl() { return APIKEY_FUN_PROVIDER_BASE_URL; },
+    clients: ["gemini_cli"],
   },
   {
     id: "grok",
@@ -71,7 +73,7 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["grok-4.7", "grok-4.6", "grok-4.3", "grok-build-0.1"],
     fallbackModel: "grok-4.7",
     contextWindow: 500000,
-    codexBaseUrl: "https://api.apikey.fan/v1",
+    get codexBaseUrl() { return APIKEY_FUN_PROVIDER_BASE_URL; },
     clients: ["codex_app", "codex_cli", "claude_code", "claude_desktop"],
   },
   {
@@ -81,7 +83,7 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["glm-5.2", "glm-5.1", "glm-4.6"],
     fallbackModel: "glm-5.2",
     contextWindow: 1000000,
-    codexBaseUrl: "https://api.apikey.fan/v1",
+    get codexBaseUrl() { return APIKEY_FUN_PROVIDER_BASE_URL; },
     clients: ["codex_app", "codex_cli", "claude_code"],
   },
   {
@@ -91,7 +93,7 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["kimi-k3", "kimi-k2.6"],
     fallbackModel: "kimi-k3",
     contextWindow: 1000000,
-    codexBaseUrl: "https://api.apikey.fan/v1",
+    get codexBaseUrl() { return APIKEY_FUN_PROVIDER_BASE_URL; },
     clients: ["codex_app", "codex_cli", "claude_code"],
   },
   {
@@ -101,7 +103,7 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-chat"],
     fallbackModel: "deepseek-v4-pro",
     contextWindow: 1000000,
-    codexBaseUrl: "https://api.apikey.fan/v1",
+    get codexBaseUrl() { return APIKEY_FUN_PROVIDER_BASE_URL; },
     clients: ["codex_app", "codex_cli", "claude_code"],
   },
   {
@@ -111,7 +113,7 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["gpt-5.6-sol", "gpt-5.6-luna"],
     fallbackModel: "gpt-5.6-sol",
     contextWindow: 272000,
-    codexBaseUrl: "https://api.apikey.fan",
+    get codexBaseUrl() { return APIKEY_FUN_GLOBAL_ENDPOINT; },
     codexHttpHeaders: { "x-openai-actor-authorization": "apikey.fan" },
     codexFeatureGoals: true,
     clients: ["codex_app", "codex_cli"],
@@ -123,12 +125,10 @@ export const APIKEY_FUN_FAMILIES: readonly ApiKeyFunFamilyPreset[] = [
     preferredModels: ["claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-5"],
     fallbackModel: "claude-opus-4-6",
     contextWindow: 200000,
-    codexBaseUrl: "https://api.apikey.fan",
+    get codexBaseUrl() { return APIKEY_FUN_GLOBAL_ENDPOINT; },
     clients: ["claude_code", "claude_desktop"],
   },
 ] as const;
-
-export const APIKEY_FUN_ANTHROPIC_BASE_URL = "https://api.apikey.fan";
 
 /** 客户端展示名（品牌名，不翻译）。 */
 export const APIKEY_FUN_CLIENT_LABELS: Record<ApiKeyFunClientId, string> = {
@@ -136,6 +136,7 @@ export const APIKEY_FUN_CLIENT_LABELS: Record<ApiKeyFunClientId, string> = {
   codex_cli: "Codex CLI",
   claude_code: "Claude Code",
   claude_desktop: "Claude Desktop",
+  gemini_cli: "Gemini CLI",
 };
 
 export function detectApiKeyFunPlatform(): ApiKeyFunPlatform {
@@ -186,6 +187,17 @@ export function resolveApiKeyFunGrokModel(models: readonly string[]): string | u
     return preset.prefixes.some((prefix) => id.startsWith(prefix));
   });
   return grokModels.length ? resolveDefaultModel(preset, grokModels) : undefined;
+}
+
+export function isApiKeyFunGeminiModel(model: string): boolean {
+  return (model.trim().toLowerCase().split('/').pop() ?? '').startsWith('gemini-');
+}
+
+export function resolveApiKeyFunGeminiModel(models: readonly string[]): string | undefined {
+  const preset = APIKEY_FUN_FAMILIES.find((family) => family.id === 'gemini');
+  if (!preset) return undefined;
+  const geminiModels = models.filter(isApiKeyFunGeminiModel);
+  return geminiModels.length ? resolveDefaultModel(preset, geminiModels) : undefined;
 }
 
 function escapeToml(value: string): string {
@@ -243,10 +255,11 @@ export function buildCodexConfigToml(input: {
 
 export function buildClaudeCodeSettingsJson(input: {
   apiKey: string;
+  endpoint?: string;
   extraEnv?: Record<string, string>;
 }): { json: string; env: Record<string, string> } {
   const env: Record<string, string> = {
-    ANTHROPIC_BASE_URL: APIKEY_FUN_ANTHROPIC_BASE_URL,
+    ANTHROPIC_BASE_URL: input.endpoint ?? APIKEY_FUN_GLOBAL_ENDPOINT,
     ANTHROPIC_AUTH_TOKEN: input.apiKey,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
@@ -278,22 +291,57 @@ export function buildShellEnvCommands(
   return entries.map(([key, value]) => `export ${key}="${value}"`).join("\n");
 }
 
+function escapeEnvValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+/**
+ * Gemini CLI 的 ~/.gemini/.env 内容。
+ *
+ * 与 Rust 侧 apikey_fun_gemini_cli 的 build_env 保持一致：三行
+ * `KEY="value"`，GOOGLE_GEMINI_BASE_URL 使用官方记录的根地址。
+ */
+export function buildGeminiCliEnv(input: { endpoint?: string; apiKey: string; model: string }): string {
+  return [
+    `GOOGLE_GEMINI_BASE_URL="${input.endpoint ?? APIKEY_FUN_GLOBAL_ENDPOINT}"`,
+    `GEMINI_API_KEY="${escapeEnvValue(input.apiKey)}"`,
+    `GEMINI_MODEL="${escapeEnvValue(input.model)}"`,
+  ].join("\n");
+}
+
+/** Gemini CLI 的 ~/.gemini/settings.json：把认证方式切到 API Key。 */
+export function buildGeminiCliSettingsJson(): string {
+  return JSON.stringify(
+    {
+      security: {
+        auth: {
+          selectedType: "gemini-api-key",
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
 export interface ApiKeyFunClientPreview {
   client: ApiKeyFunClientId;
   /** 可一键落盘的写入类型；claude_desktop 没有落盘能力。 */
-  applyKind: "codex" | "claude_code" | null;
+  applyKind: "codex" | "claude_code" | "gemini_cli" | null;
   blocks: ApiKeyFunConfigBlock[];
 }
 
 /** 生成某个客户端在当前分组下的配置预览。 */
 export function buildApiKeyFunClientPreview(input: {
+  endpoint?: string;
   family: ApiKeyFunFamilyPreset;
   client: ApiKeyFunClientId;
   apiKey: string;
   model: string;
   platform: ApiKeyFunPlatform;
 }): ApiKeyFunClientPreview {
-  const { family, client, apiKey, model, platform } = input;
+  const { family, client, apiKey, model, platform, endpoint = APIKEY_FUN_GLOBAL_ENDPOINT } = input;
+  const codexBaseUrl = endpoint + (family.codexBaseUrl.endsWith('/v1') ? '/v1' : '');
   if (client === "codex_app" || client === "codex_cli") {
     const scope = platform === "windows" ? "C:\\Users\\<你>\\.codex" : "~/.codex";
     return {
@@ -303,7 +351,7 @@ export function buildApiKeyFunClientPreview(input: {
         {
           label: `${scope}/config.toml`,
           language: "toml",
-          text: buildCodexConfigToml({ family, client, model }),
+          text: buildCodexConfigToml({ family: { ...family, codexBaseUrl }, client, model }),
         },
         {
           label: `${scope}/auth.json`,
@@ -315,7 +363,7 @@ export function buildApiKeyFunClientPreview(input: {
   }
   if (client === "claude_code") {
     const scope = platform === "windows" ? "%USERPROFILE%\\.claude" : "~/.claude";
-    const { json, env } = buildClaudeCodeSettingsJson({ apiKey });
+    const { json, env } = buildClaudeCodeSettingsJson({ apiKey, endpoint });
     return {
       client,
       applyKind: "claude_code",
@@ -333,6 +381,25 @@ export function buildApiKeyFunClientPreview(input: {
       ],
     };
   }
+  if (client === "gemini_cli") {
+    const scope = platform === "windows" ? "%USERPROFILE%\\.gemini" : "~/.gemini";
+    return {
+      client,
+      applyKind: "gemini_cli",
+      blocks: [
+        {
+          label: `${scope}/.env`,
+          language: "text",
+          text: buildGeminiCliEnv({ apiKey, model, endpoint }),
+        },
+        {
+          label: `${scope}/settings.json`,
+          language: "json",
+          text: buildGeminiCliSettingsJson(),
+        },
+      ],
+    };
+  }
   return {
     client,
     applyKind: null,
@@ -340,7 +407,7 @@ export function buildApiKeyFunClientPreview(input: {
       {
         label: "Gateway Base URL",
         language: "text",
-        text: APIKEY_FUN_ANTHROPIC_BASE_URL,
+        text: endpoint,
       },
       { label: "Gateway API Key", language: "text", text: apiKey },
     ],

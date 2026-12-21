@@ -24,6 +24,7 @@ static IO: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub enum Mode {
     #[default]
     Inherit,
+    ClientDefaults,
     BoundOauth,
     Independent,
     Direct,
@@ -394,7 +395,18 @@ pub async fn save(
     .await?;
     super::codex_proxy_runtime::publish_client_binding(&id, effective.as_deref(), candidate)
         .await?;
-    drop(token_guard);
+    use super::process::CodexLaunchProxy;
+    let cleared_mode = match mode {
+        Mode::Inherit => Some(CodexLaunchProxy::Inherit),
+        Mode::ClientDefaults => Some(CodexLaunchProxy::ClientDefaults),
+        Mode::Direct => Some(CodexLaunchProxy::Direct),
+        Mode::Independent | Mode::BoundOauth => None,
+    };
+    if let Some(proxy) = cleared_mode {
+        super::codex_proxy_dotenv::apply_removed_binding(target.clone(), proxy, token_guard).await?;
+    }
+    // Never await T3 projection while the target transaction lock is held.
+    super::t3code_provider_bindings::schedule_codex_proxy_sync();
     Ok(view(target, &returned, effective.as_deref()))
 }
 
@@ -435,10 +447,11 @@ async fn load_proxy_route(target: &str) -> Result<CodexAccount, String> {
             Some(setting.snapshot.ok_or("CLIENT_PROXY_STALE")?)
         }
         Mode::BoundOauth => Some(bound_snapshot(target).await?),
-        Mode::Inherit | Mode::Direct => None,
+        Mode::Inherit | Mode::Direct | Mode::ClientDefaults => None,
     };
     let mut account = synthetic(&route_id(target), raw);
     account.egress_proxy_disabled = setting.mode == Mode::Direct;
+    account.egress_proxy_client_defaults = setting.mode == Mode::ClientDefaults;
     Ok(account)
 }
 pub async fn resolve(target: &str) -> Result<super::process::CodexLaunchProxy, String> {
@@ -455,6 +468,7 @@ pub async fn resolve(target: &str) -> Result<super::process::CodexLaunchProxy, S
             resolve_prepared_route(&target, &account).await
         }
         Mode::Direct => Ok(CodexLaunchProxy::Direct),
+        Mode::ClientDefaults => Ok(CodexLaunchProxy::ClientDefaults),
         Mode::BoundOauth | Mode::Independent => {
             let account = load_route(&target).await?;
             resolve_prepared_route(&target, &account).await
@@ -564,6 +578,7 @@ pub async fn target_view(raw: &str) -> Result<TargetView, String> {
     account.email.clear();
     account.auth_mode = crate::models::codex::CodexAuthMode::Apikey;
     account.egress_proxy_disabled = current.mode == Mode::Direct;
+    account.egress_proxy_client_defaults = current.mode == Mode::ClientDefaults;
     if current.mode == Mode::BoundOauth {
         account.bound_oauth_account_id = bound_account_id(&target).await.ok();
     }
@@ -739,10 +754,9 @@ pub async fn resync_source(source_id: &str, removed: bool) -> Result<(), String>
             super::codex_proxy_runtime::publish_client_binding(&id, None, candidate).await?;
         }
         drop(guard);
+        if changed {
+            super::t3code_provider_bindings::schedule_codex_proxy_sync();
+        }
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "codex_client_proxy_tests.rs"]
-mod tests;

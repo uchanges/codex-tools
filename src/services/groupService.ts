@@ -23,7 +23,6 @@ export interface DisplayGroup {
 
 const FIXED_DISPLAY_GROUPS: DisplayGroup[] = [
   { id: 'g4_carbon', name: 'Gemini 4 Carbon', models: ['gemini-4-carbon', 'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high', 'carbon:weekly', 'gemini-carbon-wtu-weekly'] },
-  { id: 'g4_argon', name: 'Gemini 4 Argon', models: ['gemini-4-argon', 'gemini-4-argon-medium', 'gemini-4-argon-high', 'argon:weekly', 'gemini-argon-wtu-weekly'] },
   {
     id: 'claude_45',
     name: 'Claude',
@@ -85,6 +84,21 @@ const FIXED_DISPLAY_GROUPS: DisplayGroup[] = [
         'MODEL_PLACEHOLDER_M526',
         'MODEL_PLACEHOLDER_M527',
         'MODEL_PLACEHOLDER_M528',
+        'gemini-4-helium',
+        'gemini-4-helium-low',
+        'gemini-4-helium-medium',
+        'gemini-4-helium-high',
+        'gemini-4-helium-xhigh',
+        'gemini-helium',
+        'gemini-helium-low',
+        'gemini-helium-medium',
+        'gemini-helium-high',
+        'gemini-helium-xhigh',
+        'gemini-helium-tiered-xhigh',
+        'MODEL_PLACEHOLDER_M556',
+        'MODEL_PLACEHOLDER_M557',
+        'MODEL_PLACEHOLDER_M558',
+        'MODEL_PLACEHOLDER_M559',
 
       'gemini-3-flash',
       'gemini-3.1-flash',

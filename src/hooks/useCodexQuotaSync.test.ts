@@ -1,33 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { loadHookModule } from '../../tests/helpers/reactHookHarness';
+import { deferred, loadHookModule, settlePromises } from '../../tests/helpers/reactHookHarness';
+import * as events from '../utils/accountSyncEvents';
+import { splitCodexImportPayloads } from '../utils/codexJsonImportProgress';
 
-test('reloads saved import quota results and ignores unrelated account events', () => {
-  const listeners = new Map<string, (event: { payload: unknown }) => void>();
-  const stopped: string[] = [];
-  let reads = 0;
-  const hook = loadHookModule(new URL('./useCodexQuotaSync.ts', import.meta.url), {
-    '../utils/durableUiSettings': { hydrateDurableUiSettings: () => Promise.resolve() },
-    '@tauri-apps/api/core': { invoke: () => Promise.resolve() },
-    '../stores/useCodexAccountStore': {
-      useCodexAccountStore: { getState: () => ({ fetchAccounts: async () => { reads++; } }) },
+test('a burst of Codex import completions shares one list read and catches up to the last quota', async (t) => {
+  const firstRead = deferred<void>();
+  const reads: number[] = [];
+  let persisted = 0;
+  const listeners = new Map<string, (event: { payload: events.AccountSyncEventPayload }) => void>();
+  const store = {
+    fetchAccounts: async () => {
+      reads.push(persisted);
+      if (reads.length === 1) await firstRead.promise;
     },
-    '../utils/currentAccountRefresh': { loadAccountRefreshOverrides: () => undefined },
-    '../utils/accountSyncEvents': { ACCOUNTS_CHANGED_EVENT: 'accounts:changed' },
+  };
+  const hook = loadHookModule(new URL('./useCodexQuotaSync.ts', import.meta.url), {
+    '../utils/durableUiSettings': { hydrateDurableUiSettings: async () => {} },
+    '@tauri-apps/api/core': { invoke: async () => {} },
+    '../stores/useCodexAccountStore': { useCodexAccountStore: { getState: () => store } },
+    '../utils/currentAccountRefresh': { loadAccountRefreshOverrides: () => ({}) },
+    '../utils/accountSyncEvents': events,
     '../utils/tauriEventListener': {
-      subscribeTauriEvent(name: string, handler: (event: { payload: unknown }) => void) {
-        listeners.set(name, handler);
-        return () => { stopped.push(name); };
+      subscribeTauriEvent: (name: string, callback: (event: { payload: events.AccountSyncEventPayload }) => void) => {
+        listeners.set(name, callback);
+        return () => listeners.delete(name);
       },
     },
   }, { window: new EventTarget() });
   hook.render(() => hook.exports.useCodexQuotaSync());
-  const onAccountsChanged = listeners.get('accounts:changed')!;
-  onAccountsChanged({ payload: { platformId: 'codex', reason: 'import' } });
-  onAccountsChanged({ payload: { platformId: 'antigravity', reason: 'import-quota-refresh' } });
-  assert.equal(reads, 0);
-  onAccountsChanged({ payload: { platformId: 'codex', reason: 'import-quota-refresh' } });
-  assert.equal(reads, 1);
-  hook.unmount();
-  assert.ok(stopped.includes('accounts:changed'));
+  t.after(() => hook.unmount());
+  const publish = listeners.get(events.ACCOUNTS_CHANGED_EVENT)!;
+  publish({ payload: { platformId: 'antigravity', reason: 'import-quota-refresh' } });
+  publish({ payload: { platformId: 'codex', reason: 'other' } });
+  assert.deepEqual(reads, []);
+  const paste = JSON.stringify(Array.from({ length: 32 }, (_, i) => ({ id: 'fixture-' + i })));
+  for (const _payload of splitCodexImportPayloads(paste)) {
+    persisted++;
+    publish({ payload: { platformId: 'codex', reason: 'import-quota-refresh' } });
+  }
+  assert.deepEqual(reads, [1]);
+  firstRead.resolve();
+  await settlePromises();
+  assert.deepEqual(reads, [1, 32]);
 });

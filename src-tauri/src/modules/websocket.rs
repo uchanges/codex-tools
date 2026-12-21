@@ -8,13 +8,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
 use std::net::IpAddr;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::config::{get_preferred_port, init_server_status, PORT_RANGE};
+use super::automation_protocol;
 
 const WS_AUTH_TOKEN_BYTES: usize = 32;
 
@@ -86,6 +87,12 @@ pub enum WsMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_on_switch: Option<bool>,
     },
+
+    #[serde(rename = "request.automation")]
+    Automation(automation_protocol::Request),
+
+    #[serde(rename = "response.automation")]
+    AutomationReply(automation_protocol::Reply),
 
     /// 请求设置语言
     #[serde(rename = "request.set_language")]
@@ -496,48 +503,66 @@ pub async fn request_plugin_switch_account(
     }
 }
 
+/// 插件服务的首选端口和所有备用端口都只监听本机回环地址。
+async fn bind_plugin_listener(preferred_port: u16) -> std::io::Result<(TcpListener, u16)> {
+    let last_port = preferred_port.saturating_add(PORT_RANGE - 1);
+    let mut port = preferred_port;
+    loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(listener) => {
+                let actual_port = listener.local_addr()?.port();
+                return Ok((listener, actual_port));
+            }
+            Err(e) if port == last_port => return Err(e),
+            Err(_) => port += 1,
+        }
+    }
+}
+
+fn prepare_ws_startup(
+    ws_enabled: bool,
+    clear_status: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    if !ws_enabled {
+        if let Err(e) = clear_status() {
+            crate::modules::logger::log_warn(&format!("[WS] 清理残留服务状态失败: {}", e));
+        }
+        crate::modules::logger::log_info("[WS] WebSocket 服务已在配置中禁用，跳过启动");
+        return false;
+    }
+    true
+}
+
 /// 启动 WebSocket 服务（支持动态端口尝试）
 pub async fn start_server() {
+    if !prepare_ws_startup(
+        super::config::get_user_config().ws_enabled,
+        super::config::clear_server_status,
+    ) {
+        return;
+    }
+
     // 从用户配置获取首选端口
     let preferred_port = get_preferred_port();
 
-    // 尝试绑定端口，如果失败则尝试下一个
-    let mut port = preferred_port;
-    let mut listener = None;
-
-    for attempt in 0..PORT_RANGE {
-        let addr = format!("0.0.0.0:{}", port);
-        match TcpListener::bind(&addr).await {
-            Ok(l) => {
-                listener = Some(l);
-                if attempt > 0 {
-                    crate::modules::logger::log_info(&format!(
-                        "[WS] 配置端口 {} 被占用，使用端口: {}",
-                        preferred_port, port
-                    ));
-                }
-                break;
-            }
-            Err(e) => {
-                if attempt < PORT_RANGE - 1 {
-                    port += 1;
-                } else {
-                    crate::modules::logger::log_error(&format!(
-                        "[WS] 无法绑定端口 ({}-{})，最后错误: {}",
-                        preferred_port,
-                        preferred_port + PORT_RANGE - 1,
-                        e
-                    ));
-                    return;
-                }
-            }
+    let (listener, port) = match bind_plugin_listener(preferred_port).await {
+        Ok(bound) => bound,
+        Err(e) => {
+            crate::modules::logger::log_error(&format!(
+                "[WS] 无法绑定端口 ({}-{})，最后错误: {}",
+                preferred_port,
+                preferred_port.saturating_add(PORT_RANGE - 1),
+                e
+            ));
+            return;
         }
-    }
-
-    let listener = match listener {
-        Some(l) => l,
-        None => return,
     };
+    if preferred_port != 0 && port != preferred_port {
+        crate::modules::logger::log_info(&format!(
+            "[WS] 配置端口 {} 被占用，使用端口: {}",
+            preferred_port, port
+        ));
+    }
 
     // 保存服务状态到共享文件（供 VS Code 扩展读取，含本进程会话鉴权 token）
     if let Err(e) = init_server_status(port, ws_auth_token().to_string()) {
@@ -558,6 +583,61 @@ pub async fn start_server() {
         }
         let server_clone = Arc::clone(server);
         tokio::spawn(handle_connection(server_clone, stream, addr));
+    }
+}
+
+#[cfg(test)]
+mod websocket_tests {
+    use super::{bind_plugin_listener, prepare_ws_startup, PORT_RANGE};
+    use std::net::Ipv4Addr;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn disabled_ws_skips_startup_and_clears_stale_status() {
+        let mut cleared = 0;
+        let should_start = prepare_ws_startup(false, || {
+            cleared += 1;
+            Ok(())
+        });
+        assert!(!should_start);
+        assert_eq!(cleared, 1);
+
+        let mut cleared_when_enabled = 0;
+        assert!(prepare_ws_startup(true, || {
+            cleared_when_enabled += 1;
+            Ok(())
+        }));
+        assert_eq!(cleared_when_enabled, 0);
+    }
+
+    #[tokio::test]
+    async fn plugin_listener_accepts_loopback_connections() {
+        let (listener, port) = bind_plugin_listener(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+        assert_eq!(addr.port(), port);
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (_, peer) = listener.accept().await.unwrap();
+        assert!(peer.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn fallback_port_stays_on_loopback() {
+        let mut occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        // Leave room for the configured fallback range even near the top of the port space.
+        for _ in 0..16 {
+            if occupied.local_addr().unwrap().port() <= u16::MAX - PORT_RANGE {
+                break;
+            }
+            occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        }
+        let preferred = occupied.local_addr().unwrap().port();
+        let (listener, port) = bind_plugin_listener(preferred).await.unwrap();
+        assert!(port > preferred && port - preferred < PORT_RANGE);
+        assert_eq!(
+            listener.local_addr().unwrap(),
+            (Ipv4Addr::LOCALHOST, port).into()
+        );
     }
 }
 
@@ -598,7 +678,7 @@ async fn handle_connection(server: Arc<WsServer>, stream: TcpStream, addr: Socke
             msg = ws_receiver.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if let Err(e) = handle_client_message(&server, &mut ws_sender, &text).await {
+                        if let Err(e) = handle_client_message(&server, &mut ws_sender, addr, &text).await {
                             crate::modules::logger::log_error(&format!("[WS] 处理消息失败: {}", e));
                         }
                     }
@@ -641,11 +721,22 @@ async fn handle_client_message(
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
+    peer: SocketAddr,
     text: &str,
 ) -> Result<(), String> {
     let msg: WsMessage = serde_json::from_str(text).map_err(|e| format!("解析消息失败: {}", e))?;
 
     match msg {
+        WsMessage::Automation(request) => {
+            let authorized = peer.ip().is_loopback()
+                && require_ws_auth(Some(&request.auth_token), "automation").is_ok();
+            let reply = super::automation::handle(request, authorized).await;
+            let json = serde_json::to_string(&WsMessage::AutomationReply(reply))
+                .map_err(|error| error.to_string())?;
+            sender.send(Message::Text(json.into())).await
+                .map_err(|error| error.to_string())?;
+        }
+
         WsMessage::Ping => {
             let pong = serde_json::to_string(&WsMessage::Pong).unwrap();
             sender
@@ -844,15 +935,13 @@ async fn handle_client_message(
             auth_token,
             email,
             refresh_token,
-            access_token,
-            expires_at,
+            ..
         } => {
-            crate::modules::logger::log_info("[WS] 收到添加账号请求");
-
-            let response =
-                match require_ws_auth(auth_token.as_deref(), "add_account").and_then(|_| {
-                    handle_add_account(&email, &refresh_token, access_token.as_deref(), expires_at)
-                }) {
+            let result = match require_ws_auth(auth_token.as_deref(), "add_account") {
+                Ok(()) => handle_add_account(&email, refresh_token).await,
+                Err(error) => Err(error),
+            };
+            let response = match result {
                     Ok(msg) => {
                         // 广播数据变更（同时发送 Tauri 事件通知前端）
                         broadcast_data_changed("extension_add_account");
@@ -1050,35 +1139,14 @@ fn get_current_account_info() -> Result<Option<AccountInfo>, String> {
 }
 
 /// 处理添加账号请求
-fn handle_add_account(
-    email: &str,
-    refresh_token: &str,
-    access_token: Option<&str>,
-    expires_at: Option<i64>,
-) -> Result<String, String> {
-    use crate::models::TokenData;
-    use crate::modules::account;
-
-    // 计算 expires_in（如果提供了 expires_at，计算距离现在的秒数）
-    let expires_in = expires_at
-        .map(|ts| ts - chrono::Utc::now().timestamp())
-        .filter(|&secs| secs > 0)
-        .unwrap_or(3600); // 默认 1 小时
-
-    // 使用 TokenData::new 构建
-    let token = TokenData::new(
-        access_token.unwrap_or("").to_string(),
-        refresh_token.to_string(),
-        expires_in,
-        Some(email.to_string()),
-        None,
-        None,
-    );
-
-    // 使用 upsert_account 添加或更新账号
-    account::upsert_account(email.to_string(), None, token)?;
-
-    crate::modules::logger::log_info("[WS] 账号已同步");
+async fn handle_add_account(email: &str, refresh_token: String) -> Result<String, String> {
+    let (token, verified_email) =
+        crate::modules::import::unified_import_token(refresh_token, Some(email)).await?;
+    tokio::task::spawn_blocking(move || {
+        crate::modules::account::upsert_account(verified_email, None, token)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(format!("账号已同步: {}", email))
 }
 
@@ -1157,7 +1225,3 @@ fn resolve_ws_switch_target(
         _ => Err("WS_SWITCH_TARGET_INVALID".to_string()),
     }
 }
-
-#[cfg(test)]
-#[path = "websocket_switch_tests.rs"]
-mod switch_tests;

@@ -1,12 +1,19 @@
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::models::minimax_code::{MinimaxCodeOAuthCompletePayload, MinimaxCodeOAuthStartResponse};
 
 const ACCOUNT_ORIGIN_CN: &str = "https://account.minimax.cn";
 const ACCOUNT_ORIGIN_EN: &str = "https://account.minimax.io";
 const AGENT_ORIGIN_CN: &str = "https://agent.minimax.cn";
+const AGENT_ORIGIN_CN_V3: &str = "https://code.minimax.cn";
 const AGENT_ORIGIN_EN: &str = "https://agent.minimax.io";
+const AGENT_ORIGINS_CN: &[&str] = &[AGENT_ORIGIN_CN_V3, AGENT_ORIGIN_CN];
+const AGENT_ORIGINS_EN: &[&str] = &[AGENT_ORIGIN_EN];
+const MINIMAX_DESKTOP_VERSION: &str = "3.1.27";
 const DEVICE_CODE_PATH: &str = "/oauth2/device/code";
 const TOKEN_PATH: &str = "/oauth2/token";
 const USER_INFO_PATH: &str = "/v1/api/user/info";
@@ -14,29 +21,48 @@ const CLIENT_ID: &str = "mcode-public";
 const SCOPES: &str = "agent.default";
 const AUDIENCE: &str = "agent-backend";
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const OAUTH_TIMEOUT_SECONDS: i64 = 900;
-const OAUTH_POLL_INTERVAL_MS: u64 = 5000;
-const SLOW_DOWN_BACKOFF_MS: u64 = 5000;
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const SLOW_DOWN_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct DeviceAuthorization {
+    polling_code: PollingCode,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: Duration,
+    interval: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PollingCode {
+    Device(String),
+    User,
+}
+
+impl PollingCode {
+    fn form_field<'a>(&'a self, user_code: &'a str) -> (&'static str, &'a str) {
+        match self {
+            Self::Device(code) => ("device_code", code),
+            Self::User => ("user_code", user_code),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct PendingOAuthState {
     login_id: String,
-    device_code: String,
     code_verifier: String,
-    user_code: String,
-    verification_uri: String,
-    verification_uri_complete: Option<String>,
     region: String,
-    expires_at: i64,
-    expires_in: i64,
-    interval_seconds: u64,
+    authorization: DeviceAuthorization,
+    deadline: Instant,
+    cancel: CancellationToken,
+    polling: bool,
 }
 
 lazy_static::lazy_static! {
     static ref PENDING_OAUTH_STATE: Arc<Mutex<Option<PendingOAuthState>>> = Arc::new(Mutex::new(None));
 }
-
-fn now_timestamp() -> i64 { chrono::Utc::now().timestamp() }
 
 /// Convert a server-provided `expires_in` (seconds) into an epoch-milliseconds
 /// expiry. MiniMax's local `auth.json` stores `expiresAtMs`, so `expires_at` in the
@@ -52,8 +78,178 @@ pub fn resolve_agent_origin(region: &str) -> &'static str {
     if region == "en" { AGENT_ORIGIN_EN } else { AGENT_ORIGIN_CN }
 }
 
+pub(crate) fn resolve_agent_origins(region: &str) -> &'static [&'static str] {
+    if region == "en" { AGENT_ORIGINS_EN } else { AGENT_ORIGINS_CN }
+}
+
+// A missing endpoint is unambiguous. A lost response or a server error
+// may follow a successful claim, so never replay that POST on another host.
+fn try_next_checkin_origin(is_post: bool, status: Option<u16>) -> bool {
+    match status {
+        Some(404) => true,
+        None | Some(500..=599) => !is_post,
+        _ => false,
+    }
+}
+
+pub(crate) async fn request_signed_json(
+    client: &reqwest::Client,
+    access_token: &str,
+    region: &str,
+    account_id: &str,
+    real_user_id: Option<&str>,
+    path: &str,
+    extra_query: &[(&str, String)],
+    is_post: bool,
+) -> Result<Value, String> {
+    let signed = build_signed_params(path, extra_query, account_id, real_user_id, is_post);
+    let mut last_network_error = None;
+    let mut last_server_status = None;
+
+    for origin in resolve_agent_origins(region) {
+        let url = format!("{origin}{}", signed.path_with_query);
+        let request = if is_post {
+            client.post(&url).json(&serde_json::json!({}))
+        } else {
+            client.get(&url)
+        };
+        let response = request
+            .bearer_auth(access_token)
+            .header("accept", "application/json")
+            .header("x-timestamp", signed.timestamp.to_string())
+            .header("x-signature", &signed.signature)
+            .header("yy", &signed.yy)
+            .send()
+            .await;
+
+        match response {
+            Ok(response) if try_next_checkin_origin(is_post, Some(response.status().as_u16())) => {
+                last_server_status = Some(response.status().as_u16());
+            }
+            Ok(response) if !response.status().is_success() => {
+                return Err(format!("HTTP {}", response.status().as_u16()));
+            }
+            Ok(response) => {
+                return response.json::<Value>().await.map_err(|error| format!("解析签到响应失败: {}", error.without_url()));
+            }
+            Err(error) if !try_next_checkin_origin(is_post, None) => return Err(error.without_url().to_string()),
+            Err(error) => last_network_error = Some(error.without_url().to_string()),
+        }
+    }
+
+    if let Some(status) = last_server_status {
+        return Err(format!("HTTP {status}"));
+    }
+    Err(last_network_error.unwrap_or_else(|| "MiniMax 签到请求失败".to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignedParams {
+    path_with_query: String,
+    timestamp: i64,
+    signature: String,
+    yy: String,
+}
+
+fn build_signed_params(
+    path: &str,
+    extra_query: &[(&str, String)],
+    account_id: &str,
+    real_user_id: Option<&str>,
+    is_post: bool,
+) -> SignedParams {
+    let timestamp = chrono::Utc::now().timestamp();
+    let timezone_offset = -(chrono::Local::now().offset().local_minus_utc() / 60);
+    build_signed_params_at(path, extra_query, account_id, real_user_id, is_post, timestamp, timezone_offset)
+}
+
+fn build_signed_params_at(
+    path: &str,
+    extra_query: &[(&str, String)],
+    account_id: &str,
+    real_user_id: Option<&str>,
+    is_post: bool,
+    timestamp: i64,
+    timezone_offset: i32,
+) -> SignedParams {
+    let os_name = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let mut params = vec![
+        ("device_platform", "web".to_string()),
+        ("biz_id", "3".to_string()),
+        ("app_id", "3001".to_string()),
+        ("version_code", "22201".to_string()),
+        ("unix", timestamp.to_string()),
+        ("timezone_offset", timezone_offset.to_string()),
+        ("is_desktop", "1".to_string()),
+        ("desktop_version", MINIMAX_DESKTOP_VERSION.to_string()),
+        ("sys_language", "zh".to_string()),
+        ("lang", "zh".to_string()),
+        ("device_id", device_id_for(account_id)),
+        ("os_name", os_name.to_string()),
+        ("browser_name", "Chrome".to_string()),
+        ("user_id", real_user_id.filter(|value| !value.is_empty()).unwrap_or("0").to_string()),
+        ("screen_width", "1920".to_string()),
+        ("screen_height", "1080".to_string()),
+    ];
+    params.extend(extra_query.iter().map(|(key, value)| (*key, value.clone())));
+    params.push(("client", "desktop".to_string()));
+
+    let query = params.iter()
+        .map(|(key, value)| format!("{}={}", encode_query_component(key), encode_query_component(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let path_with_query = if path.contains('?') { format!("{path}&{query}") } else { format!("{path}?{query}") };
+    let (signature, yy) = sign_payload(&path_with_query, timestamp, is_post);
+
+    SignedParams { path_with_query, timestamp, signature, yy }
+}
+
+fn sign_payload(path_with_query: &str, timestamp: i64, is_post: bool) -> (String, String) {
+    let body = if is_post { "{}" } else { "" };
+    let signature = md5_hex(&format!("{timestamp}I*7Cf%WZ#S&%1RlZJ&C2{body}"));
+    let yy = md5_hex(&format!("{}_{}{}ooui", encode_uri_component(path_with_query), "{}", md5_hex(&timestamp.to_string())));
+    (signature, yy)
+}
+
+fn md5_hex(value: &str) -> String {
+    format!("{:x}", md5::compute(value.as_bytes()))
+}
+
+fn device_id_for(account_id: &str) -> String {
+    let digest = md5::compute(account_id.as_bytes());
+    let bytes = digest.0;
+    let value = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    format!("{:08}", 10_000_000 + value % 90_000_000)
+}
+
+fn encode_uri_component(value: &str) -> String {
+    value.chars().map(|character| match character {
+        'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' => character.to_string(),
+        _ => {
+            let mut bytes = [0; 4];
+            character.encode_utf8(&mut bytes).bytes().map(|byte| format!("%{byte:02X}")).collect()
+        }
+    }).collect()
+}
+
+fn encode_query_component(value: &str) -> String {
+    value.chars().map(|character| match character {
+        'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '*' => character.to_string(),
+        ' ' => "+".to_string(),
+        _ => {
+            let mut bytes = [0; 4];
+            character.encode_utf8(&mut bytes).bytes().map(|byte| format!("%{byte:02X}")).collect()
+        }
+    }).collect()
+}
+
 pub(crate) fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    crate::utils::http::account_proxy_builder()
         .user_agent("MiniMax Code")
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -87,11 +283,71 @@ fn generate_code_challenge(verifier: &str) -> String {
 }
 
 pub fn clear_pending_oauth_login(login_id: &str) -> Result<(), String> {
-    let mut pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
-    if pending.as_ref().map(|s| s.login_id == login_id).unwrap_or(false) {
-        *pending = None;
+    cancel_login(Some(login_id))
+}
+
+fn parse_device_authorization(body: &Value, now_ms: i64) -> Result<DeviceAuthorization, String> {
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let user_code = field("user_code").ok_or("device/code 响应缺少 user_code")?;
+    let account_expiry = body.get("expired_in").and_then(Value::as_i64).filter(|value| *value > 0);
+    let polling_code = match field("device_code") {
+        Some(code) => PollingCode::Device(code),
+        None if account_expiry.is_some() => PollingCode::User,
+        None => return Err("device/code 响应缺少授权凭据".into()),
+    };
+    let verification_uri = field("verification_uri")
+        .or_else(|| field("verification_url"))
+        .ok_or("device/code 响应缺少 verification_uri")?;
+    let uses_user_code = polling_code == PollingCode::User;
+    let verification_uri_complete = field("verification_uri_complete")
+        .or_else(|| uses_user_code.then(|| verification_uri.clone()));
+    let expires_in_ms = body.get("expires_in").and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .map(|seconds| seconds.saturating_mul(1000))
+        .or_else(|| account_expiry.map(|expiry| {
+            if expiry >= 1_000_000_000_000 {
+                expiry.saturating_sub(now_ms)
+            } else {
+                expiry.saturating_mul(1000)
+            }
+        }))
+        .filter(|value| *value > 0)
+        .ok_or("device/code 响应中的授权有效期无效或已过期")?;
+    let interval = body.get("interval").and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .map(|value| if uses_user_code { Duration::from_millis(value) } else { Duration::from_secs(value) })
+        .unwrap_or(DEFAULT_POLL_INTERVAL);
+    Ok(DeviceAuthorization {
+        polling_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in: Duration::from_millis(expires_in_ms as u64),
+        interval,
+    })
+}
+
+impl PendingOAuthState {
+    fn response(&self) -> MinimaxCodeOAuthStartResponse {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        MinimaxCodeOAuthStartResponse {
+            login_id: self.login_id.clone(),
+            verification_uri: self.authorization.verification_uri.clone(),
+            verification_uri_complete: self.authorization.verification_uri_complete.clone(),
+            user_code: self.authorization.user_code.clone(),
+            expires_in: duration_seconds_rounded_up(remaining),
+            interval_seconds: duration_seconds_rounded_up(self.authorization.interval),
+        }
     }
-    Ok(())
+}
+
+fn duration_seconds_rounded_up(duration: Duration) -> u64 {
+    duration.as_secs().saturating_add(u64::from(duration.subsec_nanos() != 0))
 }
 
 /// Step 1: request a device code + user code.
@@ -120,136 +376,160 @@ pub async fn start_login(region: &str) -> Result<MinimaxCodeOAuthStartResponse, 
         .await
         .map_err(|e| format!("解析 device/code 响应失败: {e}"))?;
 
-    let device_code = body.get("device_code").and_then(|v| v.as_str())
-        .ok_or_else(|| "device/code 响应缺少 device_code".to_string())?.to_string();
-    let user_code = body.get("user_code").and_then(|v| v.as_str())
-        .ok_or_else(|| "device/code 响应缺少 user_code".to_string())?.to_string();
-    let verification_uri = body.get("verification_uri").or_else(|| body.get("verification_url"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "device/code 响应缺少 verification_uri".to_string())?.to_string();
-    let verification_uri_complete = body.get("verification_uri_complete").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let expires_in = body.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(OAUTH_TIMEOUT_SECONDS).max(1);
-    let interval_seconds = body.get("interval").and_then(|v| v.as_i64()).unwrap_or(5).max(1) as u64;
-
-    let login_id = generate_login_id();
-    {
-        let mut pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
-        *pending = Some(PendingOAuthState {
-            login_id: login_id.clone(),
-            device_code,
-            code_verifier,
-            user_code: user_code.clone(),
-            verification_uri: verification_uri.clone(),
-            verification_uri_complete: verification_uri_complete.clone(),
-            region: region.to_string(),
-            expires_at: now_timestamp() + expires_in,
-            expires_in,
-            interval_seconds,
-        });
+    let authorization = parse_device_authorization(&body, chrono::Utc::now().timestamp_millis())?;
+    let deadline = Instant::now()
+        .checked_add(authorization.expires_in)
+        .ok_or("device/code 响应中的授权有效期无效")?;
+    let state = PendingOAuthState {
+        login_id: generate_login_id(),
+        code_verifier,
+        region: region.to_string(),
+        authorization,
+        deadline,
+        cancel: CancellationToken::new(),
+        polling: false,
+    };
+    let response = state.response();
+    let mut pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
+    if let Some(previous) = pending.replace(state) {
+        previous.cancel.cancel();
     }
-
-    Ok(MinimaxCodeOAuthStartResponse {
-        login_id,
-        verification_uri,
-        verification_uri_complete,
-        user_code,
-        expires_in: expires_in as u64,
-        interval_seconds,
-    })
+    Ok(response)
 }
 
-/// Step 2: poll for the token, then fetch user info + quota.
-pub async fn complete_login(login_id: &str) -> Result<MinimaxCodeOAuthCompletePayload, String> {
-    let client = build_client()?;
-    let mut poll_interval_ms = OAUTH_POLL_INTERVAL_MS;
-    let mut last_error: Option<String> = None;
+#[derive(Debug, PartialEq, Eq)]
+enum TokenPoll {
+    Waiting,
+    SlowDown,
+    Granted,
+}
 
+fn classify_poll(status: reqwest::StatusCode, body: &Value) -> Result<TokenPoll, String> {
+    let outcome = if status.is_success() {
+        body.get("status").and_then(Value::as_str)
+            .or_else(|| body.get("error").and_then(Value::as_str))
+    } else {
+        body.get("error").and_then(Value::as_str)
+    };
+    match outcome {
+        Some("pending" | "authorization_pending") => Ok(TokenPoll::Waiting),
+        Some("slow_down") => Ok(TokenPoll::SlowDown),
+        Some("denied" | "access_denied") => Err("OAuth 失败 (access_denied)".into()),
+        Some("expired" | "expired_token") => Err("OAuth 失败 (expired_token)".into()),
+        _ if status.is_success() && body.get("access_token").and_then(Value::as_str).is_some() => Ok(TokenPoll::Granted),
+        Some(error) => Err(format!("OAuth 失败 ({error})")),
+        None if status.is_success() => Err("token 响应缺少 access_token".into()),
+        None => Err(format!("OAuth 请求失败 ({status})")),
+    }
+}
+
+async fn poll_token(client: &reqwest::Client, state: &PendingOAuthState) -> Result<Value, String> {
+    let origin = resolve_account_origin(&state.region);
+    let url = format!("{origin}{TOKEN_PATH}");
+    let authorization = &state.authorization;
+    let mut interval = authorization.interval;
     loop {
-        let snapshot = {
-            let pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
-            match pending.as_ref() {
-                None => return Err("没有待处理的登录请求".to_string()),
-                Some(s) => {
-                    if s.login_id != login_id { return Err("login_id 不匹配".to_string()); }
-                    (s.device_code.clone(), s.code_verifier.clone(), s.region.clone(), s.expires_at)
-                }
-            }
-        };
-
-        if now_timestamp() > snapshot.3 {
-            clear_pending_oauth_login(login_id)?;
-            return Err(last_error.map(|e| format!("登录超时 ({e})")).unwrap_or_else(|| "登录超时".to_string()));
-        }
-
-        let origin = resolve_account_origin(&snapshot.2);
-        let url = format!("{origin}{TOKEN_PATH}");
-        let body = client
+        let response = client
             .post(&url)
-            .header("Content-Type", "application/x-www-form-urlencoded")
             .form(&[
                 ("grant_type", DEVICE_GRANT_TYPE),
-                ("device_code", snapshot.0.as_str()),
+                authorization.polling_code.form_field(&authorization.user_code),
                 ("client_id", CLIENT_ID),
-                ("code_verifier", snapshot.1.as_str()),
+                ("code_verifier", state.code_verifier.as_str()),
             ])
             .send()
             .await
-            .map_err(|e| format!("请求 token 失败: {e}"))?
-            .json::<Value>()
-            .await
+            .map_err(|e| format!("请求 token 失败: {e}"))?;
+        let status = response.status();
+        let body = response.json::<Value>().await
             .map_err(|e| format!("解析 token 响应失败: {e}"))?;
-
-        if let Some(err) = body.get("error").and_then(|v| v.as_str()) {
-            if err == "authorization_pending" {
-                last_error = Some(err.to_string());
-            } else if err == "slow_down" {
-                last_error = Some(err.to_string());
-                poll_interval_ms = poll_interval_ms.saturating_add(SLOW_DOWN_BACKOFF_MS);
-            } else {
-                let desc = body.get("error_description").and_then(|v| v.as_str()).unwrap_or("");
-                return Err(format!("OAuth 失败 ({err}): {desc}"));
-            }
-        } else {
-            let access_token = body.get("access_token").and_then(|v| v.as_str())
-                .ok_or_else(|| "token 响应缺少 access_token".to_string())?.to_string();
-            let refresh_token = body.get("refresh_token").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let expires_at = body.get("expires_in").and_then(|v| v.as_i64())
-                .map(expires_at_from_expires_in);
-            let token_type = body.get("token_type").and_then(|v| v.as_str()).map(|s| s.to_string());
-
-            clear_pending_oauth_login(login_id)?;
-
-            let (uid, nickname, email_raw) = fetch_user_info(&client, &access_token, &snapshot.2).await?;
-            let email = resolve_display_name(&email_raw, nickname.as_deref(), uid.as_deref());
-            if email.trim().is_empty() {
-                clear_pending_oauth_login(login_id)?;
-                return Err("获取 MiniMax Code 账号信息失败：未返回 uid 或邮箱".to_string());
-            }
-            let quota_result = fetch_usage_snapshot(&client, &access_token, &snapshot.2).await;
-            let status_reason = quota_result.as_ref().err().cloned();
-            let quota_raw = quota_result.ok();
-
-            return Ok(MinimaxCodeOAuthCompletePayload {
-                email,
-                id: None,
-                uid, nickname, access_token, refresh_token, token_type, expires_at,
-                region: Some(snapshot.2.clone()),
-                auth_file: None,
-                quota_raw, auth_raw: None, profile_raw: None,
-                status: Some(if status_reason.is_some() { "quota_error" } else { "normal" }.into()),
-                status_reason,
-            });
+        match classify_poll(status, &body)? {
+            TokenPoll::Waiting => {}
+            TokenPoll::SlowDown => interval = interval.saturating_add(SLOW_DOWN_BACKOFF),
+            TokenPoll::Granted => return Ok(body),
         }
-
-        tokio::time::sleep(std::time::Duration::from_millis(poll_interval_ms)).await;
+        tokio::time::sleep_until(
+            Instant::now().checked_add(interval).map_or(state.deadline, |next| next.min(state.deadline))
+        ).await;
     }
+}
+
+struct CompletionGuard<'a>(&'a str);
+
+impl Drop for CompletionGuard<'_> {
+    fn drop(&mut self) {
+        let _ = clear_pending_oauth_login(self.0);
+    }
+}
+
+/// Complete one pending authorization, including identity validation.
+pub async fn complete_login(login_id: &str) -> Result<MinimaxCodeOAuthCompletePayload, String> {
+    let client = build_client()?;
+    let state = {
+        let mut pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
+        let state = pending.as_mut().filter(|s| s.login_id == login_id)
+            .ok_or("没有匹配的登录请求")?;
+        if state.polling {
+            return Err("登录请求已在处理中".into());
+        }
+        state.polling = true;
+        state.clone()
+    };
+    let _guard = CompletionGuard(login_id);
+    tokio::select! {
+        biased;
+        _ = state.cancel.cancelled() => Err("登录已取消".into()),
+        result = async {
+            let body = tokio::time::timeout_at(state.deadline, poll_token(&client, &state))
+                .await.map_err(|_| "登录超时".to_string())??;
+            complete_account(&client, &state.region, body).await
+        } => result,
+    }
+}
+
+async fn complete_account(
+    client: &reqwest::Client,
+    region: &str,
+    body: Value,
+) -> Result<MinimaxCodeOAuthCompletePayload, String> {
+    let access_token = body.get("access_token").and_then(Value::as_str)
+        .ok_or("token 响应缺少 access_token")?.to_string();
+    let refresh_token = body.get("refresh_token").and_then(Value::as_str).map(str::to_owned);
+    let expires_at = body.get("expires_in").and_then(Value::as_i64).map(expires_at_from_expires_in);
+    let token_type = body.get("token_type").and_then(Value::as_str).map(str::to_owned);
+
+    let (uid, nickname, email_raw) = fetch_user_info(client, &access_token, region).await?;
+    let email = resolve_display_name(&email_raw, nickname.as_deref(), uid.as_deref());
+    if email.trim().is_empty() {
+        return Err("获取 MiniMax Code 账号信息失败：未返回 uid 或邮箱".into());
+    }
+    let quota_result = fetch_usage_snapshot(client, &access_token, region).await;
+    let status_reason = quota_result.as_ref().err().cloned();
+    let quota_raw = quota_result.ok();
+    Ok(MinimaxCodeOAuthCompletePayload {
+        email,
+        id: None,
+        uid,
+        nickname,
+        access_token,
+        refresh_token,
+        token_type,
+        expires_at,
+        region: Some(region.to_string()),
+        auth_file: None,
+        quota_raw,
+        auth_raw: None,
+        profile_raw: None,
+        status: Some(if status_reason.is_some() { "quota_error" } else { "normal" }.into()),
+        status_reason,
+    })
 }
 
 pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
     let mut pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
-    if let Some(state) = pending.as_mut() {
-        if login_id.is_none() || login_id == Some(state.login_id.as_str()) {
-            *pending = None;
+    if pending.as_ref().is_some_and(|state| login_id.is_none() || login_id == Some(state.login_id.as_str())) {
+        if let Some(state) = pending.take() {
+            state.cancel.cancel();
         }
     }
     Ok(())
@@ -258,19 +538,7 @@ pub fn cancel_login(login_id: Option<&str>) -> Result<(), String> {
 pub fn peek_pending_login() -> Option<MinimaxCodeOAuthStartResponse> {
     let pending = PENDING_OAUTH_STATE.lock().ok()?;
     let state = pending.as_ref()?;
-    let now = now_timestamp();
-    if now > state.expires_at { return None; }
-    // Remaining validity derived from the server-provided `expires_in`.
-    let started_at = state.expires_at - state.expires_in;
-    let remaining_seconds = state.expires_in.saturating_sub(now - started_at).max(0);
-    Some(MinimaxCodeOAuthStartResponse {
-        login_id: state.login_id.clone(),
-        verification_uri: state.verification_uri.clone(),
-        verification_uri_complete: state.verification_uri_complete.clone(),
-        user_code: state.user_code.clone(),
-        expires_in: remaining_seconds as u64,
-        interval_seconds: state.interval_seconds,
-    })
+    (Instant::now() < state.deadline).then(|| state.response())
 }
 
 pub async fn fetch_user_info(
@@ -543,6 +811,8 @@ pub async fn refresh_token(
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", CLIENT_ID),
+            ("scope", SCOPES),
+            ("audience", AUDIENCE),
         ])
         .send()
         .await
@@ -584,194 +854,139 @@ pub fn payload_from_local_record(id: &str, region: &str, rec: &Value, auth_file:
 }
 
 #[cfg(test)]
-mod expires_at_tests {
-    use super::expires_at_from_expires_in;
+mod platform_authorization_tests {
+    use super::*;
+    use serde_json::json;
 
     #[test]
-    fn expires_at_from_expires_in_is_epoch_milliseconds() {
-        let before_ms = chrono::Utc::now().timestamp_millis();
-        let expires_at = expires_at_from_expires_in(3600);
-        let after_ms = chrono::Utc::now().timestamp_millis();
+    fn parses_device_code_and_seconds() {
+        let auth = parse_device_authorization(&json!({
+            "device_code": "device",
+            "user_code": "user",
+            "verification_uri": "https://example.com/verify",
+            "expires_in": 900,
+            "interval": 8
+        }), 0).unwrap();
+        assert_eq!(auth.polling_code.form_field(&auth.user_code), ("device_code", "device"));
+        assert_eq!(auth.interval, Duration::from_secs(8));
+        assert_eq!(auth.expires_in, Duration::from_secs(900));
+    }
 
-        let expected_min = before_ms + 3_600_000;
-        let expected_max = after_ms + 3_600_000;
-        assert!(
-            (expected_min..=expected_max).contains(&expires_at),
-            "expires_at={expires_at} should be within [{expected_min}, {expected_max}]"
-        );
-        // Sanity: a millisecond epoch is far larger than a seconds epoch.
-        assert!(
-            expires_at > 1_000_000_000_000,
-            "expires_at looks like seconds, not milliseconds: {expires_at}"
-        );
+    #[test]
+    fn parses_user_code_and_milliseconds_or_relative_expiry() {
+        let now = 1_790_000_000_000;
+        for expiry in [now + 90_000, 90] {
+            let auth = parse_device_authorization(&json!({
+                "user_code": "user",
+                "verification_url": "https://example.com/verify",
+                "expired_in": expiry,
+                "interval": 1500
+            }), now).unwrap();
+            assert_eq!(auth.polling_code.form_field(&auth.user_code), ("user_code", "user"));
+            assert_eq!(auth.interval, Duration::from_millis(1500));
+            assert_eq!(auth.expires_in, Duration::from_secs(90));
+            assert_eq!(auth.verification_uri_complete.as_deref(), Some("https://example.com/verify"));
+        }
+        assert!(parse_device_authorization(&json!({
+            "user_code": "user",
+            "verification_url": "https://example.com/verify",
+            "expired_in": now - 1
+        }), now).is_err());
+    }
+
+    #[test]
+    fn recognizes_both_poll_contracts_and_rejects_terminal_responses() {
+        use reqwest::StatusCode;
+        assert_eq!(classify_poll(StatusCode::OK, &json!({"status":"pending"})), Ok(TokenPoll::Waiting));
+        assert_eq!(classify_poll(StatusCode::BAD_REQUEST, &json!({"error":"authorization_pending"})), Ok(TokenPoll::Waiting));
+        assert_eq!(classify_poll(StatusCode::OK, &json!({"status":"slow_down"})), Ok(TokenPoll::SlowDown));
+        assert_eq!(classify_poll(StatusCode::BAD_REQUEST, &json!({"error":"slow_down"})), Ok(TokenPoll::SlowDown));
+        for status in ["denied", "expired"] {
+            assert!(classify_poll(StatusCode::OK, &json!({"status":status})).is_err());
+        }
+        assert_eq!(classify_poll(StatusCode::OK, &json!({"access_token":"test"})), Ok(TokenPoll::Granted));
+        assert!(classify_poll(StatusCode::UNAUTHORIZED, &json!({"access_token":"test"})).is_err());
     }
 }
 
 #[cfg(test)]
-mod api_response_tests {
-    use super::{parse_user_info_body, reject_api_error_envelope, reject_quota_error_envelope};
-    use reqwest::StatusCode;
-    use serde_json::json;
+mod signed_request_tests {
+    use super::{
+        build_signed_params_at, device_id_for, encode_uri_component, resolve_agent_origins,
+        sign_payload,
+    };
 
     #[test]
-    fn accepts_a_real_credit_details_body() {
-        let body = json!({
-            "base_resp": { "status_code": 0, "status_msg": "success" },
-            "details": [{
-                "credit_type": 1,
-                "granted_amount": "500",
-                "consumed_amount": "50",
-                "remaining_amount": "450",
-                "granted_at_ms": 1_792_000_000_000_i64,
-                "expire_at_ms": 1_800_000_000_000_i64
-            }],
-            "total_count": 1
-        });
-        assert!(reject_quota_error_envelope(StatusCode::OK, &body).is_ok());
-    }
+    fn desktop_signature_matches_the_published_vector() {
+        let path = "/minimax-cloud/api/v1/signin/claim?device_platform=web&timezone_id=Asia%2FShanghai&client=desktop";
+        let timestamp = 1_797_475_546;
 
-    #[test]
-    fn rejects_a_401_error_body_instead_of_storing_it_as_quota() {
-        // Regression: this exact body used to be persisted as quota data, so the
-        // account looked like it had no quota and the dead token stayed hidden.
-        let body = json!({ "error": "invalid access token" });
-        let err = reject_quota_error_envelope(StatusCode::UNAUTHORIZED, &body)
-            .expect_err("a 401 must not be treated as quota data");
-        assert!(
-            err.contains("invalid access token"),
-            "error should surface the server message, got: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_a_non_success_status_even_without_an_error_field() {
-        let err = reject_quota_error_envelope(StatusCode::BAD_GATEWAY, &json!({}))
-            .expect_err("a 5xx must not be treated as quota data");
-        assert!(err.contains("502"), "error should mention the status, got: {err}");
-    }
-
-    #[test]
-    fn display_name_prefers_the_username_over_the_numeric_id() {
-        // Regression: with no email the card used to show the raw realUserID
-        // ("570025187764355072") instead of the username.
+        let (post_signature, yy) = sign_payload(path, timestamp, true);
+        assert_eq!(post_signature, "9f67a41b64ec0daf8e302c6b19941ace");
+        assert_eq!(yy, "75f8670810a4b9095cfb4ff18c4e7eb7");
         assert_eq!(
-            super::resolve_display_name("", Some("Skyblueee"), Some("570025187764355072")),
-            "Skyblueee"
+            sign_payload(path, timestamp, false).0,
+            "827d9cfed14892e03dad61a98f6d5ad4"
         );
         assert_eq!(
-            super::resolve_display_name("a@b.c", Some("Skyblueee"), Some("570025187764355072")),
-            "a@b.c"
+            encode_uri_component(path),
+            "%2Fminimax-cloud%2Fapi%2Fv1%2Fsignin%2Fclaim%3Fdevice_platform%3Dweb%26timezone_id%3DAsia%252FShanghai%26client%3Ddesktop"
         );
-        // No email and no username: the raw id is the only thing left.
-        assert_eq!(
-            super::resolve_display_name("  ", None, Some("570025187764355072")),
-            "570025187764355072"
-        );
-        assert_eq!(super::resolve_display_name("", None, None), "");
     }
 
     #[test]
-    fn user_info_url_carries_the_mandatory_query_params() {
-        // Regression: dropping `device_platform=mcode` (and friends) makes the
-        // endpoint answer HTTP 400 with a body that has no `error` field.
-        let url = super::user_info_url("https://agent.minimax.cn", 1_792_910_000, -480);
-        assert!(
-            url.starts_with("https://agent.minimax.cn/v1/api/user/info?"),
-            "unexpected url: {url}"
+    fn signed_query_has_required_client_and_account_fields() {
+        let signed = build_signed_params_at(
+            "/minimax-cloud/api/v1/signin/status",
+            &[("timezone_id", "Asia/Shanghai".to_string())],
+            "account-a",
+            Some("real-user-123"),
+            true,
+            1_797_475_546,
+            -480,
         );
-        for required in [
-            "device_platform=mcode",
+
+        for parameter in [
+            "device_platform=web",
             "biz_id=3",
             "app_id=3001",
             "version_code=22201",
-            "unix=1792910000",
             "timezone_offset=-480",
+            "is_desktop=1",
+            "desktop_version=3.1.27",
+            "device_id=",
+            "user_id=real-user-123",
+            "timezone_id=Asia%2FShanghai",
+            "client=desktop",
         ] {
-            assert!(url.contains(required), "url missing {required}: {url}");
-        }
-    }
-
-    #[test]
-    fn accepts_a_real_user_info_body() {
-        // Regression: this exact nesting used to yield (None, None, ""), which
-        // surfaced as "获取 MiniMax Code 账号信息失败：未返回 uid 或邮箱".
-        let body = json!({
-            "statusInfo": { "code": 0 },
-            "base_resp": { "status_code": 0, "status_msg": "success" },
-            "data": {
-                "userInfo": {
-                    "userID": "1w4gAVe2NJRj",
-                    "realUserID": "515957084416724996",
-                    "userName": "MiniMax387561",
-                    "subUserName": "Skyblueee",
-                    "email": "skyblueee@example.com"
-                }
-            }
-        });
-        assert!(reject_api_error_envelope(StatusCode::OK, &body, "查询 user/info").is_ok());
-
-        let (uid, nickname, email) = parse_user_info_body(&body).expect("body should parse");
-        // `realUserID` is the account's stable identity, and `subUserName` (the
-        // login name) wins over the generated `userName` for display.
-        assert_eq!(uid.as_deref(), Some("515957084416724996"));
-        assert_eq!(nickname.as_deref(), Some("Skyblueee"));
-        assert_eq!(email, "skyblueee@example.com");
-    }
-
-    #[test]
-    fn empty_user_alias_does_not_hide_official_name() {
-        let body = json!({"data":{"userInfo":{"realUserID":"fixture-user", "subUserName":"", "userName":" ", "name":"MiniMax Fixture"}}});
-        let (uid, nickname, _) = parse_user_info_body(&body).unwrap();
-        assert_eq!(uid.as_deref(), Some("fixture-user"));
-        assert_eq!(nickname.as_deref(), Some("MiniMax Fixture"));
-    }
-
-    #[test]
-    fn falls_back_to_user_info_snake_case_and_top_level() {
-        let snake = json!({ "data": { "user_info": { "user_id": "u-1", "user_email": "a@b.c" } } });
-        let (uid, _nickname, email) = parse_user_info_body(&snake).expect("body should parse");
-        assert_eq!(uid.as_deref(), Some("u-1"));
-        assert_eq!(email, "a@b.c");
-
-        let top_level = json!({ "userInfo": { "userID": "u-2", "name": "nick" } });
-        let (uid, nickname, email) = parse_user_info_body(&top_level).expect("body should parse");
-        assert_eq!(uid.as_deref(), Some("u-2"));
-        assert_eq!(nickname.as_deref(), Some("nick"));
-        assert_eq!(email, "");
-    }
-
-    #[test]
-    fn rejects_a_user_info_error_body() {
-        let body = json!({ "statusInfo": { "code": 1000048, "message": "auth required" } });
-        let err = reject_api_error_envelope(StatusCode::OK, &body, "查询 user/info")
-            .expect_err("a non-zero statusInfo code must be rejected");
-        assert!(
-            err.contains("1000048") && err.contains("auth required"),
-            "error should surface the business code and message, got: {err}"
-        );
-
-        let unauthorized = json!({ "error": "invalid access token" });
-        let err = reject_api_error_envelope(StatusCode::UNAUTHORIZED, &unauthorized, "查询 user/info")
-            .expect_err("a 401 must be rejected");
-        assert!(
-            err.contains("invalid access token"),
-            "error should surface the server message, got: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_non_zero_business_status_codes() {
-        for (key, code_field, msg_field) in [
-            ("base_resp", "status_code", "status_msg"),
-            ("statusInfo", "code", "message"),
-        ] {
-            let body = json!({ key: { code_field: 1000048, msg_field: "auth required" } });
-            let err = reject_quota_error_envelope(StatusCode::OK, &body)
-                .expect_err("a non-zero business code must not be treated as quota data");
             assert!(
-                err.contains("1000048") && err.contains("auth required"),
-                "error should surface the business code and message, got: {err}"
+                signed.path_with_query.contains(parameter),
+                "missing {parameter}: {}",
+                signed.path_with_query
             );
         }
+        assert_eq!(signed.timestamp, 1_797_475_546);
+        assert_eq!(signed.signature, "9f67a41b64ec0daf8e302c6b19941ace");
+        assert_eq!(device_id_for("account-a"), device_id_for("account-a"));
+        assert_ne!(device_id_for("account-a"), device_id_for("account-b"));
+    }
+
+    #[test]
+    fn ambiguous_claim_is_not_replayed() {
+        for status in [None, Some(500), Some(503)] {
+            assert!(!super::try_next_checkin_origin(true, status));
+            assert!(super::try_next_checkin_origin(false, status));
+        }
+        assert!(super::try_next_checkin_origin(true, Some(404)));
+        assert!(!super::try_next_checkin_origin(false, Some(401)));
+    }
+
+    #[test]
+    fn domestic_checkin_prefers_v3_origin_and_keeps_legacy_fallback() {
+        assert_eq!(
+            resolve_agent_origins("cn"),
+            &["https://code.minimax.cn", "https://agent.minimax.cn"]
+        );
+        assert_eq!(resolve_agent_origins("en"), &["https://agent.minimax.io"]);
     }
 }

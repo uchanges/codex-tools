@@ -27,9 +27,14 @@ pub struct ChatStreamAdapter {
     tools: BTreeMap<usize, Tool>,
     service_tier: Option<Value>,
     item_indices: BTreeMap<String, usize>,
+    wire_indices: BTreeMap<usize, usize>,
+    next_output: usize,
     last_tool: Option<usize>,
     text_offsets: BTreeMap<(usize, usize), i64>,
     text_chars: i64,
+    commentary: BTreeSet<usize>,
+    last_message: Option<usize>,
+    last_reasoning: Option<usize>,
     citations: BTreeSet<String>,
     images: BTreeMap<String, [u8; 32]>,
 }
@@ -46,15 +51,37 @@ impl ChatStreamAdapter {
             tools: BTreeMap::new(),
             service_tier: None,
             item_indices: BTreeMap::new(),
+            wire_indices: BTreeMap::new(),
+            next_output: 0,
             last_tool: None,
             text_offsets: BTreeMap::new(),
             text_chars: 0,
+            commentary: BTreeSet::new(),
+            last_message: None,
+            last_reasoning: None,
             citations: BTreeSet::new(),
             images: BTreeMap::new(),
         }
     }
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+    fn output_index(&mut self, id: Option<&str>, wire: Option<usize>) -> usize {
+        let index = id
+            .and_then(|id| self.item_indices.get(id).copied())
+            .or_else(|| wire.and_then(|index| self.wire_indices.get(&index).copied()))
+            .unwrap_or_else(|| {
+                let index = self.next_output;
+                self.next_output += 1;
+                index
+            });
+        if let Some(id) = id {
+            self.item_indices.entry(id.to_owned()).or_insert(index);
+        }
+        if let Some(wire) = wire {
+            self.wire_indices.entry(wire).or_insert(index);
+        }
+        index
     }
     fn chunk(&self, delta: Value, reason: Option<&str>) -> Value {
         let choice = if self.context.flavor == ChatFlavor::Completions {
@@ -83,7 +110,7 @@ impl ChatStreamAdapter {
             .text
             .entry((output, part, key.to_string()))
             .or_default();
-        let suffix = if full {
+        let mut suffix = if full {
             value
                 .strip_prefix(entry.as_str())
                 .ok_or_else(|| upstream_error("Final response text disagrees with streamed text"))?
@@ -92,23 +119,31 @@ impl ChatStreamAdapter {
             value.to_string()
         };
         entry.push_str(&suffix);
+        if suffix.is_empty() { return Ok(None); }
+        // Track the original wire text for deduplication. Separators are only
+        // part of the downstream rendering, including its citation offsets.
+        let key = if key == "content" && self.commentary.contains(&output) {
+            "reasoning_content"
+        } else { key };
         if key == "content" {
+            let length = suffix.chars().count() as i64;
+            if self.last_message.replace(output).is_some_and(|last| last != output) {
+                suffix.insert_str(0, "\n\n");
+                self.text_chars += 2;
+            }
             self.text_offsets
                 .entry((output, part))
                 .or_insert(self.text_chars);
-            self.text_chars += suffix.chars().count() as i64;
+            self.text_chars += length;
+        } else if matches!(key, "reasoning_content" | "reasoning_text") {
+            if self.last_reasoning.replace(output).is_some_and(|last| last != output
+                && (self.commentary.contains(&last) || self.commentary.contains(&output))) {
+                suffix.insert_str(0, "\n\n");
+            }
         }
-        if suffix.is_empty() {
-            Ok(None)
-        } else {
-            let mut delta = json!({});
-            delta[if key == "reasoning_text" {
-                "reasoning_content"
-            } else {
-                key
-            }] = json!(suffix);
-            Ok(Some(self.chunk(delta, None)))
-        }
+        let mut delta = json!({});
+        delta[if key == "reasoning_text" { "reasoning_content" } else { key }] = json!(suffix);
+        Ok(Some(self.chunk(delta, None)))
     }
     fn tool(
         &mut self,
@@ -146,7 +181,7 @@ impl ChatStreamAdapter {
             .get(if tool.custom { "input" } else { "arguments" })
             .and_then(Value::as_str)
             .unwrap_or(if full { &tool.arguments } else { "" });
-        let suffix = if full {
+        let mut suffix = if full {
             value.strip_prefix(&tool.arguments).ok_or_else(|| {
                 upstream_error("Final tool arguments disagree with streamed arguments")
             })?
@@ -197,6 +232,7 @@ impl ChatStreamAdapter {
                 result.extend(self.tool(output, item, full)?)
             }
             Some("message") => {
+                if item["phase"] == "commentary" { self.commentary.insert(output); }
                 for (part, content) in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -205,7 +241,7 @@ impl ChatStreamAdapter {
                     .enumerate()
                 {
                     let (key, value) = match content.get("type").and_then(Value::as_str) {
-                        Some("output_text") => ("content", content.get("text")),
+                        Some("output_text" | "text") => ("content", content.get("text")),
                         Some("refusal") => ("refusal", content.get("refusal")),
                         _ => continue,
                     };
@@ -285,6 +321,7 @@ impl ChatStreamAdapter {
         index: usize,
         part: usize,
     ) -> Result<Option<Value>, ServiceError> {
+        if self.commentary.contains(&index) { return Ok(None); }
         let mut offset = self.text_offsets.get(&(index, part)).copied().unwrap_or(0);
         let mut annotations = Vec::new();
         for value in [
@@ -358,24 +395,21 @@ impl ChatStreamAdapter {
         }
         let item_id = event["item_id"]
             .as_str()
-            .or_else(|| event.pointer("/item/id").and_then(Value::as_str));
-        let index = event["output_index"]
+            .or_else(|| event.pointer("/item/id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty());
+        let wire_index = event["output_index"]
             .as_u64()
-            .map(|index| index as usize)
-            .or_else(|| item_id.and_then(|id| self.item_indices.get(id).copied()))
-            .or_else(|| {
-                if kind.contains("arguments") || kind.contains("tool_call_input") {
-                    self.last_tool
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        if let Some(id) = item_id {
-            if !self.item_indices.contains_key(id) {
-                self.item_indices.insert(id.to_owned(), index);
+            .and_then(|index| usize::try_from(index).ok());
+        let index = match (item_id, wire_index) {
+            (None, None) if kind.contains("arguments") || kind.contains("tool_call_input") => {
+                self.last_tool.unwrap_or_else(|| self.output_index(None, Some(0)))
             }
-        }
+            (None, None) if matches!(kind,
+                "response.created" | "response.queued" | "response.in_progress"
+                | "response.completed" | "response.incomplete") => 0,
+            (None, None) => self.output_index(None, Some(0)),
+            (id, wire) => self.output_index(id, wire),
+        };
         let part = event
             .get("content_index")
             .or_else(|| event.get("summary_index"))
@@ -476,8 +510,12 @@ impl ChatStreamAdapter {
                     .flatten()
                     .enumerate()
                 {
-                    chunks.extend(self.item(i, item, true)?);
-                    if let Some(annotation) = self.annotations(&json!({"item":item}), i, 0)? {
+                    let index = self.output_index(
+                        item["id"].as_str().filter(|id| !id.is_empty()),
+                        Some(i),
+                    );
+                    chunks.extend(self.item(index, item, true)?);
+                    if let Some(annotation) = self.annotations(&json!({"item":item}), index, 0)? {
                         chunks.push(annotation);
                     }
                 }

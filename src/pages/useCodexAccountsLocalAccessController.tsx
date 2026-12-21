@@ -2,30 +2,40 @@ import { useCodexLocalAccessPortRecovery } from "../components/codex/CodexLocalA
 import { summarizeAccountPoolHealth } from "../components/codex/codexLocalAccessModalModel";
 import { reuseCodexServiceJoin } from "../utils/codexServiceJoin";
 import { listChatGptPlanAccounts, chatGptPlanErrorKey } from "../services/chatgptPlanService";
-import { CodexAccountOfficialBadge } from "../components/codex/CodexOfficialBadge";
 import { isCodexChatgptPlanAccount } from "../types/codex";
 import { canChooseCodexServiceAuthorization } from "../utils/codexAccountServiceNavigation";
-import { useChatGptPlanOverview } from "../hooks/useChatGptPlanOverview";
 import { chatGptPlanSourceMemberIds } from "../utils/chatgptPlanOverview";
 import { getCodexAccountQuotaError } from "../utils/codexProxyRuntimeError";
 import { summarizeCodexInstanceGateways } from "../utils/codexInstanceGatewaySummary";
 import { useState, useEffect, useMemo, useCallback } from "react";
-import { createPortal } from "react-dom";
-import { RefreshCw, X, CircleAlert, Info, Link2 } from "lucide-react";
+import { DiagnosticDialog, DiagnosticStatus, DiagnosticText } from "../components/DiagnosticDialog";
+import { RefreshCw, CircleAlert, Info, Link2 } from "lucide-react";
 import * as codexService from "../services/codexService";
+import { refreshWorkbuddyToken } from "../services/workbuddyService";
+import { useAccountStore } from "../stores/useAccountStore";
+import { useWorkbuddyAccountStore } from "../stores/useWorkbuddyAccountStore";
+import { refreshCodexApiServiceQuotas } from "../utils/codexApiServiceQuotaRefresh";
 import * as codexLocalAccessService from "../services/codexLocalAccessService";
+import { formatAcpCodexError } from "../services/acpCodexService";
 import { presentWindowsOperationError } from "../utils/windowsOperationDialog";
 import { setCodexGroupAccounts, deleteCodexGroup, removeAccountsFromCodexGroup } from "../services/codexAccountGroupService";
-import { formatCodexLoginProvider, getCodexAuthMetadata, getCodexPlanFilterKey, getCodexSubscriptionPresentationForAccount, isCodexApiKeyAccount, isCodexNewApiAccount, isCodexTeamLikePlan, type CodexQuotaErrorInfo } from "../types/codex";
-import { canAddCodexAccountToLocalAccess, filterCodexLocalAccessAccountIds } from "../utils/codexLocalAccessAccounts";
+import { formatCodexLoginProvider, getCodexAuthMetadata, getCodexPlanFilterKey, getCodexSubscriptionPresentationForAccount, isCodexApiKeyAccount, isCodexTeamLikePlan, type CodexQuotaErrorInfo } from "../types/codex";
+import { canAddCodexAccountToLocalAccess } from "../utils/codexLocalAccessAccounts";
+import { antigravityMemberError } from "../utils/antigravityApiServiceAccounts";
+import { acpRuntimeIssue, configureAcpRuntime } from "../utils/acpRuntime";
+import { useCodexApiServiceAccounts } from "../hooks/useCodexApiServiceAccounts";
+import { useCodexAccountOverviewMemberView } from "../hooks/useCodexAccountOverviewMemberView";
+import { saveCodexApiServiceMembers, type CodexApiServiceMemberOptions } from "../utils/codexApiServiceMemberSelection";
 import { extractCodexQuotaErrorCode, extractCodexQuotaErrorStatusCode, isVerboseCodexQuotaErrorMessage, summarizeCodexQuotaErrorMessage } from "../utils/codexQuotaError";
 import { buildCodexAccountPresentation } from "../presentation/platformAccountPresentation";
+import { useStaticCountdownNow } from "../hooks/useStaticCountdownNow";
+import { collectCodexResetTargetMs } from "../utils/staticCountdownClock";
 import { withCodexRemotePresentation } from '../utils/codexRemotePresentation';
 import { isCodexIdTokenReauthReason } from "../utils/codexSwitchAuthFailure";
 import { CODEX_PLAN_BADGE_STYLE_CHANGED_EVENT, getCodexPlanBadgeStyle, type CodexPlanBadgeStyle } from "../utils/codexPreferences";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
-import { DEFAULT_CODEX_INSTANCE_ID } from "../components/codex/CodexLaunchPreviewModal";
+import { DEFAULT_CODEX_INSTANCE_ID, type CodexLaunchPreviewLaunchOptions } from "../components/codex/CodexLaunchPreviewModal";
 import { isCodexLaunchCancelled } from '../utils/codexLaunchCancellation';
 import { isCodexLaunchUnconfirmed } from '../utils/codexLaunchConfirmation';
 import {
@@ -35,10 +45,8 @@ import {
 import type { MultiSelectFilterOption } from "../components/MultiSelectFilterDropdown";
 import type { SingleSelectFilterOption } from "../components/SingleSelectFilterDropdown";
 import type { CodexAccount } from "../types/codex";
-import type { CodexInstanceGatewayView, CodexLocalAccessAddressKind, CodexLocalAccessCustomRoutingRule, CodexLocalAccessImageGenerationPolicy, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope } from "../types/codexLocalAccess";
-import { CODEX_API_SERVICE_BIND_ID } from "../types/instance";
+import type { CodexInstanceGatewayView, CodexLocalAccessAddressKind, CodexLocalAccessCustomRoutingRule, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope } from "../types/codexLocalAccess";
 import { buildCodexOverviewGroupFilterOptions, buildCodexOverviewSortOptions, buildCodexPlanFilterOptions, createCodexOverviewAccountComparator, createCodexPlanFilterCounts, filterAndSortCodexOverviewAccounts, incrementCodexPlanFilterCount, isCodexOverviewAccountAbnormal, isCodexOverviewAccountSubscriptionExpired, isCodexOverviewAccountZeroQuota } from "../utils/codexAccountOverview";
-import { summarizeCodexQuotaPool } from "../utils/codexQuotaPool";
 import { buildValidAccountsFilterOption } from "../utils/accountValidityFilter";
 import { buildPaginationPageSizeStorageKey, usePagination } from "../hooks/usePagination";
 import { CODEX_LOCAL_ACCESS_FALLBACK_BASE_URL, normalizeLocalAccessAddressKind, OAUTH_BINDING_PAGE_SIZE_OPTIONS } from "./codexAccountsControllerModel";
@@ -64,10 +72,8 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
   | "ensureLocalAccessEntryVisible"
   | "fetchAccounts"
   | "fetchCurrentAccount"
-  | "filterTypes"
   | "formatCodexAuthFailureMessage"
   | "groupDeleteConfirm"
-  | "groupFilter"
   | "groupQuickAddGroupId"
   | "launchPreviewInstanceId"
   | "localAccessAddressKind"
@@ -88,7 +94,6 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
   | "quotaErrorDetail"
   | "reloadCodexGroups"
   | "reloadLocalAccessState"
-  | "searchQuery"
   | "selected"
   | "setActiveGroupId"
   | "setAddingLocalAccessAccountId"
@@ -116,11 +121,11 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
   | "setRemovingGroupAccountIds"
   | "setSelected"
   | "setShowLocalAccessHideConfirm"
+  | "showLocalAccessModal"
   | "setShowLocalAccessModal"
   | "sortBy"
   | "sortDirection"
   | "t"
-  | "tagFilter"
 >) {
   const {
     accounts,
@@ -139,10 +144,8 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     ensureLocalAccessEntryVisible,
     fetchAccounts,
     fetchCurrentAccount,
-    filterTypes,
     formatCodexAuthFailureMessage,
     groupDeleteConfirm,
-    groupFilter,
     groupQuickAddGroupId,
     launchPreviewInstanceId,
     localAccessAddressKind,
@@ -163,7 +166,6 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     quotaErrorDetail,
     reloadCodexGroups,
     reloadLocalAccessState,
-    searchQuery,
     selected,
     setActiveGroupId,
     setAddingLocalAccessAccountId,
@@ -191,11 +193,11 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     setRemovingGroupAccountIds,
     setSelected,
     setShowLocalAccessHideConfirm,
+    showLocalAccessModal,
     setShowLocalAccessModal,
     sortBy,
     sortDirection,
     t,
-    tagFilter,
   } = context;
   const [instanceGateways, setInstanceGateways] = useState<
     CodexInstanceGatewayView[]
@@ -285,12 +287,15 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
         summary?: string,
         reauthorizeAccountId?: string,
         title?: string,
+        accountContext?: { id: string; timestamp?: number },
       ) => {
         const text = message.trim();
         if (!text) return;
         const normalizedSummary = summary?.trim();
         setQuotaErrorDetail({
           accountName: accountName.trim() || t("common.unknown", "未知"),
+          accountId: accountContext?.id,
+          timestamp: accountContext?.timestamp,
           title: title?.trim() || undefined,
           summary:
             normalizedSummary && normalizedSummary !== text
@@ -306,6 +311,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     const renderQuotaErrorInline = useCallback(
       (options: {
         accountName: string;
+        accountContext: { id: string; timestamp?: number };
         displayText: string;
         rawMessage: string;
         isVerbose: boolean;
@@ -319,6 +325,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       }) => {
         const {
           accountName,
+          accountContext,
           displayText,
           rawMessage,
           isVerbose,
@@ -360,6 +367,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
                     detailSummary,
                     detailReauthorizeAccountId,
                     detailTitle,
+                    accountContext,
                   )
                 }
                 title={t("codex.quotaError.viewDetails", "查看详情")}
@@ -385,87 +393,36 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
   
     const renderQuotaErrorDetailModal = () => {
       if (!quotaErrorDetail) return null;
-      const clipboardText = quotaErrorDetail.summary
-        ? `${quotaErrorDetail.summary}\n\n${quotaErrorDetail.message}`
-        : quotaErrorDetail.message;
-      return createPortal(
-        <div className="modal-overlay">
-          <div
-            className="modal-content codex-quota-error-detail-modal"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h3>
-                {quotaErrorDetail.title ||
-                  t("codex.quotaError.detailTitle", "错误详情")}
-              </h3>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setQuotaErrorDetail(null)}
-                aria-label={t("common.close", "关闭")}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="modal-body codex-quota-error-detail-body">
-              <div className="codex-quota-error-detail-account">
-                {quotaErrorDetail.accountName}
-              </div>
-              {quotaErrorDetail.summary && (
-                <div className="codex-quota-error-detail-summary">
-                  <Info size={16} />
-                  <span>{quotaErrorDetail.summary}</span>
-                </div>
-              )}
-              <pre className="codex-quota-error-detail-text">
-                {quotaErrorDetail.message}
-              </pre>
-            </div>
-            <div className="modal-footer">
-              {quotaErrorDetail.reauthorizeAccountId && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => {
-                    const account = codexAccountsRef.current.find(
-                      (item) => item.id === quotaErrorDetail.reauthorizeAccountId,
-                    );
-                    setQuotaErrorDetail(null);
-                    if (account) {
-                      openCodexAddModal("oauth", account);
-                    }
-                  }}
-                >
-                  {t("common.reauthorize", "重新授权")}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(clipboardText)
-                    .catch(() => undefined);
-                }}
-              >
-                {t("common.copy", "复制")}
-              </button>
-              <button
-                type="button"
-                className={`btn ${
-                  quotaErrorDetail.reauthorizeAccountId
-                    ? "btn-secondary"
-                    : "btn-primary"
-                }`}
-                onClick={() => setQuotaErrorDetail(null)}
-              >
-                {t("common.close", "关闭")}
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body,
+      const { accountId, accountName, message, timestamp, title, reauthorizeAccountId } = quotaErrorDetail;
+      const account = accountId ? codexAccountsRef.current.find((item) => item.id === accountId) : undefined;
+      const plan = account && buildCodexAccountPresentation(account, t);
+      const status = quotaErrorDetail.summary || summarizeCodexQuotaErrorMessage(message);
+      const canReauthorize = reauthorizeAccountId && codexAccountsRef.current.some((item) => item.id === reauthorizeAccountId);
+      const close = () => setQuotaErrorDetail(null);
+      return (
+        <DiagnosticDialog
+          title={title || t("codex.quotaError.detailTitle")}
+          subjectLabel={accountId ? t("common.shared.columns.account") : undefined}
+          subject={accountName}
+          badge={plan && <span className={`diagnostic-dialog-badge tier-badge codex-account-plan-badge ${plan.planClass}`}>{plan.planLabel}</span>}
+          context={timestamp && timestamp > 0
+            ? <>{t("modals.errors.time")} <time>{new Date(timestamp < 1e12 ? timestamp * 1000 : timestamp).toLocaleString()}</time></>
+            : undefined}
+          copyText={status === message ? message : `${status}\n\n${message}`}
+          primaryAction={canReauthorize ? (
+            <button type="button" className="btn btn-primary" onClick={() => {
+              const target = codexAccountsRef.current.find((item) => item.id === reauthorizeAccountId);
+              close();
+              if (target) openCodexAddModal("oauth", target);
+            }}>
+              {t("common.reauthorize")}
+            </button>
+          ) : undefined}
+          onClose={close}
+        >
+          <DiagnosticStatus title={t("common.failed")}>{status}</DiagnosticStatus>
+          {status !== message && <DiagnosticText label={t("common.diagnosticOriginal")} text={message} />}
+        </DiagnosticDialog>
       );
     };
   
@@ -530,6 +487,9 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       };
     }, []);
   
+    const countdownTargets = useMemo(() => collectCodexResetTargetMs(accounts), [accounts]);
+    const countdownNowMs = useStaticCountdownNow(countdownTargets);
+
     const accountPresentations = useMemo(() => {
       const map = new Map<
         string,
@@ -537,16 +497,16 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       >();
       // planBadgeStyle forces rebuild when quick-settings style changes (event-driven).
       void planBadgeStyle;
-      accounts.forEach((a) => map.set(a.id, buildCodexAccountPresentation(a, t)));
+      accounts.forEach((a) => map.set(a.id, buildCodexAccountPresentation(a, t, countdownNowMs)));
       return map;
-    }, [accounts, t, planBadgeStyle]);
+    }, [accounts, t, planBadgeStyle, countdownNowMs]);
   
     const resolvePresentation = useCallback(
       (account: CodexAccount) => {
-        const presentation = accountPresentations.get(account.id) ?? buildCodexAccountPresentation(account, t);
+        const presentation = accountPresentations.get(account.id) ?? buildCodexAccountPresentation(account, t, countdownNowMs);
         return withCodexRemotePresentation(account,presentation,apiKeyUsageMap[account.id]?.summary,t('common.apiBudget.gatewayName'));
       },
-      [accountPresentations, apiKeyUsageMap, t],
+      [accountPresentations, apiKeyUsageMap, t, countdownNowMs],
     );
   
     const resolveSubscriptionPresentation = useCallback(
@@ -663,27 +623,21 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       () => new Set(localAccessCollection?.accountIds ?? []),
       [localAccessCollection?.accountIds],
     );
-    const localAccessAccounts = useMemo(
-      () =>
-        (localAccessCollection?.accountIds ?? [])
-          .map((accountId) =>
-            accounts.find((account) => account.id === accountId),
-          )
-          .filter((account): account is CodexAccount => Boolean(account)),
-      [accounts, localAccessCollection?.accountIds],
-    );
-    const planOverview = useChatGptPlanOverview(localAccessCollection?.accountIds, localAccessCollection?.officialAccountBindings);
-    const localAccessQuotaPoolSummary = useMemo(
-      () => summarizeCodexQuotaPool(localAccessAccounts, { sourceAccounts: accounts, grants: planOverview.accounts, displaySourceIds: planOverview.displaySourceIds }),
-      [localAccessAccounts, accounts, planOverview.accounts, planOverview.displaySourceIds],
-    );
+    const {
+      planOverview,
+      quotaPoolSummary: localAccessQuotaPoolSummary,
+      memberAccounts: localAccessMemberAccounts,
+      healthAccounts: localAccessHealthAccounts,
+      unconfirmedAccountIds: localAccessUnconfirmedAccountIds,
+    } = useCodexApiServiceAccounts(accounts, localAccessCollection, showLocalAccessModal);
     const localAccessAccountPoolHealthSummary = useMemo(
-      () => summarizeAccountPoolHealth(accounts, localAccessCollection?.accountIds ?? [], localAccessState),
-      [accounts, localAccessCollection?.accountIds, localAccessState],
+      () => summarizeAccountPoolHealth(localAccessHealthAccounts, localAccessCollection?.accountIds ?? [],
+        localAccessState, localAccessUnconfirmedAccountIds),
+      [localAccessHealthAccounts, localAccessCollection?.accountIds, localAccessState, localAccessUnconfirmedAccountIds],
     );
     const localAccessAccountPoolHealthHasIssue =
       localAccessAccountPoolHealthSummary.available <
-      localAccessAccountPoolHealthSummary.total ||
+      localAccessAccountPoolHealthSummary.total - localAccessAccountPoolHealthSummary.unconfirmed ||
       localAccessAccountPoolHealthSummary.abnormal > 0 ||
       localAccessAccountPoolHealthSummary.cooldown > 0;
     const localAccessQuotaPoolLabels = useMemo(
@@ -694,8 +648,8 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       [t],
     );
     const localAccessQuotaPreviewItems = useMemo(
-      () => localAccessQuotaPoolSummary.visiblePlans.slice(0, 3),
-      [localAccessQuotaPoolSummary.visiblePlans],
+      () => localAccessQuotaPoolSummary.visiblePlans.slice(0, 3 - localAccessQuotaPoolSummary.platforms.length),
+      [localAccessQuotaPoolSummary],
     );
     const localAccessQuotaHiddenCount = Math.max(
       0,
@@ -988,6 +942,12 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       void reloadLocalAccessState();
     }, [accounts, reloadLocalAccessState]);
   
+    const localAccessMemberView = useCodexAccountOverviewMemberView({
+      accounts: localAccessMemberAccounts,
+      groups: codexGroups,
+      currentAccountId: localAccessLaunchCurrent ? null : (currentAccount?.id ?? null),
+    });
+
     const localAccessModalSelectedIds = useMemo(
       () => [...(localAccessCollection?.accountIds ?? [])],
       [localAccessCollection?.accountIds],
@@ -1034,6 +994,8 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
             result.state.collection?.accountIds.includes(accountId),
           );
           if (!accountAdded) {
+            const skipped = result.skippedAccounts?.find(item => item.accountId === accountId);
+            if (skipped && acpRuntimeIssue(skipped.reason)) throw new Error(skipped.reason);
             throw new Error(
               t(
                 "codex.localAccess.noEligibleAccountsSelected",
@@ -1048,10 +1010,17 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
           });
         } catch (error) {
           console.error("Failed to add account to API service:", error);
+          const runtime = acpRuntimeIssue(error);
+          if (runtime) configureAcpRuntime(runtime);
+          const message = String(error).replace(/^Error:\s*/, "");
+          const detail = message.startsWith("CHATGPT_PLAN_") ? t(chatGptPlanErrorKey(error))
+            : accountId.startsWith("antigravity-oauth:") ? antigravityMemberError(t, error)
+            : accountId.startsWith("workbuddy-oauth:") ? formatAcpCodexError(t, error)
+            : message;
           setMessage({
             text: t("messages.actionFailed", {
               action: t("codex.localAccess.entryAction", "添加至 API 服务"),
-              error: String(error).replace(/^Error:\s*/, "").startsWith("CHATGPT_PLAN_") ? t(chatGptPlanErrorKey(error)) : String(error).replace(/^Error:\s*/, ""),
+              error: detail,
             }),
             tone: "error",
           });
@@ -1113,78 +1082,29 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
           ) : (
             <Link2 size={iconSize} />
           )}
-          <CodexAccountOfficialBadge account={account} grants={planOverview.accounts} memberIds={localAccessAccountIdSet} />
         </button>
       );
     };
   
     const handleSaveLocalAccessAccounts = useCallback(
-      async (
-        accountIds: string[],
-        options?: {
-          restrictFreeAccounts?: boolean;
-          backupAccountIds?: string[];
-          preferredAccountIds?: string[];
-          sessionIdentityMappingEnabled?: boolean;
-          sessionAffinity?: boolean;
-          sessionAffinityTtlMs?: number;
-          imageGenerationAccountPolicies?: Record<string, CodexLocalAccessImageGenerationPolicy>;
-          officialAccountBindings?: Record<string, string>;
-        },
-      ) => {
+      async (accountIds: string[], options: CodexApiServiceMemberOptions) => {
         setLocalAccessSaving(true);
         try {
-          const restrictFreeAccounts = options?.restrictFreeAccounts ?? true;
-          const filteredAccountIds =
-            accountIds.length === 0
-              ? []
-              : filterCodexLocalAccessAccountIds(
-                  accountIds,
-                  accounts,
-                  localAccessCollection?.pausedAccountIds?.filter((id) => localAccessCollection.accountIds.includes(id)),
-                );
-          if (accountIds.length > 0 && filteredAccountIds.length === 0) {
-            throw new Error(
-              t(
-                "codex.localAccess.noEligibleAccountsSelected",
-                "所选账号不在当前环境中，或不符合 API 服务条件。请先在当前环境导入可用 Codex 账号后再添加。",
-              ),
-            );
-          }
-          const filteredAccountIdSet = new Set(filteredAccountIds);
-          const backupAccountIds = (options?.backupAccountIds ?? []).filter(
-            (id) => filteredAccountIdSet.has(id),
+          const nextState = await saveCodexApiServiceMembers(
+            accountIds, localAccessMemberAccounts, localAccessCollection, options, t,
           );
-          const preferredAccountIds = (options?.preferredAccountIds ?? []).filter(
-            (id) => filteredAccountIdSet.has(id),
-          );
-          const nextState =
-            await codexLocalAccessService.saveCodexLocalAccessAccounts(
-              filteredAccountIds,
-              restrictFreeAccounts,
-              backupAccountIds,
-              preferredAccountIds,
-              options?.sessionAffinity,
-              options?.sessionAffinityTtlMs,
-              options?.imageGenerationAccountPolicies,
-              options?.officialAccountBindings,
-              options?.sessionIdentityMappingEnabled,
-            );
           setLocalAccessState(nextState);
-          setMessage({
-            text: t("codex.localAccess.saveSuccess", "API 服务集合已更新"),
-          });
+          if (!nextState.skippedAccounts?.length) {
+            setMessage({ text: t("codex.localAccess.saveSuccess", "API 服务集合已更新") });
+          }
           return nextState;
-        } catch (error) {
-          console.error("Failed to save local access accounts:", error);
-          throw error;
         } finally {
           setLocalAccessSaving(false);
         }
       },
-      [accounts, setMessage, t, localAccessCollection?.pausedAccountIds, localAccessCollection?.accountIds],
+      [localAccessMemberAccounts, localAccessCollection, setLocalAccessSaving, setLocalAccessState, setMessage, t],
     );
-  
+
     const tierCounts = useMemo(() => {
       const counts = createCodexPlanFilterCounts(overviewAccounts.length);
       overviewAccounts.forEach((a) => {
@@ -1297,32 +1217,40 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       return Array.from(tagSet).sort((a, b) => a.localeCompare(b));
     }, [normalizeTag, oauthAccounts]);
   
+    const [oauthBindingFilters, setOauthBindingFilters] = useState<{
+      searchQuery: string;
+      filterTypes: string[];
+      tagFilter: string[];
+    }>({
+      searchQuery: "",
+      filterTypes: [],
+      tagFilter: [],
+    });
+    useEffect(() => {
+      if (!oauthBindingTargetActive) {
+        setOauthBindingFilters({ searchQuery: "", filterTypes: [], tagFilter: [] });
+      }
+    }, [oauthBindingTargetActive]);
+
     const oauthBindingFilteredAccounts = useMemo(
       () =>
         filterAndSortCodexOverviewAccounts({
           accounts: oauthAccounts,
-          groups: codexGroups,
-          searchQuery,
-          filterTypes,
-          tagFilter,
-          groupFilter,
-          activeGroupId,
+          ...oauthBindingFilters,
+          groups: [],
+          groupFilter: [],
+          activeGroupId: null,
           resolveDisplayName: (account) =>
             resolvePresentation(account).displayName,
           compareAccounts: oauthBindingCompareAccountsBySort,
           isAbnormalAccount,
         }),
       [
-        activeGroupId,
-        codexGroups,
-        filterTypes,
-        groupFilter,
         isAbnormalAccount,
         oauthAccounts,
         oauthBindingCompareAccountsBySort,
+        oauthBindingFilters,
         resolvePresentation,
-        searchQuery,
-        tagFilter,
       ],
     );
   
@@ -1337,16 +1265,12 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       if (!oauthBindingTargetActive) return;
       oauthBindingPagination.setCurrentPage(1);
     }, [
-      activeGroupId,
-      filterTypes,
-      groupFilter,
       oauthBindingAccountId,
+      oauthBindingFilters,
       oauthBindingPagination.setCurrentPage,
       oauthBindingTargetActive,
-      searchQuery,
       sortBy,
       sortDirection,
-      tagFilter,
     ]);
   
     const activeGroup = useMemo(() => {
@@ -1727,6 +1651,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       async (options?: {
         showSuccessMessage?: boolean;
         instanceId?: string | null;
+        saveAfterConfirmation?: () => Promise<boolean>;
       }) => {
         if (!localAccessCollection) {
           throw new Error(
@@ -1754,6 +1679,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
           );
           if (!confirmedEnableAndSwitch) return;
         }
+        if (options?.saveAfterConfirmation && !await options.saveAfterConfirmation()) return;
         const flowStartedAt = performance.now();
         console.info("[Codex API Service Switch][UI] button loading started");
         setLocalAccessStarting(true);
@@ -1763,9 +1689,11 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
               options?.instanceId,
             );
           setLocalAccessState(nextState);
-          await fetchCurrentAccount();
-          setLocalAccessLaunchCurrent(true);
-          if (!nextState.projectStateDeferred && (options?.showSuccessMessage ?? true)) {
+          if (!options?.instanceId || options.instanceId === DEFAULT_CODEX_INSTANCE_ID) {
+            await fetchCurrentAccount();
+            setLocalAccessLaunchCurrent(true);
+          }
+          if (!nextState.terminalLaunchError && !nextState.projectStateDeferred && (options?.showSuccessMessage ?? true)) {
             setMessage({
               text: t("codex.localAccess.activateSuccess", "已切换到 API 服务"),
             });
@@ -1816,32 +1744,25 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     }, [handleToggleLocalAccessEnabled, setMessage, t]);
   
     const handleExecuteLocalAccessLaunchPreview =
-      useCallback(async (): Promise<boolean | { projectStateDeferred: true }> => {
-        persistCodexLaunchPreviewLastInstanceId(
-          CODEX_LAUNCH_PREVIEW_API_SERVICE_CARD_KEY,
-          launchPreviewInstanceId,
-        );
-        const activateSelectedTarget = async () => {
-          if (launchPreviewInstanceId !== DEFAULT_CODEX_INSTANCE_ID) {
-            await codexInstanceStore.updateInstance({
-              instanceId: launchPreviewInstanceId,
-              bindAccountId: CODEX_API_SERVICE_BIND_ID,
-              deferBindAccountApplication: true,
-            });
+      useCallback(async (_start: boolean, options?: CodexLaunchPreviewLaunchOptions): Promise<boolean | { projectStateDeferred: true }> => {
+        const activateSelectedTarget = async (saveAfterConfirmation?: () => Promise<boolean>) => {
+          // The backend only commits the binding after activation succeeds.
+          // A declined enable prompt must leave the previous instance untouched.
+          const state = await handleActivateLocalAccess({ instanceId: launchPreviewInstanceId, saveAfterConfirmation });
+          if (state) {
+            persistCodexLaunchPreviewLastInstanceId(
+              CODEX_LAUNCH_PREVIEW_API_SERVICE_CARD_KEY,
+              launchPreviewInstanceId,
+            );
+            void codexInstanceStore.fetchInstances();
           }
-          return await handleActivateLocalAccess({
-            instanceId: launchPreviewInstanceId,
-          });
+          return state;
         };
+        let state;
         try {
-          const state = await activateSelectedTarget();
-          if (!state) {
-            return false;
-          }
-          if (state.projectStateDeferred) return { projectStateDeferred: true };
-          setLocalAccessLaunchPreviewOpen(false);
-          return true;
+          state = await activateSelectedTarget(options?.saveAfterConfirmation);
         } catch (error) {
+          void codexInstanceStore.fetchInstances();
           if (isCodexLaunchUnconfirmed(error)) {
             setLocalAccessLaunchPreviewOpen(false);
             void reloadLocalAccessState();
@@ -1853,7 +1774,10 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
               operation: "start_sidecar",
               summary: t("codex.localAccess.activateAction", "启动 API 服务"),
               retry: async () => {
-                await activateSelectedTarget();
+                const next = await activateSelectedTarget();
+                if (next?.terminalLaunchError) {
+                  setMessage({ tone: "error", text: t("codex.localAccess.terminalLaunchFailed", { error: next.terminalLaunchError }) });
+                }
               },
             })
           ) {
@@ -1862,45 +1786,53 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
           }
           throw error;
         }
+        if (!state) return false;
+        // Only the terminal failed. Report it in the preview without retrying activation.
+        if (state.terminalLaunchError) {
+          throw new Error(t("codex.localAccess.terminalLaunchFailed", { error: state.terminalLaunchError }));
+        }
+        if (state.projectStateDeferred) return { projectStateDeferred: true };
+        setLocalAccessLaunchPreviewOpen(false);
+        return true;
       }, [
         codexInstanceStore,
         handleActivateLocalAccess,
         launchPreviewInstanceId,
         reloadLocalAccessState,
+        setMessage,
         t,
       ]);
   
     const handleQuickRefreshLocalAccessQuota = useCallback(async () => {
-      if (!localAccessCollection) return;
-      // 与分组/全量刷新一致：OAuth + New API 可刷，普通 API Key 跳过
-      const targetIds = localAccessCollection.accountIds.filter((accountId) => {
-        const account = accounts.find((item) => item.id === accountId);
-        return Boolean(
-          account &&
-          (!isCodexApiKeyAccount(account) || isCodexNewApiAccount(account)),
-        );
-      });
-  
-      if (targetIds.length === 0) {
-        setMessage({
-          text: t("codex.refreshFailed", {
-            error: t("common.shared.quota.noData", "暂无配额数据"),
-          }),
-          tone: "error",
-        });
-        return;
-      }
-  
+      if (!localAccessCollection || localAccessRefreshing) return;
       setLocalAccessRefreshing(true);
       try {
-        // 后端限流并发（MAX=5），避免 N 路全开 + 每号 fetchAccounts thrash
-        const successCount =
-          await codexService.refreshCodexQuotasBatch(targetIds);
-  
-        await fetchAccounts();
-        await fetchCurrentAccount();
-  
-        if (successCount === targetIds.length) {
+        const paused = new Set(localAccessCollection.pausedAccountIds ?? []);
+        const { success: successCount, total } = await refreshCodexApiServiceQuotas(
+          localAccessCollection.accountIds.filter(id => !paused.has(id)), accounts, {
+            codex: async (ids) => {
+              const count = await codexService.refreshCodexQuotasBatch(ids);
+              await fetchAccounts();
+              await fetchCurrentAccount();
+              return count;
+            },
+            antigravity: useAccountStore.getState().refreshQuota,
+            workbuddy: refreshWorkbuddyToken,
+            reloadWorkbuddy: async () => {
+              await useWorkbuddyAccountStore.getState().fetchAccounts();
+              const error = useWorkbuddyAccountStore.getState().error;
+              if (error) throw new Error(error);
+            },
+          },
+        );
+        if (!total) {
+          setMessage({
+            text: t("codex.refreshFailed", { error: t("common.shared.quota.noData") }),
+            tone: "error",
+          });
+          return;
+        }
+        if (successCount === total) {
           setMessage({
             text: t("codex.refreshAllSuccess", { count: successCount }),
           });
@@ -1911,7 +1843,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
           setMessage({
             text: t("codex.refreshAllPartialFailed", {
               success: successCount,
-              total: targetIds.length,
+              total,
             }),
             tone: "error",
           });
@@ -1941,6 +1873,7 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
       fetchAccounts,
       fetchCurrentAccount,
       localAccessCollection,
+      localAccessRefreshing,
       setMessage,
       t,
     ]);
@@ -1996,6 +1929,10 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     localAccessAccountPoolHealthSummary,
     localAccessAddressOptions,
     localAccessBusy,
+    localAccessMemberAccounts,
+    localAccessHealthAccounts,
+    localAccessUnconfirmedAccountIds,
+    localAccessMemberView,
     localAccessModalSelectedIds,
     localAccessQuotaHiddenCount,
     localAccessQuotaPoolLabels,
@@ -2004,9 +1941,11 @@ export function useCodexAccountsLocalAccessController(context: Pick<ReturnType<t
     localAccessScopeLabel,
     oauthBindingAvailableTags,
     oauthBindingFilteredAccounts,
+    oauthBindingFilters,
     oauthBindingPagination,
     oauthBindingTierCounts,
     oauthBindingTierFilterOptions,
+    setOauthBindingFilters,
     openCodexApiServicePage,
     openLocalAccessMemberPicker,
     openLocalAccessPanel,

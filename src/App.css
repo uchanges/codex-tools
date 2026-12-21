@@ -4,6 +4,9 @@
 @import './components/QuickSettingsPopover.css';
 @import './styles/settings-shared.css';
 @import './styles/pages.css';
+@import './components/ResponsiveDisclosure.css';
+@import './components/AccountOverviewToolbar.css';
+@import './components/platform/AccountAppearance.css';
 
 .quota-alert-modal-content {
   display: flex;
@@ -614,6 +617,7 @@
   color: var(--text-primary);
   font-size: 13px;
   line-height: 1.7;
+  overflow-wrap: anywhere;
 }
 
 .app-path-missing-error {

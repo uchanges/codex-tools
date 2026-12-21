@@ -11,7 +11,7 @@ use futures_util::{stream, StreamExt};
 use serde_json::Value;
 
 use super::{
-    contract::{ExecutionPolicy, ServiceError},
+    contract::{ExecutionPolicy, ServiceError, WireApi},
     diagnostics::transport_failure,
     events::{retry_after_headers, ResponseObservation, SseDecoder, SseFrame},
     lifecycle::{stopping_error, RequestTracker},
@@ -39,7 +39,7 @@ async fn handle(
     request: Request,
     compact: bool,
 ) -> Result<Response, ServiceError> {
-    let mut input = read_request(&state, request).await?;
+    let mut input = read_request_impl(&state, request, true).await?;
     if !compact {
         input.tracker.start_response_clock();
     }
@@ -57,6 +57,14 @@ pub(super) struct Input {
 pub(super) async fn read_request(
     state: &AppState,
     request: Request,
+) -> Result<Input, ServiceError> {
+    read_request_impl(state, request, false).await
+}
+
+async fn read_request_impl(
+    state: &AppState,
+    request: Request,
+    responses_ingress: bool,
 ) -> Result<Input, ServiceError> {
     let mut tracker = state.begin_with_peer(super::server::request_peer(request.extensions()))?;
     let (mut parts, body) = request.into_parts();
@@ -79,14 +87,11 @@ pub(super) async fn read_request(
         let caller = state.authorize(&parts.headers).await?;
         tracker.authorized(&caller,"");
         tracker.admit(&caller).await?;
-        let mut stop = state.stop.clone();
-        let bytes = tokio::select! {
-            _ = stop.wait() => return Err(stopping_error()),
-            result = tokio::time::timeout(state.options.body_timeout(), to_bytes(body, state.options.max_body_bytes)) =>
-                result.map_err(|_| ServiceError::new(408, "request_body_timeout", "Timed out reading request body"))?
-                    .map_err(super::request_body::read_error)?,
+        let bytes = if responses_ingress {
+            Box::pin(super::large_upload::read(state, &mut tracker, body, &parts.headers)).await?
+        } else {
+            read_buffered(state, body, &parts.headers).await?
         };
-        let bytes = decode_body(state, bytes, &parts.headers).await?;
         tracker.request_size(super::diagnostics::RequestSize {
             total_bytes: bytes.len() as u64,
             ..Default::default()
@@ -132,12 +137,122 @@ pub(super) async fn read_request(
     }
 }
 
-pub(super) async fn dispatch(
+// The transport and the selected provider can each own a large async state.
+// Keep the provider state off the HTTP/WebSocket caller's stack.
+pub(super) fn dispatch(
+    state: Arc<AppState>,
+    input: Input,
+    compact: bool,
+) -> futures_util::future::BoxFuture<'static, Result<Response, ServiceError>> {
+    Box::pin(dispatch_inner(state, input, compact))
+}
+
+async fn dispatch_inner(
     state: Arc<AppState>,
     mut input: Input,
     compact: bool,
 ) -> Result<Response, ServiceError> {
-    let mut policy = match super::retry::execution_policy(&state).await {
+    // Native-delegate grants must be resolved before *any* generic execution,
+    // identity rebuild, account selection or fallback policy. The actor owns
+    // live upstream awaits. A recovered transcript never dispatches old tools.
+    let model = input.body.get("model").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let public_model = model.as_str();
+    let acp = super::antigravity_acp::is_model(&input.body) || super::workbuddy_delegate::is_workbuddy_model(&input.body);
+    let local = super::acp_local_history::resolve(
+        &state, input.tracker.peer_ip(), &input.headers, &input.body,
+    ).await;
+    if !acp {
+        input.tracker.desktop_switches(local.as_ref());
+    }
+    let continuation = if acp {
+        match super::workbuddy_delegate::continuation(&state, &input, local.as_ref()).await {
+            Ok(value) => value,
+            Err(error) => {
+                input.tracker.fail(&error).await;
+                return Err(error);
+            }
+        }
+    } else { None };
+    let choice = if acp {
+        let thread = match &continuation {
+            Some(entry) => Some(entry.thread_id.clone()),
+            None => super::identity::acp_ids(&input.headers, &input.body)?.0,
+        };
+        if let Some(thread) = thread {
+            let identity = state.identity.clone();
+            let caller = input.caller.id.clone();
+            let resolved = async {
+                let saved = super::blocking::run_tracked(&state, move || identity.acp_thread_choice(&caller, &thread)).await?;
+                super::identity::thread_choice::resolve(&state, &input.caller, saved).await
+            }.await;
+            match resolved {
+                Ok(value) => value,
+                Err(error) => {
+                    input.tracker.fail(&error).await;
+                    return Err(error);
+                }
+            }
+        } else { None }
+    } else { None };
+    let member = choice.as_deref().or_else(|| continuation.as_ref().and_then(|entry| entry.preferred.as_deref()));
+    // A native compaction acts on an existing upstream session. A different
+    // member can take the next prompt, but has no such session to compact.
+    let require_member = choice.is_some() || (compact && continuation.as_ref()
+        .is_some_and(|entry| member == Some(entry.account_id.as_str())));
+    super::desktop_effort::map_workbuddy_desktop_effort(&input.headers, &mut input.body);
+    let effort = input.body.pointer("/reasoning/effort").and_then(Value::as_str);
+    let mut native_stop = state.stop.clone();
+    let selected = tokio::select! {
+        _ = native_stop.wait() => Err(stopping_error()),
+        selected = tokio::time::timeout(
+            state.options.request_timeout,
+            state.host.workbuddy_delegate_route(&input.caller, public_model, member, require_member, effort, &[]),
+        ) => selected.unwrap_or_else(|_| Err(ServiceError::new(504, "workbuddy_grant_timeout", "Dedicated native grant lookup timed out"))),
+    };
+    if let (Some(requested), Ok(route)) = (&choice, &selected) {
+        if route.as_ref().is_none_or(|v| &v.route.account_id != requested) {
+            let error = mapping::choice_unavailable();
+            input.tracker.fail(&error).await;
+            return Err(error);
+        }
+    }
+    match selected {
+        Ok(Some(selection)) if !compact && super::images::is_forced_generation(&input.body) => {
+            if !selection.image_generation {
+                let error = ServiceError::new(403,"image_generation_disabled","Select an image source for this connection before generating images.");
+                input.tracker.fail(&error).await;
+                return Err(error);
+            }
+            // A forced image request uses the normal Images execution policy below.
+        }
+        Ok(Some(selection)) => {
+            // This delegate owns a separate transport and a potentially long-lived actor.
+            input.tracker.large_upload = None;
+            return Box::pin(super::workbuddy_delegate::dispatch(state, input, selection, compact, local, choice.is_some())).await;
+        }
+        Err(error) => {
+            input.tracker.fail(&error).await;
+            return Err(error);
+        }
+        Ok(None) => {
+            if super::workbuddy_delegate::has_native_reference(&input.body)
+                && (acp || input.raw_chat.is_some() || !super::acp_completed_history::handoff_to_gpt(&mut input.body))
+            {
+                let error = ServiceError::new(
+                    409,
+                    "workbuddy_delegate_grant_unavailable",
+                    "This conversation belongs to a native-delegate session whose dedicated grant is no longer available; it cannot be routed or replayed elsewhere",
+                );
+                input.tracker.fail(&error).await;
+                return Err(error);
+            }
+        }
+    }
+    let policy = match input.tracker.large_upload.as_mut().and_then(|upload| upload.take_policy()) {
+        Some(policy) => Ok(policy),
+        None => super::retry::execution_policy(&state).await,
+    };
+    let mut policy = match policy {
         Ok(policy) => policy,
         Err(error) => {
             input.tracker.fail(&error).await;
@@ -153,9 +268,11 @@ pub(super) async fn dispatch(
     // Codex needs the HTTP status to stop retrying an invalid continuation.
     // An SSE failure sent after committing 200 cannot convey that status.
     let codex_continuation = codex_client && input.body["previous_response_id"].is_string();
+    // Large uploads also need to be able to return the upstream's HTTP 413.
     let immediate = !compact
         && input.body["stream"].as_bool().unwrap_or(false)
         && policy.immediate_sse
+        && !input.tracker.network_recovery.is_large_request()
         && !codex_continuation;
     // A restricted key must receive a real policy error before response
     // headers are committed, including when the final wire differs.
@@ -305,20 +422,22 @@ pub(super) async fn dispatch_selected(
     forward(state, prepared, false, client_stream, tracker).await
 }
 
-pub(super) async fn decode_body(
+pub(super) async fn read_buffered(
     state: &AppState,
-    bytes: Bytes,
+    body: Body,
     headers: &HeaderMap,
 ) -> Result<Vec<u8>, ServiceError> {
+    let mut stop = state.stop.clone();
+    let bytes = tokio::select! {
+        _ = stop.wait() => return Err(stopping_error()),
+        result = tokio::time::timeout(state.options.body_timeout(), to_bytes(body, state.options.max_body_bytes)) =>
+            result.map_err(|_| ServiceError::new(408, "request_body_timeout", "Timed out reading request body"))?
+                .map_err(super::request_body::read_error)?,
+    };
     decode_body_with_limit(state, bytes, headers, state.options.max_body_bytes).await
 }
 
-pub(super) async fn decode_body_with_limit(
-    state: &AppState,
-    bytes: Bytes,
-    headers: &HeaderMap,
-    limit: usize,
-) -> Result<Vec<u8>, ServiceError> {
+pub(super) fn content_encodings(headers: &HeaderMap) -> Result<Vec<String>, ServiceError> {
     let encodings = headers
         .get_all(header::CONTENT_ENCODING)
         .iter()
@@ -334,7 +453,7 @@ pub(super) async fn decode_body_with_limit(
         .into_iter()
         .flat_map(|value| value.split(','))
         .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty() && value != "identity")
         .collect::<Vec<_>>();
     if encodings
         .iter()
@@ -346,8 +465,18 @@ pub(super) async fn decode_body_with_limit(
             "Supported content encodings are identity, gzip, deflate, br and zstd",
         ));
     }
-    if encodings.iter().all(|encoding| encoding == "identity") {
-        return Ok(bytes.to_vec());
+    Ok(encodings)
+}
+
+pub(super) async fn decode_body_with_limit(
+    state: &AppState,
+    bytes: Bytes,
+    headers: &HeaderMap,
+    limit: usize,
+) -> Result<Vec<u8>, ServiceError> {
+    let encodings = content_encodings(headers)?;
+    if encodings.is_empty() {
+        return Ok(bytes.into());
     }
     super::blocking::run(
         state.stop.clone(),
@@ -357,9 +486,6 @@ pub(super) async fn decode_body_with_limit(
             // Content-Encoding lists the order of application, so undo it in reverse.
             // Bound every intermediate layer as well as the final JSON body.
             for encoding in encodings.iter().rev() {
-                if encoding == "identity" {
-                    continue;
-                }
                 let reader: Box<dyn Read + '_> = if encoding == "gzip" {
                     Box::new(flate2::read::MultiGzDecoder::new(input.as_slice()))
                 } else if encoding == "deflate" {
@@ -427,7 +553,7 @@ pub(super) async fn forward(
         } else {
             policy
         };
-    if client_stream && policy.immediate_sse {
+    if client_stream && policy.immediate_sse && !tracker.network_recovery.is_large_request() {
         return Ok(immediate_response(
             state, prepared, compact, tracker, policy,
         ));
@@ -448,10 +574,11 @@ async fn forward_with_policy(
         .total_deadline
         .min(tracker.deadline(policy.total_timeout));
     let HttpResponseStream {
-        bytes: upstream,
+        bytes: raw_upstream,
         status,
         mut headers,
         is_sse,
+        canonical,
     } = match open_response_stream(
         &state,
         &mut prepared,
@@ -469,6 +596,10 @@ async fn forward_with_policy(
             return Err(error);
         }
     };
+    let canonical_sse = canonical.as_ref().map_or(is_sse, |stream| stream.is_sse);
+    let upstream = canonical.map_or(raw_upstream, |stream| stream.bytes);
+    let is_sse = canonical_sse;
+    let inline_compaction = super::codex_wire::uses_inline_compaction(&prepared.route, compact);
     if prepared.route.chatgpt_plan && status.is_success() && !is_sse {
         let error = ServiceError::new(502, "incomplete_upstream_stream",
             "ChatGPT plan inference requires a Responses event stream");
@@ -490,7 +621,10 @@ async fn forward_with_policy(
     }
     if is_sse && status.is_success() && client_stream {
         let event_limit = state.options.max_event_bytes;
-        let fence = super::bootstrap::Fence::new(!prepared.route.chatgpt_plan);
+        let fence = super::bootstrap::Fence::new(
+            !prepared.route.chatgpt_plan || policy.continuous_overload_retry,
+        );
+        let stream_recovery = super::stream_recovery::Fence::new(tracker.stream_recovery.take());
         let stream_state = StreamingResponse {
             state,
             prepared,
@@ -503,10 +637,12 @@ async fn forward_with_policy(
             },
             tracker,
             fence,
+            stream_recovery,
             recovery_generation: 0,
             finished: false,
             sequence: 0,
             pending_error: None,
+            abort_downstream: false,
             idle_deadline: tokio::time::Instant::now() + policy.idle_timeout,
             keepalive_deadline: tokio::time::Instant::now() + policy.keepalive,
             deadline,
@@ -516,6 +652,22 @@ async fn forward_with_policy(
         let keepalive = stream_state.policy.keepalive;
         let body = Body::from_stream(stream::unfold(stream_state, move |mut current| async move {
             loop {
+                if current.abort_downstream {
+                    // A silent zero-token `response.incomplete` was dropped in
+                    // `observe_frames`: finish the body abruptly so the client
+                    // sees a premature stream end and runs its own stream
+                    // reconnect instead of treating an orphan terminal as final.
+                    // Checked before `finished`: the terminal observation marks
+                    // the stream finished while observed frames are still due.
+                    current.finished = true;
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upstream ended with a silent zero-token response.incomplete",
+                        )),
+                        current,
+                    ));
+                }
                 if current.finished {
                     return None;
                 }
@@ -548,26 +700,37 @@ async fn forward_with_policy(
                             Err(error) => Err(error),
                         }
                     }
-                    Ok(None) => { let generation=current.recovery_generation; match current.decoder.finish_frames() {
-                        Ok(frames) => match current.observe_frames(frames).await {
-                            Ok(bytes) if current.observation.terminal || generation!=current.recovery_generation => Ok(bytes),
-                            Ok(bytes) => {
-                                let error = ServiceError::new(
-                                    502,
-                                    "incomplete_upstream_stream",
-                                    "Upstream stream ended before a terminal response",
-                                );
-                                if bytes.is_empty() {
-                                    Err(error)
-                                } else {
-                                    current.pending_error = Some(error);
+                    Ok(None) => {
+                        let generation = current.recovery_generation;
+                        if !current.decoder.at_frame_boundary() {
+                            current.stream_recovery.discard();
+                        }
+                        match current.decoder.finish_frames() {
+                            Ok(frames) => match current.observe_frames(frames).await {
+                                Ok(bytes)
+                                    if current.observation.terminal
+                                        || generation != current.recovery_generation =>
+                                {
                                     Ok(bytes)
                                 }
-                            }
+                                Ok(bytes) => {
+                                    let error = ServiceError::new(
+                                        502,
+                                        "incomplete_upstream_stream",
+                                        "Upstream stream ended before a terminal response",
+                                    );
+                                    if bytes.is_empty() {
+                                        Err(error)
+                                    } else {
+                                        current.pending_error = Some(error);
+                                        Ok(bytes)
+                                    }
+                                }
+                                Err(error) => Err(error),
+                            },
                             Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
-                    }},
+                        }
+                    }
                     Ok(Some(Err(error))) => Err(transport_failure(
                         502,
                         "upstream_stream_error",
@@ -584,11 +747,60 @@ async fn forward_with_policy(
                         if !bytes.is_empty() {
                             return Some((Ok(bytes), current));
                         }
+                        if current.abort_downstream {
+                            current.finished = true;
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "upstream ended with a silent zero-token response.incomplete",
+                                )),
+                                current,
+                            ));
+                        }
                         if current.finished {
                             return None;
                         }
                     }
-                    Err(error) => {
+                    Err(mut error) => {
+                        if let Some(candidate) = current.stream_recovery.take(
+                            &error,
+                            &current.decoder,
+                            current.recovery_generation,
+                        ) {
+                            // Drop the failed stream before refreshing/reacquiring the route permit.
+                            current.upstream = stream::empty().boxed();
+                            match Box::pin(candidate.reopen(
+                                &current.state,
+                                &mut current.prepared,
+                                &mut current.tracker,
+                                &error,
+                                &current.policy,
+                                current.deadline,
+                                current.recovery_generation,
+                            ))
+                            .await
+                            {
+                                Ok((opened, next_candidate)) => {
+                                    current.recovery_generation += 1;
+                                    current.stream_recovery =
+                                        super::stream_recovery::Fence::new(next_candidate);
+                                    current.upstream = opened.bytes;
+                                    current.decoder =
+                                        SseDecoder::new(current.state.options.max_event_bytes);
+                                    current.wire = super::response_wire::ResponseWire::default();
+                                    // A body reopen stays on its frozen route.
+                                    current.fence = super::bootstrap::Fence::new(false);
+                                    current.observation = ResponseObservation {
+                                        retry_after: retry_after_headers(&opened.headers),
+                                        ..Default::default()
+                                    };
+                                    current.idle_deadline =
+                                        tokio::time::Instant::now() + current.policy.idle_timeout;
+                                    continue;
+                                }
+                                Err(failure) => error = failure,
+                            }
+                        }
                         current.finished = true;
                         current.tracker.fail(&error).await;
                         let codex =
@@ -642,6 +854,19 @@ async fn forward_with_policy(
             tracker.fail(&error).await;
             return Err(error);
         }
+        if inline_compaction {
+            if !observation.succeeded {
+                let error = ServiceError::new(
+                    502, "incomplete_upstream_compaction", "Upstream did not complete compaction",
+                );
+                tracker.fail(&error).await;
+                return Err(error);
+            }
+            if let Err(error) = super::codex_wire::adapt_compaction_response(&mut response) {
+                tracker.fail(&error).await;
+                return Err(error);
+            }
+        }
         super::replay_wire::instructions(&prepared.source_body, &mut response);
         tracker.record_response_model(&prepared.route, &response);
         super::response_wire::ResponseWire::default().stamp_response(&mut response);
@@ -654,6 +879,11 @@ async fn forward_with_policy(
         );
         tracker.capture_request_fault(observation.request_scoped);
                                 tracker.capture_transient_rate_limit(observation.transient_rate_limit);
+        if observation.succeeded && !compact && prepared.raw_chat.is_none()
+            && super::output_error::is_codex_client(&prepared.source_headers)
+        {
+            super::response_wire::switch_metadata(&tracker, &mut response).await;
+        }
         tracker
             .complete(
                 observation.http_status.unwrap_or(status.as_u16()),
@@ -688,9 +918,21 @@ async fn forward_with_policy(
     );
     let mut value = serde_json::from_slice::<Value>(&bytes).ok();
     let mut normalized = false;
+    if inline_compaction && status.is_success() {
+        if let Some(value) = &mut value {
+            if let Err(error) = super::codex_wire::adapt_compaction_response(value) {
+                tracker.fail(&error).await;
+                return Err(error);
+            }
+            normalized = true;
+        }
+    }
     if !compact {
         if let Some(value) = &mut value {
-            normalized = super::output_usage::normalize_usage_details(value);
+            if prepared.route.chatgpt_plan {
+                normalized |= super::official_fallback::normalize_sharing_quota_error(value);
+            }
+            normalized |= super::output_usage::normalize_usage_details(value);
             if status.is_success() { normalized |= super::replay_wire::instructions(&prepared.source_body,value); normalized |= super::response_wire::ResponseWire::default().stamp_response(value); }
         }
     }
@@ -701,6 +943,18 @@ async fn forward_with_policy(
         }
         tracker.capture_upstream_error(status.as_u16(), value);
         if status.is_success() {
+            if !compact && prepared.source_body["generate"] != false
+                && super::response_product::empty_completion(value) {
+                let error = ServiceError::new(502, super::response_product::CODE, super::response_product::MESSAGE);
+                tracker.capture_usage(&value.get("response").unwrap_or(value).get("usage").cloned());
+                tracker.fail(&error).await;
+                return Err(error);
+            }
+            if super::events::silent_incomplete_termination(value) {
+                let error = empty_incomplete_error();
+                tracker.fail(&error).await;
+                return Err(error);
+            }
             if super::upstream_errors::chat_failure(value, 502).is_some() {
                 let error = super::output_error::event_failure(value, 502);
                 tracker.fail(&error).await;
@@ -754,6 +1008,13 @@ async fn forward_with_policy(
         .as_ref()
         .and_then(|value| super::events::response_terminal_kind(value))
         .filter(|kind| !matches!(*kind, "response.completed" | "response.done"));
+    if status.is_success() && failed_terminal.is_none() && !compact && prepared.raw_chat.is_none()
+        && super::output_error::is_codex_client(&prepared.source_headers)
+    {
+        if let Some(doc) = value.as_mut() {
+            normalized |= super::response_wire::switch_metadata(&tracker, doc).await;
+        }
+    }
     tracker
         .complete(
             status.as_u16(),
@@ -777,6 +1038,7 @@ pub(super) struct HttpResponseStream {
     pub headers: HeaderMap,
     pub bytes: super::upstream::ByteStream,
     pub is_sse: bool,
+    pub canonical: Option<super::upstream::CanonicalStream>,
 }
 
 /// Open and normalize HTTP upstreams without consuming the request/session owner.
@@ -791,48 +1053,68 @@ pub(super) async fn open_response_stream(
     policy: &ExecutionPolicy,
     deadline: Deadline,
 ) -> Result<HttpResponseStream, ServiceError> {
-    let mut bootstrap_attempts = 0;
     loop {
         let response = super::retry::send(state, prepared, tracker, compact, policy).await?;
         let status = response.status();
         let headers = response.headers().clone();
         tracker.quota_headers(&headers);
         tracker.set_retry_after(retry_after_headers(&headers));
-        mapping::observe_headers(state, prepared, &headers).await?;
+        if !client_stream {
+            mapping::observe_headers(state, prepared, &headers).await?;
+        }
+        let raw_proof = (client_stream
+            && !compact
+            && prepared.multi_agent_context.is_active()
+            && prepared.route.wire_api == WireApi::Responses)
+            .then(super::stream_recovery::RawProof::new);
+        if let Some(candidate) = tracker.stream_recovery.as_mut() {
+            candidate.raw_proof = raw_proof.clone();
+        }
         let mut stop = state.stop.clone();
         let mut upstream = tokio::select! {
             _ = stop.wait() => Err(stopping_error()),
-            result = deadline::timeout_at(deadline, super::upstream::canonical_stream(state, response, &prepared.route, compact, prepared.grok_context.clone(), prepared.plan_tools_context.clone(), prepared.multi_agent_context.clone(), &prepared.body, super::anthropic_search_cache::scope(prepared), policy.idle_timeout)) => result.map_err(|_| super::retry::total_timeout()).and_then(|value| value),
+            result = deadline::timeout_at(deadline, super::upstream::canonical_stream(state, response, &prepared.route, compact, prepared.grok_context.clone(), prepared.plan_tools_context.clone(), prepared.multi_agent_context.clone(), &prepared.body, super::anthropic_search_cache::scope(prepared), policy.idle_timeout, raw_proof.clone())) => result.map_err(|_| super::retry::total_timeout()).and_then(|value| value),
         }?;
         if upstream.is_sse && status.is_success() && client_stream {
-            match prefetch(state, upstream.bytes, policy, deadline).await {
+            let can_retry = super::retry::stream_bootstrap_can_retry(tracker, policy);
+            let hold_metadata = can_retry
+                && tracker.stream_bootstrap_retries == 0
+                && !compact
+                && super::stream_recovery::replay_safe_after_metadata(prepared, &prepared.body);
+            match prefetch(
+                state,
+                upstream.bytes,
+                policy,
+                deadline,
+                hold_metadata.then_some((&mut tracker.stream_metadata_retry, raw_proof.as_ref())),
+            )
+            .await
+            {
                 Ok(bytes) => upstream.bytes = bytes,
                 Err(error)
-                    if bootstrap_attempts < policy.bootstrap_retries
+                    if can_retry
                         && !state.stop.stopped()
                         && tokio::time::Instant::now() < deadline =>
                 {
-                    tracker.attempt_error(&error);
-                    bootstrap_attempts += 1;
-                    super::retry::delay(
-                        state,
-                        policy.retry_base_delay,
-                        policy.retry_max_delay,
-                        deadline,
+                    super::retry::retry_stream_bootstrap(
+                        state, prepared, tracker, policy, deadline, &error,
                     )
                     .await?;
-                    super::retry::renew_transport_after_failure(state, prepared, tracker, &error).await?;
-                    prepared.execution = prepared.execution.renew_open();
                     continue;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if client_stream {
+            // Publish turn state only after selecting the stream to deliver.
+            mapping::observe_headers(state, prepared, &headers).await?;
         }
         return Ok(HttpResponseStream {
             status,
             headers,
             bytes: upstream.bytes,
             is_sse: upstream.is_sse,
+            canonical: None,
         });
     }
 }
@@ -847,19 +1129,104 @@ struct StreamingResponse {
     tracker: RequestTracker,
     finished: bool,
     fence: super::bootstrap::Fence,
+    stream_recovery: super::stream_recovery::Fence,
     recovery_generation: u64,
     sequence: u64,
     pending_error: Option<ServiceError>,
+    abort_downstream: bool,
     policy: ExecutionPolicy,
     deadline: Deadline,
     idle_deadline: tokio::time::Instant,
     keepalive_deadline: tokio::time::Instant,
 }
 
+fn committed_reasoning(event: &Value) -> bool {
+    let text = match event["type"].as_str() {
+        Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => &event["delta"],
+        Some("response.reasoning_summary_text.done" | "response.reasoning_text.done") => &event["text"],
+        _ => return false,
+    };
+    text.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+#[test]
+fn nonempty_reasoning_closes_replay_without_claiming_a_visible_answer() {
+    use serde_json::json;
+    for (kind, field) in [
+        ("response.reasoning_summary_text.delta", "delta"),
+        ("response.reasoning_text.delta", "delta"),
+        ("response.reasoning_summary_text.done", "text"),
+        ("response.reasoning_text.done", "text"),
+    ] {
+        let mut observation = ResponseObservation::default();
+        let mut fence = super::bootstrap::Fence::new(true);
+        let mut event = json!({"type": kind, (field): ""});
+        assert!(!committed_reasoning(&event));
+        assert!(fence.observe(Some(&event), 90, false).is_none());
+        assert!(fence.active());
+        event[field] = json!("working");
+        assert!(fence.observe(Some(&event), 100, false).is_none());
+        assert!(!fence.active());
+        assert!(committed_reasoning(&event));
+        assert!(!observation.check_product(&mut event, &Value::Null));
+        assert!(!observation.visible_product);
+    }
+    assert!(!committed_reasoning(&json!({"type": "response.created", "text":"hello"})));
+}
+
 impl StreamingResponse {
+    // Once execution has closed *both* recovery paths, the wire copy,
+    // bridge and original input are no longer used by this HTTP stream.
+    // Preserve the immutable binding, partial-history fallback if needed,
+    // and all non-input fields used for public output and switch notices.
+    fn release_sent_input(&mut self, event: &Value) {
+        if self.fence.active()
+            || self.stream_recovery.has_candidate()
+            || self.tracker.large_upload.is_none()
+            || self.prepared.route.wire_api != WireApi::Responses
+            || self.prepared.raw_chat.is_some()
+            || self.prepared.image_route_request.is_some()
+            || self.prepared.compact
+            || self.prepared.body.is_null()
+        {
+            return;
+        }
+        // Reasoning commits the request but is not a visible answer.
+        if !self.observation.visible_product && !committed_reasoning(event) {
+            return;
+        }
+        self.prepared.body = Value::Null;
+        self.prepared.bridge_body = None;
+        if let Some(source) = self.prepared.source_body.as_object_mut() {
+            source.remove("input");
+        }
+        if !self.prepared.binding.needs_partial_history_plan() {
+            self.prepared.rebuild_plan = None;
+        }
+        if let Some(upload) = self.tracker.large_upload.as_mut() {
+            upload.release_input();
+        }
+    }
+
     async fn observe_frames(&mut self, frames: Vec<SseFrame>) -> Result<Bytes, ServiceError> {
         let mut bytes = Vec::new();
-        for frame in frames {
+        for mut frame in frames {
+            // Observe original SSE names and payload before public normalization.
+            self.stream_recovery.observe(&frame);
+            if self.prepared.route.chatgpt_plan {
+                let mut normalized = false;
+                if let Some(event) = frame.value.as_mut() {
+                    normalized |= super::official_fallback::normalize_sharing_quota_error(event);
+                }
+                if let Some(event) = frame.identity_event.as_mut() {
+                    normalized |= super::official_fallback::normalize_sharing_quota_error(event);
+                }
+                if normalized {
+                    if let Some(event) = frame.value.as_ref() {
+                        frame.bytes = super::response_wire::rewrite_frame(&frame.bytes, event);
+                    }
+                }
+            }
             if let Some(opened)=pre_business::recover(&self.state,&mut self.prepared,&mut self.tracker,
                 &mut self.fence,&frame,self.observation.retry_after,&self.policy,self.deadline,true).await? {
                 self.recovery_generation=self.recovery_generation.saturating_add(1);
@@ -874,6 +1241,10 @@ impl StreamingResponse {
             let mut outgoing = frame.bytes.clone();
             if let Some(mut event) = frame.value {
                 self.tracker.first_response_event(&event);
+                if !self.prepared.compact && self.observation.check_product(&mut event, &self.prepared.source_body) {
+                    frame.identity_event = None;
+                }
+                self.release_sent_input(&event);
                 if self.prepared.route.chatgpt_plan {
                     super::chatgpt_plan_wire::validate_event(frame.identity_event.as_ref().unwrap_or(&event))?;
                 }
@@ -907,7 +1278,7 @@ impl StreamingResponse {
                 if self.observation.succeeded {
                     self.tracker.record_response_model(&self.prepared.route, frame.identity_event.as_ref().unwrap_or(&event));
                 }
-                if super::replay_wire::instructions(&self.prepared.source_body, &mut event) | self.wire.stamp_event(&mut event) { outgoing = super::response_wire::rewrite_frame(&frame.bytes, &event); }
+                let changed = super::replay_wire::instructions(&self.prepared.source_body, &mut event) | self.wire.stamp_event(&mut event);
                 self.tracker
                     .response_tier(self.observation.service_tier.as_deref());
                 self.tracker.capture_usage(&self.observation.usage);
@@ -924,7 +1295,28 @@ impl StreamingResponse {
                     bytes.extend_from_slice(&super::output_error::event_sse(&self.wire.failure(&error, codex, event_sequence)));
                     break;
                 }
+                if super::events::response_terminal_kind(&event) == Some("response.incomplete")
+                    && super::events::silent_incomplete_termination(&event)
+                {
+                    // An unexplained zero-token `response.incomplete` is an
+                    // upstream glitch, not a semantic terminal: forwarding it
+                    // makes Codex clients abort the turn as a non-retryable
+                    // error (`Incomplete response returned, reason: unknown`)
+                    // and skips their built-in stream reconnect. Drop the frame;
+                    // the body loop aborts the stream after flushing what was
+                    // already observed.
+                    self.abort_downstream = true;
+                    break;
+                }
                 if !super::response_wire::visible(&event, super::output_error::is_codex_client(&self.prepared.source_headers)) { continue; }
+                if public_frame {
+                    for notice in self.wire.present_switch(&mut event, &self.tracker, &self.prepared).await {
+                        bytes.extend_from_slice(&super::output_error::event_sse(&notice));
+                    }
+                    if changed || self.wire.has_switch_notice() {
+                        outgoing = super::response_wire::rewrite_frame(&frame.bytes, &event);
+                    }
+                }
             }
             if public_frame {
                 bytes.extend_from_slice(&outgoing);
@@ -964,7 +1356,7 @@ impl StreamingResponse {
     }
 }
 
-async fn read_bounded(
+pub(super) async fn read_bounded(
     state: &AppState,
     mut stream: super::upstream::ByteStream,
     tracker: &mut RequestTracker,
@@ -1007,6 +1399,10 @@ async fn read_bounded(
     }
 }
 
+fn empty_incomplete_error() -> ServiceError {
+    ServiceError::new(502, "empty_incomplete_stream", "Upstream returned an unexplained incomplete response without output")
+}
+
 async fn collect_sse(
     state: &Arc<AppState>,
     prepared: &mut Prepared,
@@ -1022,7 +1418,7 @@ async fn collect_sse(
         retry_after: initial_retry_after,
         ..Default::default()
     };
-    let mut fence=super::bootstrap::Fence::new(!prepared.route.chatgpt_plan);
+    let mut fence=super::bootstrap::Fence::new(!prepared.route.chatgpt_plan || policy.continuous_overload_retry);
     let mut total = 0usize;
     let mut stop = state.stop.clone();
     'read: loop {
@@ -1043,7 +1439,15 @@ async fn collect_sse(
                         "Upstream response exceeds the configured size limit",
                     ));
                 }
-                for frame in decoder.push_frames(&chunk)? {
+                for mut frame in decoder.push_frames(&chunk)? {
+                    if prepared.route.chatgpt_plan {
+                        if let Some(event) = frame.value.as_mut() {
+                            super::official_fallback::normalize_sharing_quota_error(event);
+                        }
+                        if let Some(event) = frame.identity_event.as_mut() {
+                            super::official_fallback::normalize_sharing_quota_error(event);
+                        }
+                    }
                     if let Some(opened)=pre_business::recover(state,prepared,tracker,&mut fence,&frame,
                         observation.retry_after,policy,deadline,false).await? {
                         stream=opened.bytes;
@@ -1054,6 +1458,13 @@ async fn collect_sse(
                     }
                     let Some(mut event) = frame.value else { continue };
                     tracker.first_response_event(&event);
+                    if !prepared.compact && observation.check_product(&mut event, &prepared.source_body) {
+                        frame.identity_event = None;
+                        tracker.capture_usage(&event.pointer("/response/usage").cloned());
+                    }
+                    if super::events::silent_incomplete_termination(&event) {
+                        return Err(empty_incomplete_error());
+                    }
                     if prepared.route.chatgpt_plan {
                         super::chatgpt_plan_wire::validate_event(frame.identity_event.as_ref().unwrap_or(&event))?;
                     }
@@ -1091,7 +1502,15 @@ async fn collect_sse(
                 ))
             }
             None => {
-                for frame in decoder.finish_frames()? {
+                for mut frame in decoder.finish_frames()? {
+                    if prepared.route.chatgpt_plan {
+                        if let Some(event) = frame.value.as_mut() {
+                            super::official_fallback::normalize_sharing_quota_error(event);
+                        }
+                        if let Some(event) = frame.identity_event.as_mut() {
+                            super::official_fallback::normalize_sharing_quota_error(event);
+                        }
+                    }
                     if let Some(opened)=pre_business::recover(state,prepared,tracker,&mut fence,&frame,
                         observation.retry_after,policy,deadline,false).await? {
                         stream=opened.bytes;
@@ -1102,6 +1521,13 @@ async fn collect_sse(
                     }
                     let Some(mut event) = frame.value else { continue };
                     tracker.first_response_event(&event);
+                    if !prepared.compact && observation.check_product(&mut event, &prepared.source_body) {
+                        frame.identity_event = None;
+                        tracker.capture_usage(&event.pointer("/response/usage").cloned());
+                    }
+                    if super::events::silent_incomplete_termination(&event) {
+                        return Err(empty_incomplete_error());
+                    }
                     if prepared.route.chatgpt_plan {
                         super::chatgpt_plan_wire::validate_event(frame.identity_event.as_ref().unwrap_or(&event))?;
                     }
@@ -1185,38 +1611,88 @@ pub(super) async fn prefetch(
     mut bytes: super::upstream::ByteStream,
     policy: &ExecutionPolicy,
     deadline: Deadline,
+    metadata_retry: Option<(&mut bool, Option<&super::stream_recovery::RawProof>)>,
 ) -> Result<super::upstream::ByteStream, ServiceError> {
     let mut stop = state.stop.clone();
     let idle = tokio::time::Instant::now() + policy.idle_timeout;
+    // Keep response IDs private while a metadata-only attempt can still be replaced.
+    let mut metadata_deadline = idle;
+    let mut buffered = Vec::new();
+    let mut decoder = SseDecoder::without_output_repair(state.options.max_event_bytes);
+    let mut buffered_bytes: usize = 0;
+    let mut events = 0;
     loop {
         let next = tokio::select! {
             _ = stop.wait() => return Err(stopping_error()),
             _ = deadline::sleep_until(deadline) => return Err(super::retry::total_timeout()),
+            _ = deadline::sleep_until(metadata_deadline), if !buffered.is_empty() => break,
             _ = deadline::sleep_until(idle) => return Err(ServiceError::new(504, "upstream_idle_timeout", "Upstream stream stopped responding")),
             next = bytes.next() => next,
         };
         match next {
             Some(Ok(chunk)) if chunk.is_empty() => continue,
             Some(Ok(chunk)) => {
-                return Ok(stream::once(async move { Ok(chunk) }).chain(bytes).boxed())
+                if buffered.is_empty() {
+                    metadata_deadline = (tokio::time::Instant::now() + super::bootstrap::MAX_HOLD).min(idle);
+                }
+                buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                let pending_metadata = metadata_retry.is_some()
+                    && buffered_bytes < super::bootstrap::MAX_BYTES
+                    && decoder.push_frames(&chunk).is_ok_and(|frames| {
+                        events += frames.len();
+                        events < super::bootstrap::MAX_EVENTS
+                            && !decoder.done
+                            && frames.iter().all(super::stream_recovery::control_frame)
+                    });
+                buffered.push(Ok(chunk));
+                if !pending_metadata {
+                    break;
+                }
             }
             Some(Err(error)) => {
-                return Err(transport_failure(
+                let failure = transport_failure(
                     502,
                     "upstream_stream_error",
-                    "Upstream stream disconnected before its first event",
+                    "Upstream response stream disconnected",
                     &error,
-                ))
+                );
+                if buffered.is_empty() {
+                    return Err(failure);
+                }
+                if let Some((metadata_retry, _raw_proof)) =
+                    metadata_retry.filter(|(_, raw_proof)| {
+                    tokio::time::Instant::now() < metadata_deadline
+                        && decoder.at_frame_boundary()
+                        && failure.transport_failure_kind().is_some()
+                        && raw_proof.is_none_or(|proof| proof.permits(&failure))
+                }) {
+                    *metadata_retry = true;
+                    return Err(failure);
+                }
+                buffered.push(Err(error));
+                break;
             }
             None => {
-                return Err(ServiceError::new(
+                let failure = ServiceError::new(
                     502,
                     "incomplete_upstream_stream",
-                    "Upstream stream ended before its first event",
-                ))
+                    "Upstream stream ended before a terminal response",
+                );
+                if buffered.is_empty() {
+                    return Err(failure);
+                }
+                if let Some((metadata_retry, _)) = metadata_retry.filter(|(_, raw_proof)| {
+                    decoder.at_frame_boundary()
+                        && raw_proof.is_none_or(|proof| proof.permits(&failure))
+                }) {
+                    *metadata_retry = true;
+                    return Err(failure);
+                }
+                break;
             }
         }
     }
+    Ok(stream::iter(buffered).chain(bytes).boxed())
 }
 
 struct ImmediateResponse {
@@ -1383,19 +1859,3 @@ async fn immediate_error_response(
     }
     super::output_error::event_sse(&event)
 }
-
-#[cfg(test)]
-#[path = "transport_tests.rs"]
-mod transport_tests;
-
-#[cfg(test)]
-#[path = "response_format_tests.rs"]
-mod response_format_tests;
-
-#[cfg(test)]
-#[path = "preparation_timeout_tests.rs"]
-mod preparation_timeout_tests;
-
-#[cfg(test)]
-#[path = "official_late_rejection_tests.rs"]
-mod official_late_rejection_tests;

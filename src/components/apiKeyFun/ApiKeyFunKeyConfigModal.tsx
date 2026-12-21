@@ -1,3 +1,4 @@
+import { relayRoute } from '../../utils/apikeyFunLinks';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, RefreshCw, X } from 'lucide-react';
@@ -9,13 +10,18 @@ import {
   detectApiKeyFunPlatform,
   resolveApiKeyFunFamily,
   resolveDefaultModel,
+  isApiKeyFunGeminiModel,
+  resolveApiKeyFunGeminiModel,
   type ApiKeyFunClientId,
   type ApiKeyFunFamily,
   type ApiKeyFunFamilyPreset,
 } from '../../utils/apikeyFunClientConfigs';
+import { applyApiKeyFunGeminiCliEnv } from '../../services/apiKeyFunGeminiCli';
+import { ModalErrorMessage, useModalErrorState } from '../ModalErrorMessage';
 import './ApiKeyFunKeyConfigModal.css';
 
 export interface ApiKeyFunKeyConfigModalProps {
+  endpoint: string;
   keyName: string;
   apiKey: string;
   models: readonly string[];
@@ -33,6 +39,7 @@ const ALL_CLIENTS: ApiKeyFunClientId[] = [
 /** 中转站「使用密钥」弹窗：按分组渲染客户端配置，支持一键写入本机。 */
 export function ApiKeyFunKeyConfigModal({
   keyName,
+  endpoint,
   apiKey,
   models,
   modelsLoading,
@@ -66,7 +73,9 @@ export function ApiKeyFunKeyConfigModal({
   const [model, setModel] = useState('');
   useEffect(() => {
     if (!family) return;
-    setModel(resolveDefaultModel(family, models));
+    setModel(family.id === 'gemini'
+      ? resolveApiKeyFunGeminiModel(models) ?? family.fallbackModel
+      : resolveDefaultModel(family, models));
   }, [family, models]);
 
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
@@ -75,21 +84,45 @@ export function ApiKeyFunKeyConfigModal({
     if (!family) return null;
     return buildApiKeyFunClientPreview({
       family,
+      endpoint,
       client,
       apiKey,
       model: model || family.fallbackModel,
       platform,
     });
-  }, [apiKey, client, family, model, platform]);
+  }, [apiKey, client, endpoint, family, model, platform]);
 
   const modelOptions = useMemo(
     () =>
       [...models]
         .map((item) => item.trim())
-        .filter(Boolean)
+        .filter((id) => id && (family?.id !== 'gemini' || isApiKeyFunGeminiModel(id)))
         .map((item) => ({ value: item, label: item })),
-    [models],
+    [family, models],
   );
+
+  const [writing, setWriting] = useState(false);
+  const [appliedModel, setAppliedModel] = useState('');
+  const error = useModalErrorState();
+  const canApplyGemini = family?.id === 'gemini' && client === 'gemini_cli'
+    && modelOptions.some((option) => option.value === model);
+
+  const applyGemini = async () => {
+    if (!canApplyGemini || writing) return;
+    setWriting(true);
+    error.clear();
+    setAppliedModel('');
+    try {
+      await applyApiKeyFunGeminiCliEnv({ apiKey, model, mainland: relayRoute(endpoint) === 'mainland' });
+      setAppliedModel(model);
+    } catch (cause) {
+      error.report(t('apiKeyFun.keyManager.addToGeminiCliFailed', {
+        error: cause instanceof Error ? cause.message : String(cause),
+      }));
+    } finally {
+      setWriting(false);
+    }
+  };
 
   const handleCopy = async (label: string, text: string) => {
     try {
@@ -154,7 +187,8 @@ export function ApiKeyFunKeyConfigModal({
                   value={model}
                   options={modelOptions}
                   placeholder={t('apiKeyFun.models.title', '可用模型')}
-                  onChange={setModel}
+                  disabled={writing}
+                  onChange={(value) => { error.clear(); setAppliedModel(''); setModel(value); }}
                 />
               ) : (
                 <span className="apikey-fun-config-detected">
@@ -214,10 +248,18 @@ export function ApiKeyFunKeyConfigModal({
         </div>
 
         <footer className="apikey-fun-config-foot">
+          <ModalErrorMessage message={error.message} scrollKey={error.scrollKey} position="bottom" />
+          {canApplyGemini && (
+            <button type="button" className="btn btn-primary" disabled={writing || appliedModel === model}
+              onClick={() => void applyGemini()}>
+              {writing ? t('apiKeyFun.apply.applying') : appliedModel === model
+                ? t('apiKeyFun.keyManager.geminiCliAdded') : t('apiKeyFun.keyManager.addToGeminiCli')}
+            </button>
+          )}
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             {t('common.close', '关闭')}
           </button>
-</footer>
+        </footer>
       </div>
     </div>
   );

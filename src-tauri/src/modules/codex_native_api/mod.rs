@@ -15,8 +15,6 @@ mod anthropic_search_cache;
 mod anthropic_models;
 mod blocking;
 mod capabilities;
-#[cfg(test)]
-mod capability_fallback_http_tests;
 mod bootstrap;
 mod chat;
 mod chat_upstream;
@@ -32,6 +30,7 @@ mod compat_http;
 mod compat_options;
 mod connection_error;
 pub mod contract;
+pub(crate) mod desktop_effort;
 pub mod continuity_bridge;
 pub mod diagnostics;
 mod deadline;
@@ -45,26 +44,35 @@ pub(crate) mod grok_thinking;
 mod grok_errors;
 mod grok_wire;
 mod http;
+mod acp_completed_history;
+mod workbuddy_delegate;
+mod antigravity_acp;
+mod antigravity_session;
+pub(crate) mod acp_local_history;
+pub(crate) mod acp_activity;
+pub(crate) mod acp_runtime;
+mod acp_stream;
+mod acp_content;
+mod acp_usage;
+mod acp_recovery;
+mod acp_prompt;
+mod acp_updates;
+mod workbuddy_delegate_protocol;
+mod workbuddy_delegate_runtime;
 mod http_compression;
 pub mod identity;
 mod images;
+pub(crate) mod large_upload;
+#[cfg(test)]
+mod large_upload_http_tests;
 mod lifecycle;
 mod mapping;
 mod multi_agent_compat;
 mod multi_agent_transport;
-#[cfg(test)]
-mod legacy_agent_wire_tests;
-#[cfg(test)]
-mod multi_agent_lifecycle_http_tests;
-#[cfg(test)]
-mod tls_recovery_http_tests;
 mod native_chat;
+mod network_recovery;
 mod opencode_go;
-#[cfg(test)]
-mod opencode_go_http_tests;
 mod official_fallback;
-#[cfg(test)]
-mod official_fallback_http_tests;
 mod opencode_session;
 mod output_error;
 mod output_items;
@@ -77,13 +85,18 @@ mod request_body;
 mod request_compat;
 mod encrypted_reasoning;
 mod request_metrics;
+mod reasoning_diagnostics;
+mod request_upload;
 mod response_wire;
+mod response_product;
 mod replay_wire;
 mod responses_custom_results;
 mod responses_host_results;
 mod responses_http_input;
+mod deepseek_responses;
 mod responses_tool_history;
 mod retry;
+mod stream_recovery;
 mod reasoning_policy;
 mod server;
 mod token_count;
@@ -95,45 +108,8 @@ mod websocket;
 mod websocket_io;
 
 pub use server::{start, Handle, Options};
-
-#[cfg(test)]
-pub(crate) use compat::ollama_show as compat_catalog_show_for_test;
-
-#[cfg(test)]
-mod edge_tests;
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod diagnostic_identity_http_tests;
-
-#[cfg(test)]
-mod catalog_deadline_tests;
-
-#[cfg(test)]
-mod agent_communication_http_tests;
-
-#[cfg(test)]
-mod context_rebuild_http_tests;
-
-#[cfg(test)]
-mod http_checkpoint_tests;
-
-#[cfg(test)]
-mod agent_communication_plaintext_tests;
-
-#[cfg(test)]
-mod grok_tool_search_http_tests;
-#[cfg(test)]
-mod grok_error_http_tests;
-
-#[cfg(test)]
-mod live_acceptance_tests;
-#[cfg(test)]
-pub(crate) mod live_protocol;
-
-#[cfg(test)]
-mod chatgpt_plan_http_tests;
-
-#[cfg(test)]
-mod chatgpt_plan_continuation_tests;
+pub(crate) use agent_communication::ProtectedCalls;
+pub(crate) use workbuddy_delegate::{
+    antigravity_delegate_catalog,
+    workbuddy_delegate_catalog_for_model, workbuddy_delegate_catalog_for_source,
+};

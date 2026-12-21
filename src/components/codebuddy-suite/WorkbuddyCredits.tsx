@@ -11,6 +11,7 @@ import {
   getWorkbuddyRecentCreditUsage,
   type WorkbuddyCreditUsageRow,
 } from '../../services/workbuddyService';
+import { workbuddyNeedsReauthorization } from '../../utils/workbuddyAuth';
 import type { WorkbuddyAccount } from '../../types/workbuddy';
 import {
   getWorkbuddyCredits,
@@ -21,6 +22,7 @@ import {
 } from '../../utils/workbuddyCredits';
 import { parseDateTimeToEpoch, parseNumeric } from '../../utils/codebuddy-suite/parser';
 import { ModalErrorMessage } from '../ModalErrorMessage';
+import { WorkbuddyExpiringCreditsBadge } from './WorkbuddyExpiringCreditsBadge';
 
 type Credits = ReturnType<typeof getWorkbuddyCredits>;
 const groupKey = (kind: WorkbuddyCreditGroup) => `workbuddy.credits.${kind}` as const;
@@ -37,15 +39,19 @@ function useCreditFormat() {
 
 export function WorkbuddyCreditsSummary({
   credits,
+  account,
   onGroup,
   onDetails,
   international = false,
   showBreakdown = false,
+  showGroupTimes = false,
 }: {
   credits: Credits;
+  account?: WorkbuddyAccount;
   onDetails?: () => void;
   international?: boolean;
   showBreakdown?: boolean;
+  showGroupTimes?: boolean;
   onGroup?: (group: WorkbuddyCreditGroup) => void;
 }) {
   const { t } = useTranslation();
@@ -53,17 +59,31 @@ export function WorkbuddyCreditsSummary({
   return (
     <div className={`workbuddy-credits-summary${onDetails ? ' workbuddy-credits-compact' : ''}`}>
       {credits.left != null && (
-        <div className="workbuddy-credit-balance">
-          <div className="workbuddy-credit-balance-value">
-            <span>{t('workbuddy.credits.total')}</span>
-            <strong>{number.format(credits.left)}</strong>
+        <>
+          <div className="workbuddy-credit-balance">
+            <div className="workbuddy-credit-balance-value">
+              <span>{t('workbuddy.credits.total')}</span>
+              <div className="workbuddy-credit-balance-amount">
+                <strong>{number.format(credits.left)}</strong>
+                {account && (
+                  <WorkbuddyExpiringCreditsBadge
+                    account={account}
+                    international={international}
+                    onClick={onDetails}
+                  />
+                )}
+              </div>
+            </div>
           </div>
+          {/* 明细入口固定在数字下一行：数字右侧留给后续扩展，且不受到期标签宽度影响 */}
           {onDetails && (
-            <button type="button" className="btn btn-sm workbuddy-credit-link" onClick={onDetails}>
-              {t('workbuddy.credits.details')} <ChevronRight size={13} aria-hidden="true" />
-            </button>
+            <div className="workbuddy-credit-details-row">
+              <button type="button" className="btn btn-sm workbuddy-credit-link" onClick={onDetails}>
+                {t('workbuddy.credits.details')} <ChevronRight size={13} aria-hidden="true" />
+              </button>
+            </div>
           )}
-        </div>
+        </>
       )}
       {showBreakdown && credits.left != null && (
         <div className="workbuddy-credit-muted workbuddy-credit-breakdown">
@@ -103,7 +123,7 @@ export function WorkbuddyCreditsSummary({
             <div className="workbuddy-credit-track" aria-hidden="true">
               <span style={{ width: `${usedPercent}%` }} />
             </div>
-            {(international || onGroup) && timeText && (
+            {(international || onGroup || showGroupTimes) && timeText && (
               <div className="workbuddy-credit-muted workbuddy-credit-time" title={timeText}>{timeText}</div>
             )}
             {onGroup && (
@@ -368,7 +388,12 @@ export function WorkbuddyCreditsDialog({ account, accountLabel, onClose }: {
               </div>
               {!usage && (
                 <>
-                  {account.quota_query_last_error && (
+                  {workbuddyNeedsReauthorization(account) ? (
+                    <div className="workbuddy-credit-muted" role="status">
+                      {t('common.shared.quota.authExpired')}
+                      {credits.left != null && <> · {t('common.shared.quota.cachedData')}</>}
+                    </div>
+                  ) : account.quota_query_last_error && (
                     <div className="workbuddy-credit-muted" role="status">
                       {t(credits.left == null ? 'workbuddy.quotaQuery.failedRefreshCompact' : 'common.shared.quota.cachedRefreshFailed')}
                     </div>

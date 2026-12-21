@@ -4,7 +4,23 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-const METADATA_LIMIT: u64 = 1024 * 1024;
+pub(super) const METADATA_LIMIT: u64 = 1024 * 1024;
+pub(super) const COMPRESSED_TOKEN_RECORD_LIMIT: usize = 1024 * 1024;
+
+pub(super) fn token_totals(info: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    let usage = info.get("total_token_usage")?;
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    Some((
+        count("input_tokens"),
+        count("output_tokens"),
+        count("total_tokens"),
+    ))
+}
 
 // Detect the frame itself: restore/import staging files deliberately use .tmp.
 pub(in crate::modules) fn open(path: &Path) -> io::Result<Box<dyn Read>> {
@@ -21,6 +37,10 @@ pub(in crate::modules) fn open(path: &Path) -> io::Result<Box<dyn Read>> {
 }
 
 pub(super) fn metadata(path: &Path) -> io::Result<Option<serde_json::Value>> {
+    metadata_with_bytes(path).map(|(value, _)| value)
+}
+
+pub(super) fn metadata_with_bytes(path: &Path) -> io::Result<(Option<serde_json::Value>, u64)> {
     let mut reader = BufReader::new(open(path)?.take(METADATA_LIMIT + 1));
     let mut consumed = 0usize;
     let mut line = Vec::new();
@@ -28,7 +48,7 @@ pub(super) fn metadata(path: &Path) -> io::Result<Option<serde_json::Value>> {
         line.clear();
         let count = reader.read_until(b'\n', &mut line)?;
         if count == 0 {
-            return Ok(None);
+            return Ok((None, consumed as u64));
         }
         consumed += count;
         if consumed as u64 > METADATA_LIMIT {
@@ -41,12 +61,13 @@ pub(super) fn metadata(path: &Path) -> io::Result<Option<serde_json::Value>> {
             continue;
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            return Ok(None);
+            return Ok((None, consumed as u64));
         };
-        return Ok(
+        return Ok((
             (value.get("type").and_then(serde_json::Value::as_str) == Some("session_meta"))
                 .then_some(value),
-        );
+            consumed as u64,
+        ));
     }
 }
 
@@ -109,7 +130,47 @@ pub(super) fn same_storage_path(left: &Path, right: &Path) -> bool {
             path.to_path_buf()
         }
     };
-    plain(left) == plain(right)
+    let (left, right) = (plain(left), plain(right));
+    #[cfg(windows)]
+    {
+        left == right || same_windows_rollout_path(&left, &right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+// Profile copy can store a canonical (verbatim) path in SQLite while discovery
+// starts from an ordinary path. Compare spellings only, never resolve links or
+// fold the case of filenames: two physical segments may share one thread ID.
+#[cfg(windows)]
+fn same_windows_rollout_path(left: &Path, right: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    if !left.is_absolute() || !right.is_absolute() {
+        return false;
+    }
+    let (mut a, mut b) = (left.components(), right.components());
+    let (Some(Component::Prefix(p)), Some(Component::Prefix(q))) = (a.next(), b.next()) else {
+        return false;
+    };
+    let same_root = match (p.kind(), q.kind()) {
+        (Prefix::Disk(x), Prefix::VerbatimDisk(y)) | (Prefix::VerbatimDisk(x), Prefix::Disk(y)) => {
+            x.eq_ignore_ascii_case(&y)
+        }
+        (Prefix::UNC(s, h), Prefix::VerbatimUNC(t, k))
+        | (Prefix::VerbatimUNC(s, h), Prefix::UNC(t, k)) => s == t && h == k,
+        _ => false,
+    };
+    // A trailing dot/space can name a different entry in the verbatim namespace.
+    same_root
+        && a.clone().all(|component| match component {
+            Component::RootDir => true,
+            Component::Normal(name) => !matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')),
+            _ => false,
+        })
+        && a.eq(b)
 }
 
 pub(crate) fn materialize_bounded(source: &Path, target: &Path) -> io::Result<()> {
@@ -143,4 +204,73 @@ pub(crate) fn materialize_bounded(source: &Path, target: &Path) -> io::Result<()
         return Err(io::Error::other("rollout changed while preparing export"));
     }
     output.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_aliases_respect_directory_and_platform() {
+        let windows = cfg!(windows);
+        for (left, right, expected) in [
+            ("sessions/a.jsonl", "sessions/a.jsonl.zst", true),
+            ("sessions/a.jsonl", "archived_sessions/a.jsonl.zst", false),
+            (r"c:/项目/a.jsonl", r"\\?\C:\项目\a.jsonl.zst", windows),
+            (
+                r"\\host\share\a.jsonl",
+                r"\\?\UNC\host\share\a.jsonl",
+                windows,
+            ),
+        ] {
+            let (a, b) = (Path::new(left), Path::new(right));
+            assert_eq!(same_storage_path(a, b), expected, "{left} vs {right}");
+            assert_eq!(same_storage_path(b, a), expected, "{right} vs {left}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_verbatim_head_matches_compressed_rollout() {
+        let temp = tempfile::tempdir().unwrap();
+        let compressed = temp.path().join("rollout-current.jsonl.zst");
+        File::create(&compressed).unwrap();
+        // The database can reference the canonical plain path after compression.
+        let stored = compressed.canonicalize().unwrap().with_extension("");
+        let db = rusqlite::Connection::open(temp.path().join("state_5.sqlite")).unwrap();
+        db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES ('shared', ?1)",
+            [stored.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
+
+        let heads = current_heads(temp.path()).unwrap();
+        assert!(same_storage_path(&heads["shared"], &compressed));
+    }
+
+    #[test]
+    fn distinct_storage_paths_stay_distinct() {
+        let head = Path::new(r"\\?\C:\data\sessions\a.jsonl");
+        for other in [
+            r"D:\data\sessions\a.jsonl",
+            r"C:\data-2\sessions\a.jsonl",
+            r"C:\data\sessions\A.jsonl",
+            r"C:\data\sessions\b.jsonl.zst",
+            r"C:data\sessions\a.jsonl",
+            r"\\.\C:\data\sessions\a.jsonl",
+        ] {
+            assert!(!same_storage_path(head, Path::new(other)), "{other}");
+        }
+        assert!(!same_storage_path(
+            Path::new(r"\\?\UNC\host\share\a.jsonl"),
+            Path::new(r"\\host\other\a.jsonl"),
+        ));
+        assert!(!same_storage_path(
+            Path::new(r"\\?\C:\data.\a.jsonl"),
+            Path::new(r"C:\data.\a.jsonl"),
+        ));
+    }
 }

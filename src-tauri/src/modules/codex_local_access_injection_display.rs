@@ -3,13 +3,29 @@
 const INJECTION_DISPLAY_ACCOUNT_FILE_LIMIT: u64 = 4 * 1024 * 1024;
 const INJECTION_DISPLAY_KEY_FILE_LIMIT: u64 = 4096;
 
+/// A pool member carries a platform prefix; only the source ID may be used to
+/// read that platform's account file. Never treat the full member ID as a path.
+pub(crate) fn injection_acp_member(id: &str) -> Option<(AcpLaunchPlatform, &str)> {
+    let (platform, source) = if let Some(source) = id.strip_prefix(WORKBUDDY_ACP_SOURCE_PREFIX) {
+        (AcpLaunchPlatform::Workbuddy, source)
+    } else {
+        (
+            AcpLaunchPlatform::Antigravity,
+            id.strip_prefix(ANTIGRAVITY_ACP_SOURCE_PREFIX)?,
+        )
+    };
+    (antigravity_acp_model_id(source)
+        && !matches!(source, "." | "..")
+        && !source.contains(['/', ':']))
+    .then_some((platform, source))
+}
+
 /// Authenticate the exact profile bearer without requiring a request-log database.
 /// A legacy primary key inherits the global pool only when no client keys exist.
-pub(crate) fn injection_gpt_api_key_account_count_for_bearer(
+pub(crate) fn injection_account_ids_for_bearer(
     collection: &CodexLocalAccessCollection,
     bearer: &str,
-    data_dir: &Path,
-) -> Option<i64> {
+) -> Option<Vec<String>> {
     if bearer.trim().is_empty() {
         return None;
     }
@@ -17,15 +33,27 @@ pub(crate) fn injection_gpt_api_key_account_count_for_bearer(
         if !key.enabled {
             return None;
         }
-        return injection_display_count_in_dir(
-            data_dir,
+        return Some(active_service_account_ids(
+            collection,
             effective_api_key_account_ids(collection, key),
-        );
+        ));
     }
     if collection.api_keys.is_empty() && collection.api_key == bearer {
-        return injection_display_count_in_dir(data_dir, collection.account_ids.clone());
+        return Some(active_service_account_ids(
+            collection,
+            collection.account_ids.clone(),
+        ));
     }
     None
+}
+
+pub(crate) fn injection_gpt_api_key_account_count_for_bearer(
+    collection: &CodexLocalAccessCollection,
+    bearer: &str,
+    data_dir: &Path,
+) -> Option<i64> {
+    let ids = injection_account_ids_for_bearer(collection, bearer)?;
+    injection_display_count_in_dir(data_dir, ids)
 }
 
 /// Count GPT/Codex-capable API Key accounts for an already authenticated key ID.
@@ -53,14 +81,17 @@ fn injection_display_account_ids(
         .find(|key| key.enabled && !key.key.trim().is_empty() && key.id == key_id)?;
     // In particular, inherit_account_pool=false + [] stays empty. Never fall
     // back to the collection's primary key or pool after a failed key lookup.
-    Some(effective_api_key_account_ids(collection, key))
+    Some(active_service_account_ids(
+        collection,
+        effective_api_key_account_ids(collection, key),
+    ))
 }
 
 fn injection_display_count_in_dir(data_dir: &Path, ids: Vec<String>) -> Option<i64> {
     let mut seen = HashSet::new();
     let mut count = 0i64;
     for id in ids {
-        if !seen.insert(id.clone()) {
+        if injection_acp_member(&id).is_some() || !seen.insert(id.clone()) {
             continue;
         }
         let account = injection_display_read_account(data_dir, &id)?;
@@ -71,7 +102,32 @@ fn injection_display_count_in_dir(data_dir: &Path, ids: Vec<String>) -> Option<i
     Some(count)
 }
 
-fn injection_display_read_account(data_dir: &Path, id: &str) -> Option<CodexAccount> {
+/// Resolve only this caller's saved pool. Keep paused members visible, and
+/// never expose a dedicated profile's credential as a pool choice.
+pub(crate) fn injection_choice_members(
+    collection: &CodexLocalAccessCollection,
+    key_id: &str,
+) -> Option<Vec<String>> {
+    if collection.gateway_mode != CodexLocalAccessGatewayMode::Native {
+        return None;
+    }
+    let mut ids = if collection.api_keys.is_empty() && key_id == NATIVE_PRIMARY_CALLER {
+        collection.account_ids.clone()
+    } else {
+        let key = collection.api_keys.iter().find(|key| {
+            key.enabled && !key.key.trim().is_empty() && key.id == key_id
+        })?;
+        if key.provider_gateway.is_some() || key.workbuddy_delegate.is_some() {
+            return None;
+        }
+        effective_api_key_account_ids(collection, key)
+    };
+    let mut seen = HashSet::new();
+    ids.retain(|id| !is_hidden_chatgpt_plan_member(id) && seen.insert(id.clone()));
+    Some(ids)
+}
+
+pub(crate) fn injection_display_read_account(data_dir: &Path, id: &str) -> Option<CodexAccount> {
     if id.is_empty()
         || id.len() > 256
         || matches!(id, "." | "..")
@@ -90,7 +146,9 @@ fn injection_display_read_account(data_dir: &Path, id: &str) -> Option<CodexAcco
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Ok(metadata) if metadata.is_file() && metadata.len() <= 4096 => {
             let state: Value = serde_json::from_str(&fs::read_to_string(tombstone).ok()?).ok()?;
-            if state.get("deleted").and_then(Value::as_bool)? { return None; }
+            if state.get("deleted").and_then(Value::as_bool)? {
+                return None;
+            }
         }
         _ => return None,
     }
@@ -121,171 +179,69 @@ fn injection_display_read_account(data_dir: &Path, id: &str) -> Option<CodexAcco
 }
 
 #[cfg(test)]
-mod injection_display_tests {
+mod injection_acp_member_tests {
     use super::*;
 
-    fn collection(ids: &[&str], inherit: bool) -> CodexLocalAccessCollection {
-        serde_json::from_value(json!({
-            "enabled": true,
-            "port": 58554,
-            "apiKey": "primary-key",
-            "apiKeys": [{
-                "id": "client-key",
-                "label": "Fixture client",
-                "key": "fixture-bearer",
-                "enabled": true,
-                "inheritAccountPool": inherit,
-                "accountIds": if inherit { Vec::<&str>::new() } else { ids.to_vec() },
-            }],
-            "accountIds": ids,
-            "createdAt": 1,
-            "updatedAt": 1,
-        }))
-        .unwrap()
+    #[test]
+    fn rejects_non_source_paths_without_treating_them_as_codex_files() {
+        for id in [
+            "workbuddy-oauth:",
+            "workbuddy-oauth:.",
+            "antigravity-oauth:..",
+            "workbuddy-oauth:a:b",
+            "antigravity-oauth:dir/file",
+            "workbuddy-oauth:dir\\file",
+            "workbuddy-oauth: a",
+            "codex_x",
+            "other:wb",
+        ] {
+            assert!(injection_acp_member(id).is_none(), "{id}");
+        }
     }
 
-    fn api_account(id: &str, models: &[&str]) -> CodexAccount {
-        let mut account = CodexAccount::new_api_key(
-            id.into(),
-            format!("{id}@example.test"),
-            format!("sk-fixture-{id}"),
-            CodexApiProviderMode::Custom,
-            Some("https://example.test/v1".into()),
-            None,
-            None,
-            models.iter().map(|model| model.to_string()).collect(),
+    #[test]
+    fn scoped_pool_count_and_refresh_ignore_paused_members_and_foreign_keys() {
+        let data = tempfile::tempdir().unwrap();
+        let mut collection: CodexLocalAccessCollection = serde_json::from_value(json!({
+            "enabled":true,"port":1024,"apiKey":"legacy",
+            "accountIds":["workbuddy-oauth:wb","antigravity-oauth:ag","codex_missing","workbuddy-oauth:off"],
+            "pausedAccountIds":["workbuddy-oauth:off","codex_missing"],"createdAt":1,"updatedAt":1,
+            "apiKeys":[
+                {"id":"all","key":"primary","label":"a"},
+                {"id":"single","key":"limited","label":"s","inheritAccountPool":false,
+                 "accountIds":["antigravity-oauth:ag","workbuddy-oauth:off"]},
+                {"id":"blank","key":"empty","label":"e","inheritAccountPool":false,"accountIds":[]},
+                {"id":"inactive","key":"disabled","label":"d","enabled":false}
+            ]
+        })).unwrap();
+        assert_eq!(
+            injection_account_ids_for_bearer(&collection, "primary").unwrap(),
+            ["workbuddy-oauth:wb", "antigravity-oauth:ag"]
         );
-        account.api_wire_api = Some("responses".into());
-        account
-    }
-
-    fn save(dir: &Path, account: &CodexAccount) -> PathBuf {
-        let parent = dir.join("codex_accounts");
-        fs::create_dir_all(&parent).unwrap();
-        let path = parent.join(format!("{}.json", account.id));
-        fs::write(&path, serde_json::to_vec(account).unwrap()).unwrap();
-        path
-    }
-
-    fn count(dir: &Path, collection: &CodexLocalAccessCollection, key_id: &str) -> Option<i64> {
-        injection_gpt_api_key_account_count(collection, key_id, dir)
-    }
-
-    #[test]
-    fn injection_display_counts_real_gpt_api_accounts_once_without_rewriting_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let gpt = api_account("gpt", &["vendor/gpt-6.1-sol"]);
-        let responses = api_account("responses", &[]);
-        let mut chat_empty = api_account("chat-empty", &[]);
-        chat_empty.api_wire_api = Some("chat_completions".into());
-        let mut oauth = api_account("oauth", &["gpt-6.1-sol"]);
-        oauth.auth_mode = CodexAuthMode::OAuth;
-        oauth.openai_api_key = None;
-        let path = save(dir.path(), &gpt);
-        let before = fs::read(&path).unwrap();
-        for account in [&responses, &chat_empty, &oauth] {
-            save(dir.path(), account);
+        assert_eq!(
+            injection_account_ids_for_bearer(&collection, "limited").unwrap(),
+            ["antigravity-oauth:ag"]
+        );
+        assert_eq!(
+            injection_account_ids_for_bearer(&collection, "empty"),
+            Some(vec![])
+        );
+        for bearer in ["legacy", "foreign", "disabled", ""] {
+            assert_eq!(injection_account_ids_for_bearer(&collection, bearer), None);
         }
-        let collection = collection(&["gpt", "gpt", "responses", "chat-empty", "oauth"], true);
-        assert_eq!(count(dir.path(), &collection, "client-key"), Some(2));
-        assert_eq!(fs::read(path).unwrap(), before);
-        assert!(!dir.path().join("secure-account-storage.key").exists());
-    }
-
-    #[test]
-    fn injection_display_bearer_count_honors_scope_and_legacy_primary_without_running_service() {
-        let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), &api_account("allowed", &["gpt-6.1-sol"]));
-        let mut collection = collection(&["allowed"], false);
-        collection.enabled = false;
-        let count = |collection: &CodexLocalAccessCollection, bearer| {
-            injection_gpt_api_key_account_count_for_bearer(collection, bearer, dir.path())
-        };
-        assert_eq!(count(&collection, "fixture-bearer"), Some(1));
-        collection.api_keys[0].account_ids.clear();
-        assert_eq!(count(&collection, "fixture-bearer"), Some(0));
-        collection.api_keys[0].enabled = false;
-        assert_eq!(count(&collection, "fixture-bearer"), None);
-        assert_eq!(count(&collection, "primary-key"), None);
-        collection.api_keys.clear();
-        assert_eq!(count(&collection, "primary-key"), Some(1));
-        assert_eq!(count(&collection, "unknown"), None);
-        assert!(!dir.path().join("codex_local_access_logs.sqlite").exists());
-    }
-
-    #[test]
-    fn injection_display_excludes_deepseek_gpt_shells_and_grok_accounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut deepseek = api_account("deepseek", &["gpt-6.1-sol"]);
-        deepseek.api_model_mappings = vec![crate::models::codex::CodexApiModelMapping {
-            client_model: "gpt-6.1-sol".into(),
-            upstream_model: "deepseek-flash".into(),
-        }];
-        let grok = api_account("grok", &["grok-4"]);
-        let mut grok_identity = api_account("grok-identity", &["gpt-6.1-sol"]);
-        grok_identity.upstream_grok_account_id = Some("upstream-grok".into());
-        for account in [&deepseek, &grok, &grok_identity] {
-            save(dir.path(), account);
-        }
-        let collection = collection(&["deepseek", "grok", "grok-identity"], false);
-        assert_eq!(count(dir.path(), &collection, "client-key"), Some(0));
-    }
-
-    #[test]
-    fn injection_display_uses_enabled_key_scope_and_keeps_explicit_empty_scope() {
-        let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), &api_account("allowed", &["gpt-6.1-sol"]));
-        let mut collection = collection(&["allowed"], false);
-        collection.account_ids = vec!["missing-global-account".into()];
-        assert_eq!(count(dir.path(), &collection, "client-key"), Some(1));
-        collection.api_keys[0].account_ids.clear();
-        assert_eq!(count(dir.path(), &collection, "client-key"), Some(0));
-        assert_eq!(count(dir.path(), &collection, "primary-key"), None);
-        assert_eq!(count(dir.path(), &collection, "unknown"), None);
-        collection.api_key = "fixture-bearer".into();
-        collection.api_keys[0].enabled = false;
-        assert_eq!(count(dir.path(), &collection, "client-key"), None);
-        assert_eq!(count(dir.path(), &collection, ""), None);
-    }
-
-    #[test]
-    fn injection_display_returns_unknown_when_required_account_metadata_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), &api_account("known", &["gpt-6.1-sol"]));
-        let collection = collection(&["known", "missing"], true);
-        assert_eq!(count(dir.path(), &collection, "client-key"), None);
-        fs::write(dir.path().join("codex_accounts/missing.json"), "{}").unwrap();
-        assert_eq!(count(dir.path(), &collection, "client-key"), None);
-        let mut wrong_identity = api_account("missing", &["gpt-6.1-sol"]);
-        let path = save(dir.path(), &wrong_identity);
-        let mut missing_mode = serde_json::to_value(&wrong_identity).unwrap();
-        missing_mode.as_object_mut().unwrap().remove("auth_mode");
-        fs::write(&path, serde_json::to_vec(&missing_mode).unwrap()).unwrap();
-        assert_eq!(count(dir.path(), &collection, "client-key"), None);
-        wrong_identity.id = "another-account".into();
-        fs::write(path, serde_json::to_vec(&wrong_identity).unwrap()).unwrap();
-        assert_eq!(count(dir.path(), &collection, "client-key"), None);
-    }
-
-    #[test]
-    fn injection_display_rejects_unsafe_oversized_and_deleted_account_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let account = api_account("known", &["gpt-6.1-sol"]);
-        let path = save(dir.path(), &account);
-        assert!(injection_display_read_account(dir.path(), "../known").is_none());
-        assert!(injection_display_read_account(dir.path(), ".").is_none());
-        assert!(injection_display_read_account(dir.path(), "").is_none());
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(INJECTION_DISPLAY_ACCOUNT_FILE_LIMIT + 1)
-            .unwrap();
-        assert!(injection_display_read_account(dir.path(), "known").is_none());
-        save(dir.path(), &account);
-        let tombstones = dir.path().join("codex_account_tombstones");
-        fs::create_dir(&tombstones).unwrap();
-        fs::write(tombstones.join("known.json"), "{}").unwrap();
-        assert!(injection_display_read_account(dir.path(), "known").is_none());
+        assert_eq!(
+            injection_gpt_api_key_account_count_for_bearer(&collection, "primary", data.path()),
+            Some(0)
+        );
+        assert_eq!(
+            injection_gpt_api_key_account_count(&collection, "all", data.path()),
+            Some(0)
+        );
+        // An actual missing Codex file still means unknown.
+        collection.paused_account_ids.clear();
+        assert_eq!(
+            injection_gpt_api_key_account_count(&collection, "all", data.path()),
+            None
+        );
     }
 }

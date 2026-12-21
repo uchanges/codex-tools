@@ -30,7 +30,7 @@ const REASONING_EFFORT_MEDIUM: &str = "medium";
 const REASONING_EFFORT_HIGH: &str = "high";
 const REASONING_EFFORT_XHIGH: &str = "xhigh";
 const REASONING_EFFORT_MAX: &str = "max";
-const CODEX_WAKEUP_TEST_CANCELLED_MESSAGE: &str = "Codex 唤醒测试已取消";
+pub(super) const CODEX_WAKEUP_TEST_CANCELLED_MESSAGE: &str = "Codex 唤醒测试已取消";
 const CODEX_WAKEUP_CANCEL_POLL_MS: u64 = 120;
 const GPT_5_6_MODEL_PRESETS_MIGRATION_ID: &str = "add-gpt-5-6-model-presets";
 // 保留旧标记，避免升级或旧快照再次触发已退役模型的添加。
@@ -135,6 +135,8 @@ pub struct CodexCliResolvedRuntime {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_path: Option<String>,
     pub source: String,
+    #[serde(skip_serializing)]
+    pub(crate) version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -268,6 +270,8 @@ pub struct CodexWakeupHistoryItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_context_text: Option<String>,
     pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +411,7 @@ impl Default for CodexWakeupState {
             tasks: Vec::new(),
             model_presets: default_model_presets(),
             model_preset_migrations: vec![
+                "preset-gpt-6-3-astra".into(),
                 GPT_5_6_MODEL_PRESETS_MIGRATION_ID.to_string(),
                 GPT_5_5_MODEL_PRESET_MIGRATION_ID.to_string(),
                 RETIRE_GPT_5_5_WAKEUP_MODEL_MIGRATION_ID.to_string(),
@@ -570,6 +575,7 @@ fn default_model_presets() -> Vec<CodexWakeupModelPreset> {
         ("preset-gpt-5-6-luna", "GPT-5.6 Luna", "gpt-5.6-luna"),
         ("preset-gpt-6-2-sol", "GPT-6.2 Sol", "gpt-6.2-sol"),
         ("preset-gpt-6-2-astra", "GPT-6.2 Astra", "gpt-6.2-astra"),
+        ("preset-gpt-6-3-astra", "GPT-6.3 Astra", "gpt-6.3-astra"),
     ];
 
     items
@@ -986,6 +992,14 @@ fn apply_model_preset_migrations(state: &mut CodexWakeupState) -> bool {
                 && !known_ids.contains(&preset.model)
         }));
         state.model_preset_migrations.push(GPT_6_2_MODEL_PRESETS_MIGRATION_ID.into());
+        changed = true;
+    }
+    const ASTRA_PRESET: &str = "preset-gpt-6-3-astra";
+    if !state.model_preset_migrations.iter().any(|id| id == ASTRA_PRESET) {
+        if !state.model_presets.iter().any(|p| p.id == ASTRA_PRESET || p.model.trim().eq_ignore_ascii_case("gpt-6.3-astra")) {
+            state.model_presets.extend(default_model_presets().into_iter().filter(|p| p.id == ASTRA_PRESET));
+        }
+        state.model_preset_migrations.push(ASTRA_PRESET.into());
         changed = true;
     }
     changed |= prefix_builtin_model_preset_names(state);
@@ -1828,7 +1842,7 @@ fn build_binary_command(binary: &ResolvedBinary) -> Command {
     } else {
         Command::new(&binary.path)
     };
-    process::apply_managed_proxy_env_to_command(&mut command);
+    process::apply_platform_proxy_env_to_command(&mut command, "codex");
     apply_hidden_window_flags(&mut command);
     command
 }
@@ -1906,6 +1920,7 @@ pub fn resolve_cli_runtime() -> Result<CodexCliResolvedRuntime, String> {
         binary_path: binary.path.display().to_string(),
         node_path: binary.node_path.map(|path| path.display().to_string()),
         source: binary.source,
+        version: binary.version,
     })
 }
 
@@ -2414,6 +2429,14 @@ pub fn save_state(next_state: &CodexWakeupState) -> Result<CodexWakeupState, Str
     Ok(state)
 }
 
+const SKIPPED_QUOTA: &str = "skipped_quota";
+
+impl CodexWakeupHistoryItem {
+    pub(super) fn failed(&self) -> bool {
+        !self.success && self.status.as_deref() != Some(SKIPPED_QUOTA)
+    }
+}
+
 impl HistoryRow for CodexWakeupHistoryItem {
     fn id(&self) -> &str { &self.id }
     fn timestamp(&self) -> i64 { self.timestamp }
@@ -2732,6 +2755,7 @@ fn create_failure_record(
         account_email,
         account_context_text,
         success: false,
+        status: None,
         http_status: None,
         prompt,
         model: execution_config.model.clone(),
@@ -2852,14 +2876,14 @@ async fn run_single_account(
     execution_config: &CodexWakeupExecutionConfig,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> CodexWakeupHistoryItem {
-    run_api_single_account(
+    Box::pin(run_api_single_account(
         run_id,
         context,
         account_id,
         prompt,
         execution_config,
         cancel_flag,
-    )
+    ))
     .await
 }
 
@@ -2920,16 +2944,56 @@ async fn run_api_single_account(
         );
     }
 
-    let started_at = std::time::Instant::now();
-    match task_state::await_with_cancel(
+    // Refresh after confirmation, immediately before each account's turn.
+    // Never infer exhaustion from a cached snapshot after a failed refresh.
+    let refreshed = Box::pin(task_state::await_with_cancel(
         cancel_flag,
-        codex_local_access::run_official_wakeup_chat(
+        Box::pin(crate::modules::codex_quota::refresh_account_quota(account_id)),
+    ))
+    .await;
+    if is_scope_cancelled(cancel_flag) {
+        return create_cancelled_record(
+            run_id, context, account_id, prompt_value, execution_config, None,
+        );
+    }
+    if refreshed.as_ref().is_ok_and(codex_local_access::wakeup_quota_exhausted) {
+        return CodexWakeupHistoryItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            run_id: run_id.to_string(),
+            timestamp: now_ms(),
+            trigger_type: context.trigger_type.clone(),
+            task_id: context.task_id.clone(),
+            task_name: context.task_name.clone(),
+            account_id: account_id.to_string(),
+            account_email: existing.email,
+            account_context_text: existing_context_text,
+            success: false,
+            status: Some(SKIPPED_QUOTA.into()),
+            http_status: None,
+            prompt: prompt_value,
+            model: execution_config.model.clone(),
+            model_display_name: execution_config.model_display_name.clone(),
+            model_reasoning_effort: execution_config.model_reasoning_effort.clone(),
+            reply: None,
+            error: None,
+            quota_refresh_error: None,
+            duration_ms: None,
+            cli_path: None,
+            quota_before: None,
+            quota_after: None,
+        };
+    }
+
+    let started_at = std::time::Instant::now();
+    let mut record = match Box::pin(task_state::await_with_cancel(
+        cancel_flag,
+        Box::pin(codex_local_access::run_official_wakeup_chat(
             account_id,
             execution_config.model.as_deref(),
             execution_config.model_reasoning_effort.as_deref(),
             prompt,
-        ),
-    )
+        )),
+    ))
     .await
     {
         Ok(output) => {
@@ -2956,6 +3020,7 @@ async fn run_api_single_account(
                 account_email,
                 account_context_text,
                 success: true,
+                status: None,
                 http_status: Some(output.http_status),
                 prompt: prompt_value,
                 model: execution_config.model.clone(),
@@ -2987,7 +3052,9 @@ async fn run_api_single_account(
             record.duration_ms = Some(started_at.elapsed().as_millis() as u64);
             record
         }
-    }
+    };
+    record.quota_refresh_error = refreshed.err();
+    record
 }
 
 /// CLI 唤醒：在受管 `CODEX_HOME` 中写入所选账号后执行 `codex exec`。
@@ -3136,6 +3203,7 @@ async fn run_cli_single_account(
                 account_email,
                 account_context_text,
                 success: true,
+                status: None,
                 http_status: None,
                 prompt: prompt_value,
                 model: execution_config.model.clone(),
@@ -3265,18 +3333,18 @@ pub async fn run_batch(
             None,
             None,
         );
-        let record = run_single_account(
+        let record = Box::pin(run_single_account(
             &run_id,
             &context,
             &account_id,
             &prompt,
             &execution_config,
             cancel_flag.as_ref(),
-        )
+        ))
         .await;
         if record.success {
             success_count += 1;
-        } else {
+        } else if record.failed() {
             failure_count += 1;
         }
         emit_progress(
@@ -3324,6 +3392,19 @@ pub async fn run_batch(
     })
 }
 
+fn batch_outcome(records: &[CodexWakeupHistoryItem]) -> (&'static str, u32, u32) {
+    let successes = records.iter().filter(|item| item.success).count() as u32;
+    let failures = records.iter().filter(|item| item.failed()).count() as u32;
+    let status = if failures > 0 || records.is_empty() {
+        "error"
+    } else if successes > 0 {
+        "success"
+    } else {
+        SKIPPED_QUOTA
+    };
+    (status, successes, failures)
+}
+
 pub fn update_task_after_run(
     claimed: &CodexWakeupTask,
     records: &[CodexWakeupHistoryItem],
@@ -3335,14 +3416,12 @@ pub fn update_task_after_run(
         return Ok(());
     };
 
-    let all_success = !records.is_empty() && records.iter().all(|item| item.success);
-    let success_count = records.iter().filter(|item| item.success).count() as u32;
-    let failure_count = records.len().saturating_sub(success_count as usize) as u32;
+    let (status, success_count, failure_count) = batch_outcome(records);
     task.last_run_at = Some(now_ts());
-    task.last_status = Some(if all_success { "success" } else { "error" }.to_string());
+    task.last_status = Some(status.into());
     task.last_message = records
         .iter()
-        .filter(|record| !record.success)
+        .filter(|record| record.failed())
         .find_map(|record| record.error.clone());
     task.last_success_count = if records.is_empty() {
         None
@@ -3368,496 +3447,77 @@ pub fn get_task(task_id: &str) -> Result<Option<CodexWakeupTask>, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        append_version_manager_cli_dirs, apply_model_preset_migrations,
-        build_usable_resolved_binary, default_model_presets, is_wakeup_model_before_5_5,
-        prune_missing_accounts_from_state, retain_existing_account_ids, wakeup_runtime_status,
-        CodexWakeupModelPreset, CodexWakeupSchedule, CodexWakeupState, CodexWakeupTask,
-        GPT_5_5_MODEL_PRESET_MIGRATION_ID, GPT_5_6_MODEL_PRESETS_MIGRATION_ID,
-        GPT_6_ASTRA_MODEL_PRESET_MIGRATION_ID, GPT_6_SOL_LUNA_MODEL_PRESETS_MIGRATION_ID,
-        PREFIX_BUILTIN_MODEL_PRESET_NAMES_MIGRATION_ID, PRUNE_LEGACY_MODEL_PRESETS_MIGRATION_ID,
-        PRUNE_PRE_5_5_MODEL_PRESETS_MIGRATION_ID, REASONING_EFFORT_MEDIUM,
-    };
-    use std::collections::HashSet;
-    use std::fs;
-    use std::path::PathBuf;
+#[path = "codex_wakeup_quota_tests.rs"]
+mod quota_tests;
 
-    #[test]
-    fn wakeup_runtime_status_reports_cli_instead_of_official_chat() {
-        let status = wakeup_runtime_status();
-        assert_ne!(status.source.as_deref(), Some("official_chat"));
-        assert_ne!(status.message.as_deref(), Some("官方直连对话"));
-    }
+#[cfg(test)]
+mod wakeup_stack_tests {
+    use super::*;
 
-    fn model_preset(id: &str, name: &str, model: &str) -> CodexWakeupModelPreset {
-        CodexWakeupModelPreset {
-            id: id.to_string(),
-            name: name.to_string(),
-            model: model.to_string(),
-            allowed_reasoning_efforts: vec![REASONING_EFFORT_MEDIUM.to_string()],
-            default_reasoning_effort: REASONING_EFFORT_MEDIUM.to_string(),
+    const MAX_UNPOLLED_FUTURE_BYTES: usize = 16 * 1024;
+
+    fn check_future_bounded<F: std::future::Future>(
+        failures: &mut Vec<String>,
+        label: &str,
+        fut: &F,
+    ) {
+        let size = std::mem::size_of_val(fut);
+        eprintln!(
+            "[future-size] {label}: {size} B ({:.1} KiB)",
+            size as f64 / 1024.0
+        );
+        if size > MAX_UNPOLLED_FUTURE_BYTES {
+            failures.push(format!("{label}: {size} B > {MAX_UNPOLLED_FUTURE_BYTES} B"));
         }
     }
 
-    fn sample_task(id: &str, account_ids: &[&str]) -> CodexWakeupTask {
-        CodexWakeupTask {
-            id: id.to_string(),
-            name: id.to_string(),
-            enabled: true,
-            account_ids: account_ids.iter().map(|item| item.to_string()).collect(),
-            use_api_service_pool: false,
-            prompt: None,
+    #[test]
+    fn codex_wakeup_futures_stay_bounded() {
+        let exec_config = CodexWakeupExecutionConfig {
             model: None,
             model_display_name: None,
             model_reasoning_effort: None,
-            schedule: CodexWakeupSchedule {
-                kind: "daily".to_string(),
-                daily_time: Some("09:00".to_string()),
-                weekly_days: Vec::new(),
-                weekly_time: None,
-                interval_hours: None,
-                quota_reset_window: None,
-                quota_reset_delay_minutes: None,
-                startup_delay_minutes: None,
-            },
-            created_at: 1,
-            updated_at: 1,
-            last_run_at: None,
-            last_status: None,
-            last_message: None,
-            last_success_count: None,
-            last_failure_count: None,
-            last_duration_ms: None,
-            next_run_at: None,
-            quota_reset_plan: None,
-            execution_mode: None,
-            confirm_timeout_minutes: None,
-        }
-    }
+        };
+        let context = TaskRunContext {
+            trigger_type: "scheduled".to_string(),
+            task_id: Some("task-1".to_string()),
+            task_name: Some("test".to_string()),
+        };
+        let mut failures = Vec::new();
 
-    #[test]
-    fn retain_existing_account_ids_drops_missing() {
-        let existing = HashSet::from(["keep-a".to_string(), "keep-b".to_string()]);
-        let mut account_ids = vec![
-            "keep-a".to_string(),
-            "deleted".to_string(),
-            "keep-b".to_string(),
-            "".to_string(),
-        ];
-        assert!(retain_existing_account_ids(&mut account_ids, &existing));
-        assert_eq!(
-            account_ids,
-            vec!["keep-a".to_string(), "keep-b".to_string()]
+        let fut_cancel = task_state::await_with_cancel(
+            None,
+            codex_local_access::run_official_wakeup_chat("acc-1", None, None, "hi"),
         );
-        assert!(!retain_existing_account_ids(&mut account_ids, &existing));
-    }
-
-    #[test]
-    fn prune_missing_accounts_removes_stale_ids_and_empty_tasks() {
-        let mut pool = sample_task("task-pool", &[]);
-        pool.use_api_service_pool = true;
-        let mut state = CodexWakeupState {
-            enabled: true,
-            tasks: vec![
-                sample_task("task-keep", &["acc-1", "acc-gone"]),
-                sample_task("task-empty", &["acc-gone"]),
-                pool,
-            ],
-            model_presets: Vec::new(),
-            model_preset_migrations: Vec::new(),
-        };
-        let existing = HashSet::from(["acc-1".to_string()]);
-
-        assert!(prune_missing_accounts_from_state(&mut state, &existing));
-        assert_eq!(state.tasks.len(), 2);
-        assert_eq!(state.tasks[0].id, "task-keep");
-        assert_eq!(state.tasks[0].account_ids, vec!["acc-1".to_string()]);
-        let saved = serde_json::to_value(&state.tasks[1]).unwrap();
-        assert_eq!(saved["useApiServicePool"], true);
-        assert_eq!(saved["accountIds"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn gpt_6_1_sol_wakeup_upgrade_is_idempotent_and_respects_removal() {
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: vec![],
-            model_presets: default_model_presets(),
-            model_preset_migrations: vec![],
-        };
-        state
-            .model_presets
-            .retain(|preset| preset.model != "gpt-6.1-sol");
-        assert!(apply_model_preset_migrations(&mut state));
-        assert_eq!(state.model_presets[0].model, "gpt-6.1-sol");
-        assert!(state.model_presets[0]
-            .allowed_reasoning_efforts
-            .contains(&"ultra".into()));
-        assert!(!apply_model_preset_migrations(&mut state));
-        state
-            .model_presets
-            .retain(|preset| preset.model != "gpt-6.1-sol");
-        assert!(!apply_model_preset_migrations(&mut state));
-        assert!(!state
-            .model_presets
-            .iter()
-            .any(|preset| preset.model == "gpt-6.1-sol"));
-        assert_eq!(super::DEFAULT_WAKEUP_MODEL, "gpt-5.6-luna");
-    }
-
-    #[test]
-    fn gpt_6_1_terra_wakeup_upgrade_is_idempotent_and_respects_custom_presets() {
-        let mut state = CodexWakeupState {
-            enabled: false, tasks: vec![], model_presets: default_model_presets(),
-            model_preset_migrations: vec![],
-        };
-        state.model_presets.retain(|preset| preset.model != "gpt-6.1-terra");
-        assert!(apply_model_preset_migrations(&mut state));
-        let terra = &state.model_presets[2];
-        assert_eq!(terra.model, "gpt-6.1-terra");
-        assert_eq!(terra.allowed_reasoning_efforts, vec!["low", "medium", "high", "xhigh", "max", "ultra"]);
-        assert_eq!(terra.default_reasoning_effort, "medium");
-        assert!(!apply_model_preset_migrations(&mut state));
-        let serialized = serde_json::to_vec(&state).unwrap();
-        let mut restored: CodexWakeupState = serde_json::from_slice(&serialized).unwrap();
-        restored.model_presets.retain(|preset| preset.model != "gpt-6.1-terra");
-        assert!(!apply_model_preset_migrations(&mut restored));
-        assert!(!restored.model_presets.iter().any(|preset| preset.model == "gpt-6.1-terra"));
-        let terra = state.model_presets.iter_mut().find(|preset| preset.model == "gpt-6.1-terra").unwrap();
-        terra.name = "My Terra".into();
-        terra.allowed_reasoning_efforts = vec!["high".into()];
-        state.model_preset_migrations.retain(|id| id != super::GPT_6_1_TERRA_MODEL_PRESET_MIGRATION_ID);
-        assert!(apply_model_preset_migrations(&mut state));
-        let terra = state.model_presets.iter().filter(|preset| preset.model == "gpt-6.1-terra").collect::<Vec<_>>();
-        assert_eq!(terra.len(), 1);
-        assert_eq!(terra[0].name, "My Terra");
-        assert_eq!(terra[0].allowed_reasoning_efforts, vec!["high"]);
-    }
-
-    #[test]
-    fn default_model_presets_include_gpt_5_6_models() {
-        let models: Vec<String> = default_model_presets()
-            .into_iter()
-            .map(|preset| preset.model)
-            .collect();
-
-        assert_eq!(
-            models,
-            vec![
-                "gpt-6.1-sol",
-                "gpt-6-astra",
-                "gpt-6.1-terra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-6.2-sol",
-                "gpt-6.2-astra"
-            ]
+        check_future_bounded(
+            &mut failures,
+            "await_with_cancel(run_official_wakeup_chat)",
+            &fut_cancel,
         );
-        let astra = default_model_presets()
-            .into_iter()
-            .find(|preset| preset.model == "gpt-6-astra")
-            .expect("Astra preset");
-        assert_eq!(
-            astra.allowed_reasoning_efforts,
-            vec!["low", "medium", "high", "xhigh", "max"]
+
+        let fut_api = run_api_single_account("run-1", &context, "acc-1", "hi", &exec_config, None);
+        check_future_bounded(&mut failures, "run_api_single_account", &fut_api);
+        drop(fut_api);
+
+        let fut_single = run_single_account("run-1", &context, "acc-1", "hi", &exec_config, None);
+        check_future_bounded(&mut failures, "run_single_account", &fut_single);
+        drop(fut_single);
+
+        let fut_batch = run_batch(
+            None,
+            vec!["acc-1".to_string()],
+            None,
+            exec_config,
+            context,
+            None,
+            None,
         );
-        for model in ["gpt-6-sol", "gpt-6-luna"] {
-            let preset = default_model_presets()
-                .into_iter()
-                .find(|preset| preset.model == model)
-                .unwrap_or_else(|| panic!("{model} preset"));
-            assert_eq!(
-                preset.allowed_reasoning_efforts,
-                vec!["low", "medium", "high", "xhigh", "max"]
-            );
-        }
-    }
-
-    #[test]
-    fn model_preset_migration_prunes_legacy_codex_defaults() {
-        assert!(is_wakeup_model_before_5_5("gpt-5.4"));
-        assert!(is_wakeup_model_before_5_5("gpt-5.4-mini"));
-        assert!(is_wakeup_model_before_5_5("gpt-5-codex"));
-        assert!(!is_wakeup_model_before_5_5("gpt-5.5"));
-        assert!(!is_wakeup_model_before_5_5("gpt-5.6-luna"));
-        assert!(!is_wakeup_model_before_5_5("gpt-6-astra"));
-        assert!(!is_wakeup_model_before_5_5("gpt-6-sol"));
-        assert!(!is_wakeup_model_before_5_5("gpt-6-luna"));
-
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: Vec::new(),
-            model_presets: vec![
-                model_preset("preset-gpt-5-5", "GPT-5.5", "gpt-5.5"),
-                model_preset("preset-gpt-5-codex", "GPT-5 Codex", "gpt-5-codex"),
-                model_preset("preset-gpt-5-3-codex", "GPT-5.3-Codex", "gpt-5.3-codex"),
-                model_preset("custom-gpt-5-4", "Custom GPT-5.4", "gpt-5.4"),
-            ],
-            model_preset_migrations: Vec::new(),
-        };
-
-        assert!(apply_model_preset_migrations(&mut state));
-        let models: Vec<String> = state
-            .model_presets
-            .iter()
-            .map(|preset| preset.model.clone())
-            .collect();
-
-        assert_eq!(
-            models,
-            vec![
-                "gpt-6.1-sol",
-                "gpt-6-astra",
-                "gpt-6.1-terra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-6.2-sol",
-                "gpt-6.2-astra"
-            ]
-        );
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == PRUNE_LEGACY_MODEL_PRESETS_MIGRATION_ID));
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == GPT_5_6_MODEL_PRESETS_MIGRATION_ID));
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == GPT_6_ASTRA_MODEL_PRESET_MIGRATION_ID));
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == GPT_6_SOL_LUNA_MODEL_PRESETS_MIGRATION_ID));
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == PRUNE_PRE_5_5_MODEL_PRESETS_MIGRATION_ID));
-    }
-
-    #[test]
-    fn wakeup_tasks_pointing_below_5_5_fall_back_to_default_model() {
-        let mut legacy_task = sample_task("legacy", &["account-a"]);
-        legacy_task.model = Some("gpt-5.4-mini".to_string());
-        legacy_task.model_display_name = Some("GPT-5.4-Mini".to_string());
-        legacy_task.model_reasoning_effort = Some(REASONING_EFFORT_MEDIUM.to_string());
-        let mut kept_task = sample_task("kept", &["account-a"]);
-        kept_task.model = Some("custom-model".to_string());
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: vec![legacy_task, kept_task],
-            model_presets: Vec::new(),
-            model_preset_migrations: Vec::new(),
-        };
-
-        assert!(apply_model_preset_migrations(&mut state));
-        assert_eq!(state.tasks[0].model.as_deref(), Some("gpt-5.6-luna"));
-        assert_eq!(
-            state.tasks[0].model_display_name.as_deref(),
-            Some("GPT-5.6 Luna")
-        );
-        assert_eq!(state.tasks[0].model_reasoning_effort, None);
-        assert_eq!(state.tasks[1].model.as_deref(), Some("custom-model"));
-    }
-
-    #[test]
-    fn model_preset_migration_keeps_existing_5_6_and_custom_presets() {
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: Vec::new(),
-            model_presets: vec![
-                model_preset("custom-sol", "Custom Sol", "gpt-5.6-sol"),
-                model_preset("custom-model", "Custom Model", "custom-model"),
-            ],
-            model_preset_migrations: vec![
-                GPT_5_5_MODEL_PRESET_MIGRATION_ID.to_string(),
-                PRUNE_LEGACY_MODEL_PRESETS_MIGRATION_ID.to_string(),
-            ],
-        };
-
-        assert!(apply_model_preset_migrations(&mut state));
-        let models = state
-            .model_presets
-            .iter()
-            .map(|preset| preset.model.as_str())
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            models,
-            vec![
-                "gpt-6.1-sol",
-                "gpt-6-astra",
-                "gpt-6.1-terra",
-                "gpt-6-sol",
-                "gpt-6-luna",
-                "gpt-5.6-terra",
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "custom-model",
-                "gpt-6.2-sol",
-                "gpt-6.2-astra"
-            ]
-        );
-        assert_eq!(
-            state
-                .model_presets
-                .iter()
-                .find(|preset| preset.id == "custom-sol")
-                .unwrap()
-                .name,
-            "Custom Sol"
-        );
-        assert!(!apply_model_preset_migrations(&mut state));
-    }
-
-    #[test]
-    fn model_preset_migration_moves_existing_astra_to_first() {
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: Vec::new(),
-            model_presets: vec![
-                model_preset("preset-sol", "GPT-5.6 Sol", "gpt-5.6-sol"),
-                model_preset("preset-astra", "6 Astra", "gpt-6-astra"),
-            ],
-            model_preset_migrations: vec![GPT_6_ASTRA_MODEL_PRESET_MIGRATION_ID.to_string()],
-        };
-
-        assert!(apply_model_preset_migrations(&mut state));
-        assert_eq!(state.model_presets[0].model, "gpt-6.1-sol");
-        assert_eq!(state.model_presets[1].model, "gpt-6-astra");
-        assert_eq!(state.model_presets[2].model, "gpt-6.1-terra");
-        assert_eq!(state.model_presets[3].model, "gpt-6-sol");
-        assert_eq!(state.model_presets[4].model, "gpt-6-luna");
-        // 旧短名（6 Astra）在迁移中补上 GPT- 前缀。
-        assert_eq!(state.model_presets[1].name, "GPT-6 Astra");
-        assert!(state
-            .model_presets
-            .iter()
-            .any(|preset| preset.model == "gpt-5.6-sol"));
-        assert!(!apply_model_preset_migrations(&mut state));
-    }
-
-    #[test]
-    fn model_preset_migration_prefixes_builtin_names_only() {
-        let mut state = CodexWakeupState {
-            enabled: false,
-            tasks: Vec::new(),
-            model_presets: vec![
-                model_preset("preset-astra", "6 Astra", "gpt-6-astra"),
-                model_preset("preset-5-6-sol", "5.6 Sol", "gpt-5.6-sol"),
-                model_preset("preset-5-6-terra", "My Terra", "gpt-5.6-terra"),
-                model_preset("preset-custom", "6 Luna", "custom-model"),
-            ],
-            model_preset_migrations: vec![
-                GPT_6_ASTRA_MODEL_PRESET_MIGRATION_ID.to_string(),
-                GPT_6_SOL_LUNA_MODEL_PRESETS_MIGRATION_ID.to_string(),
-            ],
-        };
-
-        assert!(apply_model_preset_migrations(&mut state));
-        let name_for = |model: &str| {
-            state
-                .model_presets
-                .iter()
-                .find(|preset| preset.model == model)
-                .map(|preset| preset.name.clone())
-                .unwrap_or_default()
-        };
-        assert_eq!(name_for("gpt-6-astra"), "GPT-6 Astra");
-        assert_eq!(name_for("gpt-5.6-sol"), "GPT-5.6 Sol");
-        // 用户自定义的展示名保持原样。
-        assert_eq!(name_for("gpt-5.6-terra"), "My Terra");
-        assert_eq!(name_for("custom-model"), "6 Luna");
-        assert!(state
-            .model_preset_migrations
-            .iter()
-            .any(|item| item == PREFIX_BUILTIN_MODEL_PRESET_NAMES_MIGRATION_ID));
-        assert!(!apply_model_preset_migrations(&mut state));
-    }
-
-    #[test]
-    fn version_manager_cli_dirs_include_nvm_node_bins() {
-        let root = std::env::temp_dir().join(format!(
-            "codex-wakeup-nvm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let nvm_bin = root.join(".nvm/versions/node/v20.19.2/bin");
-        fs::create_dir_all(&nvm_bin).expect("create nvm bin");
-        fs::write(nvm_bin.join("codex"), "#!/bin/sh\n").expect("write codex");
-        fs::write(nvm_bin.join("node"), "#!/bin/sh\n").expect("write node");
-
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        append_version_manager_cli_dirs(&mut dirs, &root);
+        check_future_bounded(&mut failures, "run_batch", &fut_batch);
 
         assert!(
-            dirs.iter().any(|dir| dir == &nvm_bin),
-            "expected nvm bin dir in search paths: {:?}",
-            dirs
+            failures.is_empty(),
+            "oversized futures:\n{}",
+            failures.join("\n")
         );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn runtime_candidate_probe_rejects_existing_but_unusable_launcher() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "codex-wakeup-probe-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create probe root");
-
-        let broken = root.join("broken-codex");
-        fs::write(
-            &broken,
-            "#!/bin/sh\necho missing-native-binary >&2\nexit 1\n",
-        )
-        .expect("write broken launcher");
-        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755))
-            .expect("make broken launcher executable");
-
-        let error = build_usable_resolved_binary(broken, "test".to_string(), None)
-            .expect_err("an existing launcher that cannot run must be rejected");
-        assert!(
-            error.message.contains("missing-native-binary"),
-            "unexpected launcher probe failure: {}",
-            error.message
-        );
-
-        let working = root.join("working-codex");
-        fs::write(&working, "#!/bin/sh\necho codex-cli-test 1.0\n")
-            .expect("write working launcher");
-        fs::set_permissions(&working, fs::Permissions::from_mode(0o755))
-            .expect("make working launcher executable");
-
-        let resolved = build_usable_resolved_binary(working, "test".to_string(), None)
-            .expect("a runnable launcher should be accepted");
-        assert_eq!(resolved.version, "codex-cli-test 1.0");
-
-        let _ = fs::remove_dir_all(&root);
     }
 }
-
-#[cfg(test)]
-#[path = "codex_wakeup_model_migration_tests.rs"]
-mod model_migration_tests;

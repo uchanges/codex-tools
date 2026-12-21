@@ -70,6 +70,7 @@ struct QuotaResetTiming {
     plan: Option<QuotaResetPlan>,
     due: Option<i64>,
     next: Option<i64>,
+    blocked: HashMap<String, i64>,
 }
 
 fn quota_reset_timing(task: &codex_wakeup::CodexWakeupTask, now: i64) -> QuotaResetTiming {
@@ -77,6 +78,7 @@ fn quota_reset_timing(task: &codex_wakeup::CodexWakeupTask, now: i64) -> QuotaRe
         plan: None,
         due: None,
         next: None,
+        blocked: HashMap::new(),
     };
     let pool;
     let account_ids = if task.use_api_service_pool {
@@ -110,8 +112,14 @@ fn quota_reset_timing(task: &codex_wakeup::CodexWakeupTask, now: i64) -> QuotaRe
     } else {
         codex_account::load_indexed_accounts_by_ids(account_ids)
     };
-    let delay = i64::from(task.schedule.quota_reset_delay_minutes.unwrap_or(0)) * 60;
     let after = task.last_run_at.unwrap_or(task.created_at);
+    // Compare each scheduled event with the last exhausted window, even on a late tick.
+    for account in &accounts {
+        if let Some(reset) = codex_local_access::known_quota_reset_at(account, after) {
+            timing.blocked.insert(account.id.clone(), reset);
+        }
+    }
+    let delay = i64::from(task.schedule.quota_reset_delay_minutes.unwrap_or(0)) * 60;
     let observed = accounts.iter().flat_map(|account| {
         let quota = account.quota.as_ref();
         [
@@ -139,6 +147,9 @@ fn quota_reset_timing(task: &codex_wakeup::CodexWakeupTask, now: i64) -> QuotaRe
         let Some(due) = reset_at.checked_add(delay) else {
             continue;
         };
+        if timing.blocked.get(account_id).is_some_and(|reset| due < *reset) {
+            continue;
+        }
         if due <= now {
             timing.due = Some(timing.due.map_or(due, |current| current.max(due)));
         } else {
@@ -148,10 +159,23 @@ fn quota_reset_timing(task: &codex_wakeup::CodexWakeupTask, now: i64) -> QuotaRe
             timing.plan = Some(QuotaResetPlan { account_id: account_id.into(), primary, reset_at });
         }
     }
+    // Another member can trigger the batch while this account is still blocked.
+    timing.blocked.retain(|_, reset| *reset > now);
     timing
 }
 
-pub(super) fn current_due_at(
+pub(super) fn due_with_quota_blocks(
+    task: &codex_wakeup::CodexWakeupTask,
+    now: DateTime<Local>,
+) -> (Option<i64>, HashMap<String, i64>) {
+    if task.schedule.kind == "quota_reset" {
+        let timing = quota_reset_timing(task, now.timestamp());
+        return (timing.due, timing.blocked);
+    }
+    (current_due_at(task, now), HashMap::new())
+}
+
+fn current_due_at(
     task: &codex_wakeup::CodexWakeupTask,
     now: DateTime<Local>,
 ) -> Option<i64> {
@@ -188,7 +212,6 @@ pub(super) fn current_due_at(
                 None
             }
         }
-        "quota_reset" => quota_reset_timing(task, now.timestamp()).due,
         "startup" => None,
         _ => None,
     }
@@ -287,7 +310,7 @@ pub async fn run_task_now(
     trigger_type: &str,
     run_id: Option<String>,
 ) -> Result<codex_wakeup::CodexWakeupBatchResult, String> {
-    run_task(app, task_id, trigger_type, run_id, None)
+    Box::pin(run_task(app, task_id, trigger_type, run_id, None))
         .await?
         .ok_or_else(|| "唤醒任务已停用、删除或正在执行中".to_string())
 }
@@ -361,7 +384,7 @@ async fn run_task(
     // Register cancellation first, then re-read enabled state while claiming.
     // A disable racing either side of the claim therefore cannot be lost.
     let claim_task = task_id.to_string();
-    let Some(task) = codex_wakeup::run_state_task(move || {
+    let Some((task, blocked)) = codex_wakeup::run_state_task(move || {
         codex_wakeup::claim_task_run(&claim_task, due_at, require_enabled)
     }).await? else {
         return Ok(None);
@@ -379,7 +402,8 @@ async fn run_task(
                 return Err("CODEX_WAKEUP_POOL_EMPTY".to_string());
             }
         }
-        crate::modules::codex_wakeup_confirmation::dispatch(
+        batch_task.account_ids.retain(|id| !blocked.contains_key(id));
+        Box::pin(crate::modules::codex_wakeup_confirmation::dispatch(
             app, &batch_task, require_enabled, cancel_flag, async {
                 let mut ids = batch_task.account_ids.clone();
                 if task.use_api_service_pool && require_enabled && task.execution_mode.as_deref() == Some("confirm") {
@@ -394,16 +418,16 @@ async fn run_task(
                 codex_wakeup::run_state_task(move || {
                     codex_wakeup::authorize_task_dispatch(&expected, require_enabled)
                 }).await?;
-                codex_wakeup::run_batch(
+                Box::pin(codex_wakeup::run_batch(
                     app, ids, task.prompt.clone(),
                     codex_wakeup::CodexWakeupExecutionConfig {
                         model: task.model.clone(),
                         model_display_name: task.model_display_name.clone(),
                         model_reasoning_effort: task.model_reasoning_effort.clone(),
                     }, context, run_id, Some(&scope),
-                ).await
+                )).await
             },
-        ).await
+        )).await
     }.await;
 
     let completed = task.clone();
@@ -418,6 +442,10 @@ async fn run_task(
         logger::log_warn(&format!("[CodexWakeup] 更新任务执行结果失败: {}", error));
     } else if let Some(app) = app {
         let _ = app.emit("codex://wakeup-task-finished", ());
+    }
+    // Manual runs already report failure in their execution results dialog.
+    if let Some(app) = app.filter(|_| require_enabled) {
+        crate::modules::wakeup_failure_alerts::report_codex(app, &task.name, &result);
     }
     // Refresh reset windows through the existing deduplicating background
     // queue, after committing the run result. No scheduler lock spans I/O.
@@ -660,13 +688,13 @@ async fn run_scheduler_once(app: &AppHandle) {
         .to_string();
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            let result = run_task(
+            let result = Box::pin(run_task(
                 Some(&app_handle),
                 &task_id,
                 &trigger_type,
                 None,
                 Some(due_at),
-            )
+            ))
             .await;
             if let Err(err) = result {
                 logger::log_warn(&format!(
@@ -694,73 +722,5 @@ pub fn ensure_started(app: AppHandle) {
 }
 
 #[cfg(test)]
-#[path = "codex_wakeup_scheduler_dispatch_tests.rs"]
-mod dispatch_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-
-    #[test]
-    fn disabling_automation_cancels_scheduled_runs_but_preserves_explicit_manual_runs() {
-        let automatic_id = uuid::Uuid::new_v4().to_string();
-        let manual_id = uuid::Uuid::new_v4().to_string();
-        let deleted_id = uuid::Uuid::new_v4().to_string();
-        let flags: Vec<_> = [&automatic_id, &manual_id, &deleted_id]
-            .iter()
-            .map(|id| {
-                codex_wakeup::resolve_cancel_flag(Some(id))
-                    .unwrap()
-                    .unwrap()
-            })
-            .collect();
-        let tasks: Vec<_> = [&automatic_id, &manual_id]
-            .iter()
-            .map(|id| {
-                serde_json::json!({
-                    "id": id, "name": "Task", "enabled": false, "accountIds": ["account"],
-                    "createdAt": 1, "updatedAt": 1,
-                    "schedule": {"kind": "interval", "weeklyDays": [], "intervalHours": 1}
-                })
-            })
-            .collect();
-        let state: codex_wakeup::CodexWakeupState = serde_json::from_value(serde_json::json!({
-            "enabled": false,
-            "tasks": tasks
-        }))
-        .unwrap();
-        {
-            let mut scopes = active_run_scopes().lock().unwrap();
-            scopes.insert(
-                automatic_id.clone(),
-                ActiveRunScope {
-                    scope: automatic_id.clone(),
-                    automatic: true,
-                },
-            );
-            scopes.insert(
-                manual_id.clone(),
-                ActiveRunScope {
-                    scope: manual_id.clone(),
-                    automatic: false,
-                },
-            );
-            scopes.insert(
-                deleted_id.clone(),
-                ActiveRunScope {
-                    scope: deleted_id.clone(),
-                    automatic: false,
-                },
-            );
-        }
-        cancel_disabled_tasks(&state);
-        assert!(flags[0].load(Ordering::SeqCst));
-        assert!(!flags[1].load(Ordering::SeqCst));
-        assert!(flags[2].load(Ordering::SeqCst));
-        for id in [&automatic_id, &manual_id, &deleted_id] {
-            active_run_scopes().lock().unwrap().remove(id);
-            codex_wakeup::release_wakeup_scope(id).unwrap();
-        }
-    }
-}
+#[path = "codex_wakeup_stack_test.rs"]
+mod stack_test;

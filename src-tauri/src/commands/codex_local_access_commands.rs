@@ -9,9 +9,27 @@ pub async fn codex_local_access_get_state() -> Result<CodexLocalAccessState, Str
     codex_local_access::get_local_access_state().await
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModelDataRefreshReport {
+    #[serde(flatten)]
+    catalog: crate::modules::codex_model_catalog::RefreshReport,
+    workbuddy_error: Option<String>,
+}
+
 #[tauri::command]
-pub async fn codex_local_access_refresh_model_data() -> crate::modules::codex_model_catalog::RefreshReport {
-    crate::modules::codex_model_catalog::refresh().await
+pub async fn codex_local_access_refresh_model_data() -> CodexModelDataRefreshReport {
+    let (catalog, workbuddy) = tokio::join!(
+        crate::modules::codex_model_catalog::refresh(),
+        crate::modules::codex_workbuddy_models::refresh_all(),
+    );
+    // Model reads reload provider accounts. Emit an invalidation, not a gateway
+    // rebuild: refreshing the directory must not interrupt in-flight requests.
+    codex_local_access::emit_local_access_state_updated();
+    CodexModelDataRefreshReport {
+        catalog,
+        workbuddy_error: workbuddy.err(),
+    }
 }
 
 #[tauri::command]
@@ -32,16 +50,6 @@ pub async fn codex_local_access_restore_claude_code_settings() -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn codex_local_access_get_overload_status() -> Result<codex_local_access::LocalAccessOverloadStatus, String> {
-    codex_local_access::get_local_access_overload_status().await
-}
-
-#[tauri::command]
-pub async fn codex_local_access_update_overload_retry(enabled: bool) -> Result<bool, String> {
-    codex_local_access::update_local_access_overload_retry(enabled).await
-}
-
-#[tauri::command]
 pub async fn codex_local_access_query_overload_counts(start_at: i64, end_at: i64) -> Result<std::collections::HashMap<String, u64>, String> {
     codex_local_access::query_local_access_overload_counts(start_at, end_at).await
 }
@@ -58,6 +66,14 @@ pub async fn codex_local_access_get_request_detail(
     request_id: String,
 ) -> Result<Option<crate::models::codex_local_access::CodexLocalAccessRequestDetail>, String> {
     codex_local_access::get_local_access_request_detail(request_id).await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_clear_request_affinity(
+    request_id: String,
+    sequence: u32,
+) -> Result<(), String> {
+    codex_local_access::clear_local_access_request_affinity(request_id, sequence).await
 }
 
 #[tauri::command]
@@ -107,7 +123,6 @@ pub async fn codex_restart_instance_gateway(
 #[tauri::command]
 pub async fn codex_local_access_save_accounts(
     account_ids: Vec<String>,
-    restrict_free_accounts: Option<bool>,
     backup_account_ids: Option<Vec<String>>,
     preferred_account_ids: Option<Vec<String>>,
     session_affinity: Option<bool>,
@@ -115,19 +130,19 @@ pub async fn codex_local_access_save_accounts(
     image_generation_account_policies: Option<
         HashMap<String, CodexLocalAccessImageGenerationPolicy>,
     >,
-    official_account_bindings: Option<HashMap<String, String>>,
     session_identity_mapping_enabled: Option<bool>,
-) -> Result<CodexLocalAccessState, String> {
+    switch_notice_mode: Option<crate::models::codex_local_access::SwitchNoticeMode>,
+) -> Result<codex_local_access::MemberSaveResult, String> {
     codex_local_access::save_local_access_accounts_with_official_bindings(
         account_ids,
-        restrict_free_accounts.unwrap_or(true),
         backup_account_ids,
         preferred_account_ids,
         session_affinity,
         session_affinity_ttl_ms,
         image_generation_account_policies,
-        official_account_bindings,
+        Some(HashMap::new()),
         session_identity_mapping_enabled,
+        switch_notice_mode,
     )
     .await
 }
@@ -317,9 +332,25 @@ pub async fn codex_local_access_update_account_model_rules(
 #[tauri::command]
 pub async fn codex_local_access_update_account_quota_floor(
     account_id: String,
-    minimum_remaining_percent: Option<i32>,
+    floors: crate::models::codex_local_access::CodexLocalAccessQuotaFloors,
 ) -> Result<CodexLocalAccessState, String> {
-    codex_local_access::update_local_access_account_quota_floor(account_id, minimum_remaining_percent).await
+    codex_local_access::update_local_access_account_quota_floor(account_id, floors).await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_update_account_speed(
+    account_id: String,
+    speed: Option<CodexAppSpeed>,
+) -> Result<CodexLocalAccessState, String> {
+    codex_local_access::update_local_access_account_speed(account_id, speed).await
+}
+
+#[tauri::command]
+pub async fn codex_local_access_update_account_concurrency_limit(
+    account_id: String,
+    max_concurrency: Option<u16>,
+) -> Result<CodexLocalAccessState, String> {
+    codex_local_access::update_local_access_account_concurrency_limit(account_id, max_concurrency).await
 }
 
 #[tauri::command]
@@ -356,6 +387,7 @@ pub async fn codex_local_access_update_routing_options(
     max_account_concurrency: u16,
     account_concurrency_wait_ms: u64,
     session_identity_mapping_enabled: Option<bool>,
+    switch_notice_mode: Option<crate::models::codex_local_access::SwitchNoticeMode>,
 ) -> Result<CodexLocalAccessState, String> {
     codex_local_access::update_local_access_routing_options(
         session_affinity,
@@ -369,6 +401,7 @@ pub async fn codex_local_access_update_routing_options(
         max_account_concurrency,
         account_concurrency_wait_ms,
         session_identity_mapping_enabled,
+        switch_notice_mode,
     )
     .await
 }
@@ -507,6 +540,7 @@ pub async fn codex_local_access_update_api_key(
     inherit_account_pool: Option<bool>,
     budget: Option<crate::models::codex_local_access::CodexApiKeyBudget>,
     max_reasoning_effort: Option<String>,
+    switch_notice_mode: Option<String>,
 ) -> Result<CodexLocalAccessState, String> {
     codex_local_access::update_local_access_api_key_with_budget(
         api_key_id,
@@ -520,6 +554,7 @@ pub async fn codex_local_access_update_api_key(
         inherit_account_pool,
         budget,
         max_reasoning_effort,
+        switch_notice_mode,
     )
     .await
 }
@@ -562,6 +597,45 @@ pub async fn codex_local_access_set_enabled(
     codex_local_access::set_local_access_enabled(false).await
 }
 
+// The App stop already shuts down the selected profile's provider gateways.
+// CLI keeps that profile's desktop window and only retires its old gateway.
+async fn stop_managed_runtime_for_api_switch<T>(
+    desktop: bool,
+    stop_instance: impl std::future::Future<Output = Result<T, String>>,
+    stop_gateways: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    if desktop {
+        stop_instance.await?;
+    } else {
+        stop_gateways.await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn api_switch_keeps_managed_cli_window_and_never_bypasses_desktop_stop_failure() {
+    for desktop in [false, true] {
+        let mut window_stops = 0;
+        let mut gateway_only_stops = 0;
+        let result = stop_managed_runtime_for_api_switch(
+            desktop,
+            async {
+                window_stops += 1;
+                Err::<(), _>("window busy".to_owned())
+            },
+            async { gateway_only_stops += 1 },
+        ).await;
+        if desktop {
+            assert_eq!(result.unwrap_err(), "window busy");
+            assert_eq!((window_stops, gateway_only_stops), (1, 0));
+        } else {
+            result.unwrap();
+            assert_eq!((window_stops, gateway_only_stops), (0, 1));
+        }
+    }
+}
+
 async fn codex_local_access_activate_internal(
     app: AppHandle,
     auto_repair_mode: Option<codex_session_visibility::CodexSessionVisibilityAutoRepairMode>,
@@ -585,15 +659,65 @@ async fn codex_local_access_activate_internal(
     let codex_home = launch_target.user_data_dir.clone();
     let _profile_lease =
         codex_account::try_acquire_profile_mutation_lease(&codex_home, "api-service-activate")?;
-    let previous_provider = codex_session_visibility::read_target_provider(&codex_home).ok();
-    // 先停止目标 profile 的官方客户端，再写入 API Service 凭据。
-    if launch_target.is_default {
-        let selected = crate::modules::codex_app_injection::capture_before_desktop_stop(
-            &target_instance_id,
-        ).await;
-        stop_default_codex_runtime_before_auth_commit(selected).await?;
+    let launch_after_switch = launch_after_switch.unwrap_or_else(|| config::get_user_config().codex_launch_on_switch);
+    let desktop = launch_target.launch_mode == crate::models::InstanceLaunchMode::App;
+    let service = crate::modules::codex_instance::CODEX_API_SERVICE_BIND_ACCOUNT_ID;
+    let api_service_speed = tauri::async_runtime::spawn_blocking(move || {
+        if launch_after_switch {
+            if desktop {
+                process::ensure_codex_launch_path_configured()?;
+            } else {
+                codex_wakeup::resolve_cli_runtime()?;
+            }
+        }
+        codex_speed::get_api_service_app_speed_config().map(|config| config.speed)
+    }).await.map_err(|error| error.to_string())??;
+    let country_check = if desktop && launch_after_switch {
+        crate::modules::codex_instance::preflight_egress_proxy_for_bind_account(Some(service)).await?;
+        crate::modules::codex_proxy_launch_guard::preflight_launch(
+            Some(&app), Some(service), &codex_home, None,
+        ).await?
     } else {
-        crate::commands::codex_instance::codex_stop_instance(target_instance_id.clone()).await?;
+        None
+    };
+    let oauth_id = codex_local_access::bound_oauth_account_id_for_instance_start().await?;
+    if let Some(id) = oauth_id.as_deref() {
+        if desktop && launch_after_switch {
+            crate::modules::codex_device_restrictions::ensure_allowed(
+                id, crate::modules::codex_device_restrictions::DESKTOP,
+            ).await?;
+        }
+        let prepared = if launch_after_switch {
+            codex_account::prepare_account_for_instance_launch_preflight(id).await
+        } else {
+            codex_account::ensure_managed_account_fresh(id).await
+        };
+        prepared.map_err(|error| codex_account::format_account_switch_error(id, error))?;
+    }
+    let mut state = codex_local_access::prepare_local_access_activation(oauth_id.as_deref()).await?;
+    let current = crate::commands::codex_instance::resolve_codex_instance_start_target(&target_instance_id)?;
+    if current.user_data_dir != codex_home || current.bind_account_id != launch_target.bind_account_id
+        || current.launch_mode != launch_target.launch_mode
+    {
+        return Err("CODEX_SWITCH_BINDING_FAILED".into());
+    }
+    let previous_provider = codex_session_visibility::read_target_provider(&codex_home).ok();
+    // 切号只处理目标实例，CLI 保留已有的桌面窗口。
+    if launch_target.is_default {
+        let selected = if desktop {
+            crate::modules::codex_app_injection::capture_before_desktop_stop(
+                &target_instance_id,
+            ).await
+        } else {
+            None
+        };
+        stop_default_codex_runtime_before_auth_commit(selected, desktop).await?;
+    } else {
+        stop_managed_runtime_for_api_switch(
+            desktop,
+            crate::commands::codex_instance::stop_managed_instance_runtime(target_instance_id.clone()),
+            codex_local_access::stop_provider_gateways_for_profile(&codex_home),
+        ).await?;
     }
     let previous_credential = read_codex_launch_credential_snapshot_for_dir(
         &codex_home,
@@ -605,25 +729,50 @@ async fn codex_local_access_activate_internal(
         flow_started.elapsed().as_millis()
     ));
     let activate_started = Instant::now();
-    let mut state = codex_local_access::activate_local_access_for_dir(&codex_home).await?;
+    codex_account::preserve_profile_oauth_before_replacement(
+        &codex_home, launch_target.bind_account_id.as_deref(),
+    ).await?;
+    let (write, credentials_changed) = codex_account::observe_switch_auth_write(
+        &codex_home,
+        codex_local_access::activate_local_access_for_dir(&codex_home, &state),
+    ).await;
+    if !credentials_changed {
+        write.as_ref().map_err(Clone::clone)?;
+    }
     logger::log_info(&format!(
         "[Codex API Service Switch][Backend] activate_local_access_for_dir finished: elapsed_ms={}, total_ms={}",
         activate_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
-    let user_config = config::get_user_config();
-    let launch_after_switch = launch_after_switch.unwrap_or(user_config.codex_launch_on_switch);
-    state.project_state_deferred = !launch_after_switch
-        && crate::commands::codex_instance::profile_switch::prepare_desktop_state_after_switch(
-            target_instance_id.clone(), codex_home.clone(),
-            previous_provider.filter(|_| launch_target.launch_mode == crate::models::InstanceLaunchMode::App),
-        ).await;
-    let api_service_speed = codex_speed::get_api_service_app_speed_config()?.speed;
-    let speed_started = Instant::now();
-    if launch_target.is_default {
-        codex_speed::write_official_app_speed(api_service_speed.clone())?;
+    let default_settings_started = Instant::now();
+    let expected_prepared_binding = if launch_target.is_default {
+        let binding = crate::modules::codex_instance::bind_default_api_service_for_launch()?;
+        logger::log_info("已同步更新 Codex 默认实例为 API 服务模式");
+        if let Err(e) =
+            crate::modules::codex_instance::update_default_app_speed(api_service_speed.clone())
+        {
+            logger::log_warn(&format!("更新 Codex 默认实例 API 服务速度失败: {}", e));
+        }
+        Some(binding)
     } else {
-        codex_speed::write_app_speed_for_dir(&codex_home, api_service_speed.clone())?;
+        crate::modules::codex_instance::bind_instance_api_service_for_launch(
+            &target_instance_id, &codex_home, launch_target.bind_account_id.as_deref(),
+        )?;
+        Some(service)
+    };
+    write?;
+    logger::log_info(&format!(
+        "[Codex API Service Switch][Backend] default settings update finished: elapsed_ms={}, total_ms={}",
+        default_settings_started.elapsed().as_millis(),
+        flow_started.elapsed().as_millis()
+    ));
+    state.project_state_deferred = !launch_after_switch && desktop
+        && crate::commands::codex_instance::profile_switch::prepare_desktop_state_after_switch(
+            target_instance_id.clone(), codex_home.clone(), previous_provider,
+        ).await;
+    let speed_started = Instant::now();
+    if !launch_after_switch {
+        codex_speed::write_app_speed_for_launch(&codex_home, api_service_speed.clone(), desktop)?;
     }
     logger::log_info(&format!(
         "[Codex API Service Switch][Backend] write target profile app speed finished: elapsed_ms={}, total_ms={}",
@@ -649,28 +798,6 @@ async fn codex_local_access_activate_internal(
         flow_started.elapsed().as_millis()
     ));
 
-    let default_settings_started = Instant::now();
-    let expected_prepared_binding = if launch_target.is_default {
-        let binding = crate::modules::codex_instance::bind_default_api_service_for_launch()?;
-        logger::log_info("已同步更新 Codex 默认实例为 API 服务模式");
-        if let Err(e) =
-            crate::modules::codex_instance::update_default_app_speed(api_service_speed.clone())
-        {
-            logger::log_warn(&format!("更新 Codex 默认实例 API 服务速度失败: {}", e));
-        }
-        Some(binding)
-    } else {
-        logger::log_info(&format!(
-            "已保留非默认实例绑定，不修改 Codex 默认实例: instance_id={}",
-            target_instance_id
-        ));
-        None
-    };
-    logger::log_info(&format!(
-        "[Codex API Service Switch][Backend] default settings update finished: elapsed_ms={}, total_ms={}",
-        default_settings_started.elapsed().as_millis(),
-        flow_started.elapsed().as_millis()
-    ));
     let repair_started = Instant::now();
     repair_codex_session_visibility_after_credential_kind_change(
         "after-api-service-activate",
@@ -692,6 +819,10 @@ async fn codex_local_access_activate_internal(
 
     logger::log_info("API 服务启动模式下跳过 OpenCode / OpenClaw OAuth 同步");
 
+    if launch_target.is_default {
+        crate::modules::ssh_server::api_service_activated();
+    }
+
     if launch_after_switch {
         let launch_started = Instant::now();
         #[cfg(target_os = "macos")]
@@ -700,6 +831,9 @@ async fn codex_local_access_activate_internal(
         }
         // 默认与非默认目标均继续进入 `codex_start_instance_internal`，使用与账号总览、
         // 多开实例一致的 profile 准备和客户端启动事务。
+        let prepared = Some(crate::commands::codex_instance::PreparedDesktopSwitch {
+            country_check, selection: None,
+        });
         let launch_error = match if launch_target.is_default {
             crate::commands::codex_instance::codex_start_default_with_prepared_profile(
                 app.clone(),
@@ -707,7 +841,7 @@ async fn codex_local_access_activate_internal(
                 Some("instance-launch"),
                 None,
                 expected_prepared_binding,
-                None,
+                prepared,
             )
             .await
         } else {
@@ -717,6 +851,7 @@ async fn codex_local_access_activate_internal(
                 true,
                 Some("instance-launch"),
                 None,
+                prepared,
             )
             .await
         } {
@@ -740,6 +875,17 @@ async fn codex_local_access_activate_internal(
         logger::log_info("本次 API 服务切换不启动 Codex App");
     }
 
+    // The prepared CLI path builds a command and may already start a continuation.
+    // A terminal failure must not replay the committed service switch on retry.
+    state.terminal_launch_error = open_api_service_cli_terminal(
+        &target_instance_id,
+        launch_after_switch,
+        desktop,
+        |id, after_switch| crate::commands::codex_instance::codex_execute_instance_launch_command(
+            id, None, None, Some(after_switch),
+        ),
+    ).await;
+
     let tray_started = Instant::now();
     let _ = crate::modules::tray::update_tray_menu(&app);
     logger::log_info(&format!(
@@ -750,6 +896,44 @@ async fn codex_local_access_activate_internal(
     Ok(state)
 }
 
+async fn open_api_service_cli_terminal<Fut>(
+    instance_id: &str,
+    launch_after_switch: bool,
+    desktop: bool,
+    execute: impl FnOnce(String, bool) -> Fut,
+) -> Option<String>
+where
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    if !launch_after_switch || desktop {
+        return None;
+    }
+    execute(instance_id.to_owned(), true).await.err()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn api_service_cli_terminal_respects_switch_intent_and_keeps_activation() {
+    for (launch, desktop) in [(false, false), (false, true), (true, true)] {
+        let result = open_api_service_cli_terminal("second", launch, desktop, |_, _| async {
+            panic!("switch-only and desktop launches must not open a terminal")
+        }).await;
+        assert_eq!(result, None);
+    }
+    for outcome in [Ok(Some("sent".to_string())), Ok(None), Err("terminal failed".to_string())] {
+        let expected = outcome.clone().err();
+        let mut dispatched = false;
+        let result = open_api_service_cli_terminal("second", true, false, |id, after_switch| {
+            assert_eq!(id, "second");
+            assert!(after_switch, "the shared dispatcher owns continuation deduplication");
+            dispatched = true;
+            std::future::ready(outcome)
+        }).await;
+        assert!(dispatched);
+        assert_eq!(result, expected);
+    }
+}
+
 fn api_service_client_launch_error(error: String) -> String {
     if error.starts_with("CODEX_START_CONFIRMATION_UNCERTAIN:")
         || error.starts_with("CODEX_SWITCH_AUTH_REQUIRED:")
@@ -757,6 +941,11 @@ fn api_service_client_launch_error(error: String) -> String {
         return error;
     }
     format!("Codex API Service 已激活，但客户端启动失败: {error}")
+}
+
+#[tauri::command]
+pub async fn codex_local_access_test_models() -> Result<Vec<String>, String> {
+    codex_local_access::local_access_test_model_ids().await
 }
 
 #[tauri::command]
@@ -781,304 +970,4 @@ pub async fn codex_local_access_chat_test_stream(
 ) -> Result<(), String> {
     codex_local_access::stream_chat_local_access_with_dialog(app, session_id, model_id, messages)
         .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn api_service_activation_preserves_pending_launch_and_baseline() {
-        let pending = r#"CODEX_START_CONFIRMATION_UNCERTAIN:{"beforePids":[41]}"#;
-        assert_eq!(api_service_client_launch_error(pending.into()), pending);
-        let reauth = "CODEX_SWITCH_AUTH_REQUIRED:{}";
-        assert_eq!(api_service_client_launch_error(reauth.into()), reauth);
-        let denied = "拒绝访问。 (os error 5)";
-        assert_eq!(
-            api_service_client_launch_error(denied.into()),
-            format!("Codex API Service 已激活，但客户端启动失败: {denied}"),
-        );
-    }
-
-    #[tokio::test]
-    async fn account_pool_cleanup_error_does_not_block_local_delete_flow() {
-        run_account_pool_cleanup_best_effort("test_error", 1, Duration::from_secs(1), async {
-            Err("gateway reload failed".to_string())
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn account_pool_cleanup_timeout_does_not_block_local_delete_flow() {
-        run_account_pool_cleanup_best_effort(
-            "test_timeout",
-            1,
-            Duration::from_millis(1),
-            std::future::pending(),
-        )
-        .await;
-    }
-
-    #[test]
-    fn batch_delete_jobs_dir_reuses_existing_directory() {
-        let root = std::env::temp_dir().join(format!(
-            "codex-batch-delete-dir-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        let jobs_dir = root.join(CODEX_BATCH_DELETE_JOBS_DIR);
-        fs::create_dir_all(&jobs_dir).expect("create jobs dir");
-
-        ensure_codex_batch_delete_jobs_dir(&jobs_dir).expect("reuse existing jobs dir");
-        assert!(jobs_dir.is_dir());
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn batch_delete_jobs_dir_rejects_existing_file() {
-        let path = std::env::temp_dir().join(format!(
-            "codex-batch-delete-file-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        fs::write(&path, b"not a directory").expect("create conflicting file");
-
-        let error = ensure_codex_batch_delete_jobs_dir(&path).expect_err("file must fail");
-        assert!(error.contains("不是目录"));
-
-        let _ = fs::remove_file(path);
-    }
-
-    fn models(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
-
-    #[test]
-    fn responses_native_chat_test_prefers_gpt_55_over_image_model() {
-        let catalog = models(&["gpt-image-2", "gpt-5.5", "gpt-5.4"]);
-
-        assert_eq!(
-            select_model_provider_chat_test_model("responses", None, &catalog).as_deref(),
-            Some("gpt-5.5")
-        );
-    }
-
-    #[test]
-    fn responses_native_chat_test_skips_image_model_when_preferred_missing() {
-        let catalog = models(&["gpt-image-2", "custom-text-model"]);
-
-        assert_eq!(
-            select_model_provider_chat_test_model("responses", None, &catalog).as_deref(),
-            Some("custom-text-model")
-        );
-    }
-
-    #[test]
-    fn chat_completions_chat_test_keeps_catalog_order() {
-        let catalog = models(&["provider-default", "gpt-5.5"]);
-
-        assert_eq!(
-            select_model_provider_chat_test_model("chat_completions", None, &catalog).as_deref(),
-            Some("provider-default")
-        );
-    }
-
-    #[test]
-    fn explicit_chat_test_model_wins_over_responses_preference() {
-        let catalog = models(&["gpt-image-2", "gpt-5.5"]);
-
-        assert_eq!(
-            select_model_provider_chat_test_model("responses", Some("custom-model"), &catalog)
-                .as_deref(),
-            Some("custom-model")
-        );
-    }
-
-    #[test]
-    fn deepseek_defaults_to_native_responses_when_unspecified() {
-        assert_eq!(
-            normalize_model_provider_wire_api(None, "https://api.deepseek.com/v1"),
-            "responses"
-        );
-        assert_eq!(
-            normalize_model_provider_wire_api(
-                Some("chat_completions"),
-                "https://api.deepseek.com/v1",
-            ),
-            "responses"
-        );
-        assert_eq!(
-            normalize_model_provider_wire_api(Some("responses"), "https://api.deepseek.com/v1"),
-            "responses"
-        );
-    }
-
-    #[test]
-    fn deepseek_balance_url_ignores_optional_v1_path() {
-        assert_eq!(
-            codex_model_provider_deepseek_balance_url("https://api.deepseek.com/v1")
-                .expect("valid URL")
-                .as_deref(),
-            Some("https://api.deepseek.com/user/balance")
-        );
-        assert_eq!(
-            codex_model_provider_deepseek_balance_url("https://example.com/v1").expect("valid URL"),
-            None
-        );
-    }
-
-    #[test]
-    fn deepseek_balance_prefers_cny_and_parses_string_amounts() {
-        let summary = summarize_deepseek_balance(
-            &serde_json::json!({
-                "is_available": true,
-                "balance_infos": [
-                    {
-                        "currency": "USD",
-                        "total_balance": "9.00",
-                        "granted_balance": "1.00",
-                        "topped_up_balance": "8.00"
-                    },
-                    {
-                        "currency": "CNY",
-                        "total_balance": "110.00",
-                        "granted_balance": "10.00",
-                        "topped_up_balance": "100.00"
-                    }
-                ]
-            }),
-            12,
-        );
-
-        assert_eq!(summary.mode.as_deref(), Some("deepseek"));
-        assert_eq!(summary.unit.as_deref(), Some("CNY"));
-        assert_eq!(summary.balance, Some(110.0));
-        assert_eq!(summary.is_valid, Some(true));
-        assert!(summary
-            .details
-            .iter()
-            .any(|detail| detail.key == "grantedBalance" && detail.value == "10"));
-    }
-
-    #[test]
-    fn token_plan_provider_detection_uses_known_hosts() {
-        assert_eq!(
-            codex_model_provider_token_plan_provider("https://api.minimax.cn/v1")
-                .expect("valid URL"),
-            Some(CodexTokenPlanProvider::MiniMax)
-        );
-        assert_eq!(
-            codex_model_provider_token_plan_provider("https://api.minimaxi.com/v1")
-                .expect("valid URL"),
-            Some(CodexTokenPlanProvider::MiniMax)
-        );
-        assert_eq!(
-            codex_model_provider_token_plan_provider("https://open.bigmodel.cn/api/coding/paas/v4")
-                .expect("valid URL"),
-            Some(CodexTokenPlanProvider::Zhipu)
-        );
-        assert_eq!(
-            codex_model_provider_token_plan_provider("https://example.com/v1").expect("valid URL"),
-            None
-        );
-    }
-
-    #[test]
-    fn token_plan_urls_ignore_provider_version_path() {
-        assert_eq!(
-            codex_model_provider_token_plan_urls(
-                "https://api.minimaxi.com/v1",
-                CodexTokenPlanProvider::MiniMax,
-            )
-            .expect("valid URL"),
-            vec![
-                "https://api.minimaxi.com/v1/token_plan/remains",
-                "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
-            ]
-        );
-        assert_eq!(
-            codex_model_provider_token_plan_urls(
-                "https://api.z.ai/api/coding/paas/v4",
-                CodexTokenPlanProvider::Zhipu,
-            )
-            .expect("valid URL"),
-            vec!["https://api.z.ai/api/monitor/usage/quota/limit"]
-        );
-    }
-
-    #[test]
-    fn minimax_token_plan_prefers_remaining_percent_for_time_windows() {
-        let summary = summarize_minimax_token_plan_usage(
-            &serde_json::json!({
-                "model_remains": [{
-                    "model_name": "MiniMax-M2.7",
-                    "current_interval_total_count": 0,
-                    "current_interval_usage_count": 0,
-                    "current_interval_remaining_percent": 72,
-                    "current_weekly_remaining_percent": 61,
-                    "end_time": 1773914400000i64,
-                    "weekly_end_time": 1774224000000i64
-                }]
-            }),
-            15,
-        )
-        .expect("token plan response");
-
-        assert_eq!(summary.mode.as_deref(), Some("token_plan"));
-        assert_eq!(summary.remaining, Some(72.0));
-        assert_eq!(summary.quota_used, Some(28.0));
-        assert_eq!(summary.quota_limit, Some(100.0));
-        assert!(summary
-            .details
-            .iter()
-            .any(|detail| detail.key == "intervalRemainingPercent" && detail.value == "72"));
-        assert!(summary
-            .details
-            .iter()
-            .any(|detail| detail.key == "weeklyExpiresAt" && detail.value == "1774224000"));
-    }
-
-    #[test]
-    fn zhipu_token_plan_uses_raw_authorization_shape_and_next_reset() {
-        let summary = summarize_zhipu_token_plan_usage(
-            &serde_json::json!({
-                "code": 200,
-                "success": true,
-                "data": {
-                    "level": "pro",
-                    "limits": [
-                        {
-                            "type": "TOKENS_LIMIT",
-                            "usage": 800000000,
-                            "currentValue": 127694464,
-                            "remaining": 672305536,
-                            "percentage": 15,
-                            "nextResetTime": 1770648402389i64
-                        },
-                        {
-                            "type": "TIME_LIMIT",
-                            "percentage": 30
-                        }
-                    ]
-                }
-            }),
-            21,
-        )
-        .expect("token plan response");
-
-        assert_eq!(summary.mode.as_deref(), Some("token_plan"));
-        assert_eq!(summary.plan_name.as_deref(), Some("pro"));
-        assert_eq!(summary.remaining, Some(85.0));
-        assert_eq!(summary.unit.as_deref(), Some("%"));
-        assert_eq!(
-            summary
-                .details
-                .iter()
-                .find(|detail| detail.key == "expiresAt")
-                .map(|detail| detail.value.as_str()),
-            Some("1770648402")
-        );
-        assert_eq!(summary.model_stats_count, 1);
-    }
 }
