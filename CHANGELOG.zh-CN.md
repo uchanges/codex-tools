@@ -12,6 +12,7 @@
 
 ### 新增
 
+- **同步上游 v1.5.0–v1.6.5 核心能力并统一工作区视觉层**：保留 `codex tools` 聚焦 Codex / Codex API 服务 / Antigravity 的精简布局与独立更新通道，新增代理管理、MCP 管理与 Skills 管理入口，并统一工作区内容区配色令牌、卡片/表格与紧凑视图样式。
 - **Codex 唤醒**每次执行前都会刷新账号额度。定时、启动和手动唤醒都会自动跳过额度已用尽且没有可用积分的账号，并在执行结果和唤醒历史中显示“额度已用尽，已跳过”，不计为失败。 [#3782](https://github.com/jlcodes99/cockpit-tools/pull/3782) [#3721](https://github.com/jlcodes99/cockpit-tools/issues/3721)
 - **Antigravity 用量统计**支持 Orca 隔离会话和跨盘存储目录，同一会话的迁移副本只统计一次。 [#3829](https://github.com/jlcodes99/cockpit-tools/pull/3829) [#3805](https://github.com/jlcodes99/cockpit-tools/issues/3805)
 - **Antigravity** 的模型分组、用量统计和额度估算支持 Gemini Helium。 [#3797](https://github.com/jlcodes99/cockpit-tools/pull/3797) [#3798](https://github.com/jlcodes99/cockpit-tools/pull/3798) [#3799](https://github.com/jlcodes99/cockpit-tools/pull/3799)

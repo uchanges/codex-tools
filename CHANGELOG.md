@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **Synced upstream v1.5.0–v1.6.5 core capabilities and unified workspace content styles**: preserved the focused `codex tools` experience for Codex, Codex API Service, and Antigravity with independent fork updates, added Proxy Management, MCP Manager, and Skills Manager, and unified workspace content-area tokens, cards, tables, and compact view styling.
 - **Codex wake-ups** now refresh each account’s quota before scheduled, startup, and manual runs. Accounts with exhausted quota and no usable credits are marked as skipped in both the results and wake-up history, without counting as failures. [#3782](https://github.com/jlcodes99/cockpit-tools/pull/3782) [#3721](https://github.com/jlcodes99/cockpit-tools/issues/3721)
 - **Antigravity usage** includes isolated Orca sessions and cross-volume storage, counting migrated copies only once. [#3829](https://github.com/jlcodes99/cockpit-tools/pull/3829) [#3805](https://github.com/jlcodes99/cockpit-tools/issues/3805)
 - **Antigravity** model groups, usage tracking and quota estimates now recognize Gemini Helium. [#3797](https://github.com/jlcodes99/cockpit-tools/pull/3797) [#3798](https://github.com/jlcodes99/cockpit-tools/pull/3798) [#3799](https://github.com/jlcodes99/cockpit-tools/pull/3799)

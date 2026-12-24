@@ -312,6 +312,7 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.prepare-release.outputs.version }}
+      BUILD_MACOS: ${{ needs.prepare-release.outputs.macos }}
       STAGED_RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
       WINDOWS_TARGET: ${{ matrix.target }}
       WINDOWS_BUNDLES: ${{ matrix.bundles }}
@@ -1034,6 +1035,7 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.prepare-release.outputs.version }}
+      BUILD_MACOS: ${{ needs.prepare-release.outputs.macos }}
       STAGED_RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
     steps:
       - name: 📥 Checkout repository
