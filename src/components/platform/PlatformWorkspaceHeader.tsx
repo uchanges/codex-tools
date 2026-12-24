@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import '../../styles/platform-workspace.css';
+import '../../styles/platform-workspace-content.css';
 
 interface PlatformWorkspaceHeaderProps {
   identity: ReactNode;

@@ -3,11 +3,25 @@
   --platform-accent: #5851c4;
   --platform-action: #5254c5;
   --platform-action-hover: #6264d5;
-  --platform-surface: color-mix(in srgb, var(--bg-secondary) 70%, var(--bg-primary));
-  --platform-inset: color-mix(in srgb, var(--bg-primary) 60%, var(--platform-surface));
+  --platform-surface: color-mix(in srgb, var(--bg-secondary) 74%, var(--bg-primary));
+  --platform-surface-elevated: color-mix(in srgb, var(--bg-secondary) 92%, var(--bg-primary));
+  --platform-surface-solid: var(--bg-secondary);
+  --platform-inset: color-mix(in srgb, var(--bg-primary) 58%, var(--platform-surface));
   --platform-rule: var(--border);
-  --platform-tint: color-mix(in srgb, var(--platform-accent) 12%, transparent);
+  --platform-rule-subtle: var(--border-light);
+  --platform-tint: color-mix(in srgb, var(--platform-accent) 11%, transparent);
+  --platform-tint-soft: color-mix(in srgb, var(--platform-accent) 6%, transparent);
+  --platform-tint-strong: color-mix(in srgb, var(--platform-accent) 17%, transparent);
+  --platform-border-accent: color-mix(in srgb, var(--platform-accent) 36%, var(--platform-rule));
+  --platform-ring: 0 0 0 3px color-mix(in srgb, var(--platform-accent) 18%, transparent);
+  --platform-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --platform-card-shadow-hover: 0 4px 14px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  width: 100%;
+  max-width: 1440px;
   min-width: 0;
+  margin-inline: auto;
+  gap: 16px;
+  padding-block-end: 36px;
 }
 
 .platform-workspace-page[data-workspace="antigravity"] {
@@ -16,8 +30,26 @@
   --platform-action-hover: #198370;
 }
 
+[data-theme="dark"] .platform-workspace-page {
+  --platform-surface: color-mix(in srgb, var(--bg-secondary) 72%, var(--bg-primary));
+  --platform-surface-elevated: color-mix(in srgb, var(--bg-secondary) 92%, var(--bg-primary));
+  --platform-surface-solid: var(--bg-secondary);
+  --platform-inset: color-mix(in srgb, var(--bg-primary) 54%, var(--bg-secondary));
+  --platform-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 6px 16px rgba(0, 0, 0, 0.16);
+  --platform-card-shadow-hover: 0 8px 22px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
 [data-theme="dark"] .platform-workspace-page[data-workspace="codex"] { --platform-accent: #a6a9ff; }
 [data-theme="dark"] .platform-workspace-page[data-workspace="antigravity"] { --platform-accent: #73d8bf; }
+
+html[data-theme-color="oled"] .platform-workspace-page {
+  --platform-surface: var(--bg-secondary);
+  --platform-surface-elevated: var(--bg-secondary);
+  --platform-surface-solid: var(--bg-secondary);
+  --platform-inset: var(--bg-tertiary);
+  --platform-card-shadow: none;
+  --platform-card-shadow-hover: none;
+}
 
 .platform-workspace-page > .platform-workspace-header {
   flex-shrink: 0;
@@ -173,55 +205,11 @@
   outline-offset: -2px;
 }
 
-.platform-workspace-page :is(
-  .platform-workspace-account-toolbar,
-  .wakeup-toolbar,
-  .instances-toolbar,
-  .verification-page-toolbar,
-  .codex-session-manager__header,
-  .ag-token-usage__toolbar,
-  .codex-api-service-usage-toolbar
-) {
-  padding: 12px;
-  border: 1px solid var(--platform-rule);
-  border-radius: 13px;
-  background: var(--platform-surface);
-  box-shadow: none;
-}
-
-.platform-workspace-page .platform-workspace-account-toolbar {
-  flex-wrap: wrap;
-  gap: 10px 14px;
-}
-
-.platform-workspace-account-toolbar .toolbar-left {
-  flex: 1 1 500px;
-  min-width: 0;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-
-.platform-workspace-account-toolbar .toolbar-right {
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-inline-start: auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 7px;
-}
-
-.platform-workspace-account-toolbar .search-box { flex: 0 1 clamp(140px, 18vw, 218px); min-width: 0; }
-.platform-workspace-account-toolbar .search-box input {
-  min-width: 0;
-  width: 100%;
-  background: var(--platform-inset);
-}
-
 .platform-workspace-page .btn.platform-workspace-add {
-  min-height: 36px;
+  min-height: 34px;
   padding-inline: 12px;
   border: 1px solid color-mix(in srgb, var(--platform-action) 76%, white);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--platform-action);
   box-shadow: none;
   color: #fff;
@@ -240,6 +228,7 @@
   border: 1px solid var(--platform-rule);
   border-radius: 15px;
   background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
 }
 
 .platform-workspace-state-mark {
@@ -258,47 +247,7 @@
 .platform-workspace-state-copy p { margin: 5px 0 0; color: var(--text-secondary); line-height: 1.5; font-size: 13px; }
 .platform-workspace-state-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
 
-.platform-workspace-page :is(.ag-token-summary, .ag-token-usage__hero, .codex-api-service-hero) {
-  border-color: color-mix(in srgb, var(--platform-accent) 25%, var(--platform-rule));
-  border-radius: 14px;
-  background:
-    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 66%),
-    var(--platform-surface);
-  box-shadow: none;
-}
-
-.platform-workspace-page .ag-token-summary__range-btn.is-active {
-  background: var(--platform-tint);
-  color: var(--platform-accent);
-}
-
-.platform-workspace-page :is(
-  .account-table-container,
-  .account-selection-toolbar,
-  .wakeup-task-card,
-  .instance-card,
-  .verification-results-panel,
-  .codex-api-service-summary-card
-) {
-  border-radius: 13px;
-  background: var(--platform-surface);
-  box-shadow: none;
-}
-
-.platform-workspace-page :is(.account-card, .codex-account-card)
-  :is(.card-header, .account-card-header) { border-color: var(--platform-rule); }
-
-.platform-workspace-page > .empty-state,
-.platform-workspace-page .codex-session-manager__empty {
-  min-height: 118px;
-  padding: 23px 16px;
-  border: 1px solid var(--platform-rule);
-  border-radius: 14px;
-  background: var(--platform-surface);
-}
-
 @media (max-width: 780px) {
   .platform-workspace-state-actions { margin-inline-start: 0; }
   .platform-workspace-tab { padding-inline: 8px; }
-  .platform-workspace-account-toolbar .toolbar-right { margin-inline-start: 0; justify-content: flex-start; }
 }

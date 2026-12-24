@@ -3,12 +3,13 @@
 .container {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 12px 24px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  --compact-radius: var(--radius-md);
+  gap: 10px;
+  padding: 12px;
+  background: var(--platform-surface, var(--bg-card));
+  border: 1px solid var(--platform-rule, var(--border));
+  border-radius: 14px;
+  box-shadow: var(--platform-card-shadow, none);
+  --compact-radius: 9px;
   animation: fadeUp 0.4s ease both;
 }
 
@@ -33,8 +34,8 @@
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-light);
+  background: var(--platform-inset, var(--bg-secondary));
+  border: 1px solid var(--platform-rule-subtle, var(--border-light));
   border-radius: var(--compact-radius);
   flex-wrap: wrap;
   overflow: visible;
@@ -116,11 +117,11 @@
   flex-wrap: wrap;
   gap: 4px 8px;
   padding: 8px 10px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-light);
+  background: var(--platform-surface-elevated, var(--bg-card));
+  border: 1px solid var(--platform-rule-subtle, var(--border-light));
   border-radius: var(--compact-radius);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
   min-width: 0;
   overflow: hidden;
 }
@@ -164,8 +165,8 @@
 }
 
 .card:hover {
-  background: var(--bg-hover);
-  border-color: var(--border);
+  background: var(--platform-surface-solid, var(--bg-hover));
+  border-color: var(--platform-border-accent, var(--border));
 }
 
 .antigravityCard {
@@ -174,14 +175,14 @@
 }
 
 .cardCurrent {
-  background: rgba(29, 78, 216, 0.08);
-  border-color: var(--primary);
-  box-shadow: 0 0 0 1px var(--primary);
+  background: var(--platform-tint, rgba(29, 78, 216, 0.08));
+  border-color: var(--platform-accent, var(--primary));
+  box-shadow: 0 0 0 1px var(--platform-accent, var(--primary));
 }
 
 .cardSelected {
-  background: rgba(14, 165, 165, 0.08);
-  border-color: var(--accent);
+  background: var(--platform-tint-soft, rgba(14, 165, 165, 0.08));
+  border-color: var(--platform-border-accent, var(--accent));
 }
 
 .cardSwitching {
@@ -193,7 +194,7 @@
   width: 12px;
   height: 12px;
   flex-shrink: 0;
-  accent-color: var(--primary);
+  accent-color: var(--platform-action, var(--primary));
   cursor: pointer;
 }
 
@@ -233,11 +234,12 @@
 }
 
 .emailGradient {
-  background: var(--gradient-primary);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  font-weight: 600;
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  -webkit-text-fill-color: currentColor;
+  color: var(--platform-accent, var(--primary));
+  font-weight: 620;
 }
 
 .tier {
@@ -322,8 +324,8 @@
   width: 22px;
   height: 22px;
   border-radius: var(--compact-radius);
-  border: 1px solid var(--border-light);
-  background: var(--bg-secondary);
+  border: 1px solid var(--platform-rule-subtle, var(--border-light));
+  background: var(--platform-inset, var(--bg-secondary));
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
@@ -351,8 +353,8 @@
   padding: 0 7px;
   gap: 4px;
   border-radius: 999px;
-  border: 1px solid var(--border-light);
-  background: var(--bg-secondary);
+  border: 1px solid var(--platform-rule-subtle, var(--border-light));
+  background: var(--platform-inset, var(--bg-secondary));
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
@@ -373,9 +375,9 @@
 
 .noteBtn:hover,
 .noteBtnActive {
-  color: var(--primary);
-  border-color: color-mix(in srgb, var(--primary) 50%, var(--border));
-  background: color-mix(in srgb, var(--primary) 10%, var(--bg-secondary));
+  color: var(--platform-accent, var(--primary));
+  border-color: var(--platform-border-accent, color-mix(in srgb, var(--primary) 50%, var(--border)));
+  background: var(--platform-tint, color-mix(in srgb, var(--primary) 10%, var(--bg-secondary)));
 }
 
 .current {
@@ -489,15 +491,17 @@
 
 /* Dark mode */
 :global([data-theme="dark"]) .card {
-  background: rgba(30, 41, 59, 0.6);
+  background: var(--platform-inset, rgba(30, 41, 59, 0.6));
 }
 
 :global([data-theme="dark"]) .card:hover {
-  background: rgba(51, 65, 85, 0.7);
+  background: var(--platform-surface-elevated, rgba(51, 65, 85, 0.7));
+  border-color: var(--platform-border-accent, var(--border));
 }
 
 :global([data-theme="dark"]) .cardCurrent {
-  background: rgba(59, 130, 246, 0.12);
+  background: var(--platform-tint, rgba(59, 130, 246, 0.12));
+  border-color: var(--platform-accent, var(--primary));
 }
 
 :global([data-theme="dark"]) .colorPicker,

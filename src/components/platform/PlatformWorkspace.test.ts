@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { fileURLToPath } from 'node:url';
 import { createServer, type ViteDevServer } from 'vite';
 
 let server: ViteDevServer;
@@ -89,4 +91,27 @@ test('workspace empty states keep actions, while only loading announces progress
   assert.match(empty, /Add account/);
   assert.doesNotMatch(empty, /role="status"/);
   assert.match(loading, /data-state="loading" role="status"/);
+});
+
+test('workspace CSS tokens and content-area layer preserve reduced-motion and platform scoping', () => {
+  const workspaceCss = readFileSync(fileURLToPath(new URL('../../styles/platform-workspace.css', import.meta.url)), 'utf8');
+  const contentCss = readFileSync(fileURLToPath(new URL('../../styles/platform-workspace-content.css', import.meta.url)), 'utf8');
+  const headerTsx = readFileSync(fileURLToPath(new URL('./PlatformWorkspaceHeader.tsx', import.meta.url)), 'utf8');
+
+  assert.match(workspaceCss, /--platform-surface-elevated:/);
+  assert.match(workspaceCss, /--platform-inset:/);
+  assert.match(workspaceCss, /--platform-ring:/);
+  assert.match(workspaceCss, /--platform-card-shadow:/);
+  assert.match(workspaceCss, /max-width:\s*1440px;/);
+  assert.doesNotMatch(workspaceCss, /!important/i);
+
+  assert.match(headerTsx, /import '\.\.\/\.\.\/styles\/platform-workspace-content\.css';/);
+
+  assert.match(contentCss, /data-workspace="codex"/);
+  assert.match(contentCss, /data-workspace="antigravity"/);
+  assert.match(contentCss, /\[data-theme="dark"\]\s+\.platform-workspace-page\[data-workspace\](?:\.accounts-page)?\s+\.account-table-container/);
+  assert.match(contentCss, /\.codex-provider-card[\s\S]*?\.card-action-btn/);
+  assert.match(contentCss, /\[data-theme="dark"\]\s+\.platform-workspace-page\[data-workspace="codex"\]\s+\.codex-wakeup-stat/);
+  assert.match(contentCss, /\.instances-list\.instances-list-codex\s+\.instance-item\s*>\s*div:nth-child\(6\)/);
+  assert.doesNotMatch(contentCss, /!important/i);
 });

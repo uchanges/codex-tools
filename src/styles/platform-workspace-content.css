@@ -1,0 +1,995 @@
+/* ==========================================================================
+   Unified Content-Area Layer for Codex & Antigravity Workspaces
+   Depends on tokens defined in ./platform-workspace.css on
+   .platform-workspace-page[data-workspace="codex" | "antigravity"].
+   Uses normal cascade specificity so @layer simplified-visuals & drag transforms stay intact.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   0. Workspace Shell Normalization & Child Container Discipline
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] :is(
+  .accounts-page,
+  .codex-accounts-page,
+  .instances-page,
+  .wakeup-page,
+  .verification-page,
+  .ag-token-usage-page,
+  .codex-api-service-page,
+  .codex-provider-manager-page,
+  .codex-quota-history-page,
+  .codex-session-manager,
+  .codex-proxy-page,
+  .codex-proxy-workspace,
+  .codex-more-layout
+) {
+  min-width: 0;
+}
+
+.platform-workspace-page[data-workspace].codex-tool-page,
+.platform-workspace-page[data-workspace] .codex-tool-page {
+  padding: 0;
+}
+
+.platform-workspace-page[data-workspace] .codex-tool-page > .codex-tool-page-header {
+  padding: 14px 16px;
+  border: 1px solid var(--platform-border-accent);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 62%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+/* --------------------------------------------------------------------------
+   1. Primary / Secondary Buttons, Checkboxes & Status Notices
+   (Primary scoped strictly to toolbars & page chrome, never inline modals)
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .platform-workspace-state,
+  .empty-state,
+  .codex-wakeup-hero,
+  .codex-tool-page,
+  .codex-provider-manager-page > .toolbar
+) .btn.btn-primary {
+  min-height: 34px;
+  padding-inline: 12px;
+  border: 1px solid color-mix(in srgb, var(--platform-action) 78%, white);
+  border-radius: 9px;
+  background: var(--platform-action);
+  color: #fff;
+  box-shadow: none;
+  font-weight: 600;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .platform-workspace-state,
+  .empty-state,
+  .codex-wakeup-hero,
+  .codex-tool-page,
+  .codex-provider-manager-page > .toolbar
+) .btn.btn-primary:hover:not(:disabled) {
+  background: var(--platform-action-hover);
+  border-color: color-mix(in srgb, var(--platform-action-hover) 80%, white);
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .platform-workspace-state,
+  .empty-state,
+  .codex-wakeup-hero,
+  .codex-tool-page,
+  .codex-provider-manager-page > .toolbar
+) .btn.btn-secondary {
+  min-height: 34px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 9px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .platform-workspace-state,
+  .empty-state,
+  .codex-wakeup-hero,
+  .codex-tool-page,
+  .codex-provider-manager-page > .toolbar
+) .btn.btn-secondary:hover:not(:disabled) {
+  background: var(--platform-surface-elevated);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+.platform-workspace-page[data-workspace] input[type="checkbox"] {
+  accent-color: var(--platform-action);
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .codex-quota-history-notice,
+  .codex-api-service-notice,
+  .verification-warning-banner
+) {
+  border-radius: 12px;
+  border-color: var(--platform-border-accent);
+  background:
+    linear-gradient(90deg, var(--platform-tint-soft), transparent 60%),
+    var(--platform-surface);
+  box-shadow: none;
+}
+
+/* --------------------------------------------------------------------------
+   2. Unified Toolbars (34px control height, 9px radius) & Filter Popovers
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] :is(
+  .platform-workspace-account-toolbar,
+  .wakeup-toolbar,
+  .instances-toolbar,
+  .verification-page-toolbar,
+  .codex-session-manager__header,
+  .ag-token-usage__toolbar,
+  .codex-api-service-usage-toolbar,
+  .codex-provider-manager-page > .toolbar,
+  .codex-wakeup-toolbar
+) {
+  padding: 10px 12px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] .platform-workspace-account-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.platform-workspace-page[data-workspace] .platform-workspace-account-toolbar .toolbar-left {
+  flex: 1 1 500px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.platform-workspace-page[data-workspace] .platform-workspace-account-toolbar .toolbar-right {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .wakeup-toolbar,
+  .instances-toolbar,
+  .verification-page-toolbar,
+  .ag-token-usage__toolbar,
+  .codex-api-service-usage-toolbar
+) .search-box {
+  flex: 0 1 clamp(150px, 19vw, 232px);
+  min-width: 0;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .wakeup-toolbar,
+  .instances-toolbar,
+  .verification-page-toolbar,
+  .ag-token-usage__toolbar,
+  .codex-api-service-usage-toolbar
+) .search-box input {
+  min-width: 0;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 9px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  font-size: 13px;
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .toolbar,
+  .wakeup-toolbar,
+  .instances-toolbar,
+  .verification-page-toolbar,
+  .ag-token-usage__toolbar,
+  .codex-api-service-usage-toolbar
+) .search-box input:focus {
+  border-color: var(--platform-accent);
+  background: var(--platform-surface-elevated);
+  box-shadow: var(--platform-ring);
+}
+
+/* Segmented controls: .filter-tabs & .view-switcher */
+.platform-workspace-page[data-workspace] :is(.filter-tabs, .view-switcher) {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  min-height: 34px;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 9px;
+  background: var(--platform-inset);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(.filter-tab, .view-btn) {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  box-shadow: none;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.platform-workspace-page[data-workspace] .view-btn {
+  padding: 0 8px;
+}
+
+.platform-workspace-page[data-workspace] :is(.filter-tab, .view-btn):hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--platform-tint-soft);
+}
+
+.platform-workspace-page[data-workspace] :is(.filter-tab.active, .view-btn.active) {
+  background: var(--platform-surface-elevated);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+  font-weight: 640;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+[data-theme="dark"] .platform-workspace-page[data-workspace] :is(.filter-tab.active, .view-btn.active) {
+  background: color-mix(in srgb, var(--platform-accent) 18%, var(--platform-surface-solid));
+  color: var(--platform-accent);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] .filter-tab .filter-count {
+  background: var(--platform-tint);
+  color: var(--platform-accent);
+}
+
+/* Sort, tag filter, icon buttons & toolbar action buttons */
+.platform-workspace-page[data-workspace] :is(
+  .sort-select,
+  .sort-dropdown-btn,
+  .sort-direction-btn,
+  .tag-filter-btn,
+  .toolbar .btn-icon-only,
+  .toolbar .btn:not(.platform-workspace-add):not(.btn-primary),
+  .wakeup-toolbar .btn:not(.platform-workspace-add):not(.btn-primary),
+  .instances-toolbar .btn:not(.platform-workspace-add):not(.btn-primary),
+  .verification-page-toolbar .btn:not(.platform-workspace-add):not(.btn-primary)
+) {
+  height: 34px;
+  min-height: 34px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 9px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] .sort-direction-btn {
+  margin-left: 0;
+  width: 34px;
+  padding: 0;
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .sort-select,
+  .sort-dropdown-btn,
+  .sort-direction-btn,
+  .tag-filter-btn,
+  .toolbar .btn-icon-only,
+  .toolbar .btn:not(.platform-workspace-add):not(.btn-primary)
+):hover:not(:disabled) {
+  background: var(--platform-surface-elevated);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+.platform-workspace-page[data-workspace] :is(.tag-filter-btn.active, .tag-filter-btn[aria-expanded="true"]) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* Filter dropdowns & sort menus */
+.platform-workspace-page[data-workspace] :is(
+  .sort-dropdown-menu,
+  .account-filter-dropdown,
+  .tag-filter-dropdown,
+  .filter-dropdown-panel
+) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 12px;
+  background: var(--platform-surface-elevated);
+  box-shadow: var(--platform-card-shadow-hover);
+}
+
+.platform-workspace-page[data-workspace] :is(
+  .sort-dropdown-item.active,
+  .tag-filter-item.selected,
+  .tag-filter-chip.active,
+  .filter-chip.active
+) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* --------------------------------------------------------------------------
+   3. Selection Bar, Group Tabs, Folder Cards & Tag Group Headers
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] :is(.account-selection-toolbar, .selection-toolbar) {
+  padding: 9px 12px;
+  border: 1px solid var(--platform-border-accent);
+  border-radius: 12px;
+  background:
+    linear-gradient(90deg, var(--platform-tint-soft), transparent 55%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] :is(.account-selection-count, .selection-count) {
+  color: var(--platform-accent);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.platform-workspace-page[data-workspace] :is(.group-tabs, .codex-group-tabs) {
+  gap: 6px;
+}
+
+.platform-workspace-page[data-workspace] :is(.group-tab, .codex-group-tab) {
+  min-height: 32px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 9px;
+  background: var(--platform-inset);
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(.group-tab, .codex-group-tab):hover:not(.active) {
+  border-color: var(--platform-border-accent);
+  color: var(--text-primary);
+}
+
+.platform-workspace-page[data-workspace] :is(.group-tab.active, .codex-group-tab.active) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+  font-weight: 650;
+}
+
+/* Tag Group Sections & Headers */
+.platform-workspace-page[data-workspace] .tag-group-header {
+  border: 1px solid var(--platform-rule);
+  border-radius: 11px;
+  background: var(--platform-surface);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] .tag-group-header:hover {
+  border-color: var(--platform-border-accent);
+}
+
+.platform-workspace-page[data-workspace] .tag-group-count {
+  background: var(--platform-tint);
+  color: var(--platform-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Folder Cards & List/Compact Folder Entry Grid Preservation */
+.platform-workspace-page[data-workspace] :is(.codex-group-folder-card, .folder-inline-card) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 13px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] :is(.codex-group-folder-card, .folder-inline-card):hover {
+  border-color: var(--platform-border-accent);
+  box-shadow: var(--platform-card-shadow-hover);
+}
+
+.platform-workspace-page[data-workspace]:is(.codex-accounts-page--list, .codex-accounts-page--compact) .codex-group-entry-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* --------------------------------------------------------------------------
+   4. Account & Provider Grid Cards (Drag-Safe & Custom-Skin-Safe)
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):not(
+  .codex-card-skin-yunmoor
+):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(.new-api-exclusive):not(
+  .api-key-usage-account
+):not(.sponsor-api-account):not(.codex-group-folder-card):not(.folder-inline-card) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):not(
+  .codex-card-skin-yunmoor
+):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(.new-api-exclusive):not(
+  .api-key-usage-account
+):not(.sponsor-api-account):not(.codex-group-folder-card):not(.folder-inline-card):not(
+  [data-codex-dragging]
+):not([data-codex-settling]):not([data-codex-shifting]):hover {
+  border-color: var(--platform-border-accent);
+  box-shadow: var(--platform-card-shadow-hover);
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):is(
+  .current,
+  .is-current
+):not(.codex-card-skin-yunmoor):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(
+  .new-api-exclusive
+):not(.api-key-usage-account):not(.sponsor-api-account):not(.codex-group-folder-card):not(
+  .folder-inline-card
+) {
+  border-color: var(--platform-accent);
+  background:
+    linear-gradient(160deg, var(--platform-tint-soft), transparent 46%),
+    var(--platform-surface-elevated);
+  box-shadow: inset 3px 0 0 var(--platform-accent), var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):is(
+  .selected,
+  .is-selected
+):not(.codex-card-skin-yunmoor):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(
+  .new-api-exclusive
+):not(.api-key-usage-account):not(.sponsor-api-account):not(.codex-group-folder-card):not(
+  .folder-inline-card
+) {
+  border-color: var(--platform-accent);
+  box-shadow: var(--platform-ring);
+}
+
+[data-theme="dark"] .platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):not(
+  .codex-card-skin-yunmoor
+):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(.new-api-exclusive):not(
+  .api-key-usage-account
+):not(.sponsor-api-account):not(.codex-group-folder-card):not(.folder-inline-card) {
+  background: var(--platform-surface);
+}
+
+[data-theme="dark"] .platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):is(
+  .current,
+  .is-current
+):not(.codex-card-skin-yunmoor):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(
+  .new-api-exclusive
+):not(.api-key-usage-account):not(.sponsor-api-account):not(.codex-group-folder-card):not(
+  .folder-inline-card
+) {
+  background:
+    linear-gradient(160deg, var(--platform-tint-soft), transparent 48%),
+    var(--platform-surface-elevated);
+}
+
+/* Card headers, current badges, quota wells & flat action buttons */
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card)
+  :is(.card-header, .account-card-header) {
+  border-color: var(--platform-rule-subtle);
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card)
+  :is(.current-tag, .current-badge) {
+  background: var(--platform-tint);
+  border: 1px solid var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* Antigravity quota cells: eliminate double-gray nesting & neon progress glows */
+.platform-workspace-page[data-workspace="antigravity"] .account-card .quota-grid {
+  gap: 8px;
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .account-card .quota-item {
+  border: 1px solid var(--platform-rule-subtle);
+  border-radius: 10px;
+  background: var(--platform-inset);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card)
+  :is(.quota-progress-fill, .quota-bar-fill, .progress-fill) {
+  box-shadow: none;
+  filter: none;
+}
+
+/* Unwrap pill container around Antigravity card footer action buttons */
+.platform-workspace-page[data-workspace="antigravity"] .account-card .card-actions {
+  background: transparent;
+  border: none;
+  padding: 0;
+  gap: 6px;
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):not(
+  .codex-card-skin-yunmoor
+):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(.new-api-exclusive):not(
+  .api-key-usage-account
+):not(.sponsor-api-account) :is(.card-action-btn, .action-btn) {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--platform-rule-subtle);
+  background: var(--platform-inset);
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] :is(.account-card, .codex-account-card):not(
+  .codex-card-skin-yunmoor
+):not(.codex-card-skin-ahzm):not(.codex-card-skin-apikey-fun):not(.new-api-exclusive):not(
+  .api-key-usage-account
+):not(.sponsor-api-account) :is(.card-action-btn, .action-btn):hover:not(:disabled) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* --------------------------------------------------------------------------
+   5. Unified List / Table View & Sticky Column Seam Fix
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] .account-table-container,
+[data-theme="dark"] .platform-workspace-page[data-workspace] .account-table-container,
+[data-theme="dark"] .platform-workspace-page[data-workspace].accounts-page .account-table-container,
+[data-theme="dark"] .platform-workspace-page[data-workspace].codex-accounts-page .account-table-container {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] .account-table thead th,
+[data-theme="dark"] .platform-workspace-page[data-workspace] .account-table thead th {
+  background: var(--platform-inset);
+  border-bottom: 1px solid var(--platform-rule);
+  color: var(--text-secondary);
+  font-weight: 620;
+}
+
+.platform-workspace-page[data-workspace] .account-table tbody td {
+  border-bottom: 1px solid var(--platform-rule-subtle);
+  background: transparent;
+}
+
+/* Opaque sticky columns eliminate scroll bleed and near-black seam artifacts */
+.platform-workspace-page[data-workspace] .account-table :is(th.sticky-col, th.sticky-checkbox-col, th.sticky-actions-col, th.col-checkbox, th.col-actions),
+[data-theme="dark"] .platform-workspace-page[data-workspace] .account-table :is(th.sticky-col, th.sticky-checkbox-col, th.sticky-actions-col, th.col-checkbox, th.col-actions) {
+  background: var(--platform-inset);
+}
+
+.platform-workspace-page[data-workspace] .account-table :is(td.sticky-col, td.sticky-checkbox-col, td.sticky-actions-col, td.col-checkbox, td.col-actions),
+[data-theme="dark"] .platform-workspace-page[data-workspace] .account-table :is(td.sticky-col, td.sticky-checkbox-col, td.sticky-actions-col, td.col-checkbox, td.col-actions) {
+  background: var(--platform-surface-solid);
+}
+
+.platform-workspace-page[data-workspace] .account-table tbody tr:hover td {
+  background: var(--platform-tint-soft);
+}
+
+.platform-workspace-page[data-workspace] .account-table tbody tr:hover :is(td.sticky-col, td.sticky-checkbox-col, td.sticky-actions-col, td.col-checkbox, td.col-actions) {
+  background: color-mix(in srgb, var(--platform-accent) 7%, var(--platform-surface-solid));
+}
+
+.platform-workspace-page[data-workspace] .account-table tbody tr:is(.current, .is-current) td {
+  background: var(--platform-tint);
+}
+
+.platform-workspace-page[data-workspace] .account-table tbody tr:is(.current, .is-current) :is(td.sticky-col, td.sticky-checkbox-col, td.sticky-actions-col, td.col-checkbox, td.col-actions) {
+  background: color-mix(in srgb, var(--platform-accent) 12%, var(--platform-surface-solid));
+}
+
+/* --------------------------------------------------------------------------
+   6. Codex Compact View Overrides (complements CompactView.module.css)
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace="codex"].codex-accounts-page--compact .codex-group-folder-card {
+  background: var(--platform-surface);
+  border-color: var(--platform-rule);
+}
+
+.platform-workspace-page[data-workspace="codex"].codex-accounts-page--compact .codex-compact-email,
+.platform-workspace-page[data-workspace="codex"].codex-accounts-page--compact .email-text {
+  color: var(--text-primary);
+}
+
+/* --------------------------------------------------------------------------
+   7. Antigravity Sub-Tabs: Token Usage, Instances, Wakeup & Verification
+   -------------------------------------------------------------------------- */
+/* Token Usage Summary & Studio Page (fix double-spacing + double-nested panel) */
+.platform-workspace-page[data-workspace="antigravity"] .ag-token-summary {
+  margin-bottom: 0;
+  border-color: var(--platform-border-accent);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 64%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .ag-token-usage__hero {
+  border-color: var(--platform-border-accent);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 64%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] :is(
+  .ag-token-summary__range-btn.is-active,
+  .ag-token-usage__tab.is-active,
+  .ag-token-usage__pill
+) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* Flatten outer container padding when inner cards already carry borders */
+.platform-workspace-page[data-workspace="antigravity"] .ag-token-usage__panel {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .ag-token-usage__panel :is(.ag-token-usage__card, .ag-token-usage__stat-card) {
+  border: 1px solid var(--platform-rule-subtle);
+  border-radius: 11px;
+  background: var(--platform-inset);
+  box-shadow: none;
+}
+
+/* Instances (both Antigravity and Codex share .instances-list; keep Codex column 6 non-sticky!) */
+.platform-workspace-page[data-workspace] :is(.instance-card, .instances-list) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] .instance-item {
+  border-bottom: 1px solid var(--platform-rule-subtle);
+}
+
+.platform-workspace-page[data-workspace] .instance-item:hover {
+  background: var(--platform-tint-soft);
+}
+
+.platform-workspace-page[data-workspace] .instances-list:not(.instances-list-codex) .instance-item > div:nth-child(6) {
+  background: var(--platform-surface-solid);
+}
+
+.platform-workspace-page[data-workspace] .instances-list:not(.instances-list-codex) .instance-item:hover > div:nth-child(6) {
+  background: color-mix(in srgb, var(--platform-accent) 7%, var(--platform-surface-solid));
+}
+
+.platform-workspace-page[data-workspace="codex"] .instances-list.instances-list-codex .instance-item > div:nth-child(6) {
+  position: static;
+  background: transparent;
+}
+
+/* Antigravity Wakeup Task Cards (remove rainbow / royal-blue bleed) */
+.platform-workspace-page[data-workspace="antigravity"] :is(.wakeup-task-card, .wakeup-stat-card) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .wakeup-task-card::before,
+.platform-workspace-page[data-workspace="antigravity"] .wakeup-task-card::after {
+  background: var(--platform-accent);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .wakeup-task-card:hover {
+  border-color: var(--platform-border-accent);
+  box-shadow: var(--platform-card-shadow-hover);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .wakeup-task-card:is(.enabled, .is-enabled, .running) {
+  border-color: var(--platform-border-accent);
+  background:
+    linear-gradient(155deg, var(--platform-tint-soft), transparent 48%),
+    var(--platform-surface-elevated);
+}
+
+/* Antigravity Wakeup Verification */
+.platform-workspace-page[data-workspace="antigravity"] :is(
+  .verification-results-panel,
+  .verification-stat-card
+) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="antigravity"] .verification-filter-btn.active {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* --------------------------------------------------------------------------
+   8. Codex Sub-Tabs: Local Access, Providers, Wakeup, Session Manager,
+      Proxy / Top Layout Tool Pages & Quota History
+   -------------------------------------------------------------------------- */
+/* Codex API Service / Local Access Hero & Summary Cards */
+.platform-workspace-page[data-workspace="codex"] .codex-api-service-hero {
+  border-color: var(--platform-border-accent);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 64%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] :is(
+  .codex-api-service-summary-card,
+  .codex-api-service-panel
+) {
+  border-color: var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+/* Codex Model Providers & Broken Dark-Mode Action Buttons Fix */
+.platform-workspace-page[data-workspace="codex"] .codex-provider-card {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-provider-card:hover {
+  border-color: var(--platform-border-accent);
+  box-shadow: var(--platform-card-shadow-hover);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-provider-card:is(.active, .is-active) {
+  border-color: var(--platform-accent);
+  background:
+    linear-gradient(155deg, var(--platform-tint-soft), transparent 48%),
+    var(--platform-surface-elevated);
+  box-shadow: inset 3px 0 0 var(--platform-accent), var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] :is(.codex-provider-card, .codex-provider-card-actions) .card-action-btn,
+[data-theme="dark"] .platform-workspace-page[data-workspace="codex"] :is(.codex-provider-card, .codex-provider-card-actions) .card-action-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--platform-rule);
+  background: var(--platform-inset);
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace="codex"] :is(.codex-provider-card, .codex-provider-card-actions) .card-action-btn:hover:not(:disabled),
+[data-theme="dark"] .platform-workspace-page[data-workspace="codex"] :is(.codex-provider-card, .codex-provider-card-actions) .card-action-btn:hover:not(:disabled) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-provider-tab.active {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* Codex Wakeup Hero & Stats (fix broken rgba(255,255,255,0.7) in dark mode) */
+.platform-workspace-page[data-workspace="codex"] .codex-wakeup-hero {
+  border: 1px solid var(--platform-border-accent);
+  border-radius: 14px;
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 64%),
+    var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-wakeup-stat,
+[data-theme="dark"] .platform-workspace-page[data-workspace="codex"] .codex-wakeup-stat {
+  border: 1px solid var(--platform-rule-subtle);
+  border-radius: 11px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace="codex"] :is(.codex-wakeup-card, .codex-wakeup-task-card) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+/* Codex Session Manager (clean 2-level surface hierarchy, kill nested bloat) */
+.platform-workspace-page[data-workspace="codex"] :is(
+  .codex-session-manager__list,
+  .codex-session-manager__detail,
+  .codex-session-manager__sidebar
+) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] :is(
+  .codex-session-manager__card,
+  .codex-session-manager__message
+) {
+  border: 1px solid var(--platform-rule-subtle);
+  border-radius: 10px;
+  background: var(--platform-inset);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-session-manager__item:is(.is-active, .active) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* Codex Proxy / Top Layout / More Layout & Quota History */
+.platform-workspace-page[data-workspace="codex"] :is(
+  .codex-proxy-hero,
+  .codex-proxy-card,
+  .codex-proxy-panel,
+  .codex-more-layout-card,
+  .codex-device-restrictions-card,
+  .codex-quota-history-card,
+  .codex-quota-history-chart-card,
+  .platform-quota-history-card
+) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-proxy-hero {
+  border-color: var(--platform-border-accent);
+  background:
+    radial-gradient(ellipse at 2% 0%, var(--platform-tint), transparent 64%),
+    var(--platform-surface);
+}
+
+.platform-workspace-page[data-workspace="codex"] .codex-quota-history-range-btn:is(.active, .is-active) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* --------------------------------------------------------------------------
+   9. Empty States & Pagination Bar (Beat (0,5,0) Legacy Pagination Selectors)
+   -------------------------------------------------------------------------- */
+.platform-workspace-page[data-workspace] > .empty-state,
+.platform-workspace-page[data-workspace] .empty-state-card,
+.platform-workspace-page[data-workspace] .codex-session-manager__empty,
+.platform-workspace-page[data-workspace] .instances-empty,
+.platform-workspace-page[data-workspace] .wakeup-empty,
+.platform-workspace-page[data-workspace] .ag-token-usage__empty {
+  min-height: 120px;
+  padding: 24px 16px;
+  border: 1px solid var(--platform-rule);
+  border-radius: 14px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] .pagination-container,
+[data-theme="dark"] .platform-workspace-page[data-workspace] .pagination-container {
+  border: 1px solid var(--platform-rule);
+  border-radius: 12px;
+  background: var(--platform-surface);
+  box-shadow: var(--platform-card-shadow);
+}
+
+.platform-workspace-page[data-workspace] .pagination-container :is(.pagination-btn, .pagination-page-btn, .pagination-size-select, .page-size-select),
+[data-theme="dark"] .platform-workspace-page[data-workspace] .pagination-container :is(.pagination-btn, .pagination-page-btn, .pagination-size-select, .page-size-select) {
+  border: 1px solid var(--platform-rule);
+  border-radius: 8px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] .pagination-container :is(.pagination-btn.active, .pagination-page-btn.active),
+[data-theme="dark"] .platform-workspace-page[data-workspace] .pagination-container :is(.pagination-btn.active, .pagination-page-btn.active) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+  font-weight: 650;
+}
+
+.platform-workspace-page[data-workspace] .pagination-container .tag-filter-btn.single-filter-btn,
+[data-theme="dark"] .platform-workspace-page[data-workspace] .pagination-container .tag-filter-btn.single-filter-btn,
+[data-theme="dark"] .platform-workspace-page[data-workspace].accounts-page .pagination-container .tag-filter-btn.single-filter-btn,
+[data-theme="dark"] .platform-workspace-page[data-workspace].codex-accounts-page .pagination-container .tag-filter-btn.single-filter-btn {
+  border: 1px solid var(--platform-rule);
+  border-radius: 8px;
+  background: var(--platform-inset);
+  color: var(--text-primary);
+  box-shadow: none;
+}
+
+.platform-workspace-page[data-workspace] .pagination-container .tag-filter-btn.single-filter-btn:is(.active, :hover),
+[data-theme="dark"] .platform-workspace-page[data-workspace] .pagination-container .tag-filter-btn.single-filter-btn:is(.active, :hover),
+[data-theme="dark"] .platform-workspace-page[data-workspace].accounts-page .pagination-container .tag-filter-btn.single-filter-btn:is(.active, :hover),
+[data-theme="dark"] .platform-workspace-page[data-workspace].codex-accounts-page .pagination-container .tag-filter-btn.single-filter-btn:is(.active, :hover) {
+  background: var(--platform-tint);
+  border-color: var(--platform-border-accent);
+  color: var(--platform-accent);
+}
+
+/* --------------------------------------------------------------------------
+   10. Responsive Breakpoints & Reduced-Motion Safety
+   -------------------------------------------------------------------------- */
+@media (max-width: 780px) {
+  .platform-workspace-page[data-workspace] .platform-workspace-account-toolbar .toolbar-right {
+    margin-inline-start: 0;
+    justify-content: flex-start;
+  }
+
+  .platform-workspace-page[data-workspace] :is(
+    .toolbar,
+    .wakeup-toolbar,
+    .instances-toolbar,
+    .verification-page-toolbar,
+    .ag-token-usage__toolbar,
+    .codex-api-service-usage-toolbar
+  ) .search-box {
+    flex: 1 1 180px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .platform-workspace-page[data-workspace] :is(
+    .filter-tab,
+    .view-btn,
+    .account-card,
+    .codex-account-card,
+    .codex-provider-card,
+    .wakeup-task-card
+  ) {
+    transition: none;
+  }
+}
