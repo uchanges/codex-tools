@@ -12,7 +12,7 @@ import { CodexApiServiceAccountLabel, CodexApiServiceKey } from "../components/c
 import { codexServiceDisplayRows } from "../utils/chatgptPlanOverview";
 import { countCodexServiceSourceAccounts } from "../utils/codexServiceMemberView";
 import { aggregateCodexServiceAccountStats, codexServiceAccountSources } from "../utils/codexServiceAccountStats";
-import { summarizeAccountPoolHealth } from "../components/codex/codexLocalAccessModalModel";
+import { formatAccountPoolHealthDetail, summarizeAccountPoolHealth } from "../components/codex/codexLocalAccessModalModel";
 import { CodexPoolAccountConcurrency } from "../components/codex/CodexPoolAccountConcurrency";
 import { CodexLargeUploadQueue } from "../components/codex/CodexLargeUploadQueue";
 import { CodexPoolQuotaFloor } from "../components/codex/CodexPoolQuotaFloor";
@@ -31,6 +31,7 @@ import { CodexOverloadHistory, useCodexOverloadCounts } from "./CodexOverloadHis
 import { isCodexAgentIdentityAccount, isCodexApiKeyAccount, isCodexChatgptPlanAccount, isCodexWebSessionAccount } from "../types/codex";
 import { formatCodexGatewayModeError } from "../utils/codexGatewayError";
 import { CodexSessionIdentityMappingControl } from "../components/codex/CodexSessionIdentityMappingControl";
+import { CodexChatToolSearchControl } from "../components/codex/CodexChatToolSearchControl";
 import { CodexSpeedControl } from "../components/codex/CodexSpeedControl";
 import { Activity, BadgeDollarSign, ChevronDown, Check, CircleAlert, Copy, FolderPlus, Gauge, Image, Pin, PinOff, Play, Plus, Power, RefreshCw, Route, ShieldCheck, SlidersHorizontal, Trash2, Undo2, Wrench, X } from "lucide-react";
 import { CodexIcon } from "../components/icons/CodexIcon";
@@ -219,6 +220,7 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
     statsDetailsRefreshing,
     resetPricingDraft,
     responsesWebsocketsEnabledDraft,
+    chatClientToolSearchDraft, setChatClientToolSearchDraft,
     routingOptions,
     routingSaving,
     routingStrategy,
@@ -823,6 +825,7 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
                 <button
                   type="button"
                   className="codex-api-service-health-action"
+                  title={formatAccountPoolHealthDetail(t, displayPoolHealth)}
                   onClick={() => setHealthModalOpen(true)}
                   aria-label={t(
                     "codex.localAccess.accountPoolHealth.openDetails",
@@ -831,6 +834,11 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
                 >
                   <span>
                     {t("codex.apiService.health.availableAccounts", "可用账号")}
+                    {displayPoolHealth.unconfirmed > 0 && (
+                      <> · {t("codex.localAccess.accountPoolHealth.unconfirmed", {
+                        count: displayPoolHealth.unconfirmed,
+                      })}</>
+                    )}
                   </span>
                   <strong>
                     {displayPoolHealth.available}/{displayPoolHealth.total}
@@ -1933,6 +1941,13 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
                     disabled={busy || !collection}
                   />
                 </label>
+                {collection?.gatewayMode === "native" && (
+                  <CodexChatToolSearchControl
+                    checked={chatClientToolSearchDraft}
+                    onChange={setChatClientToolSearchDraft}
+                    disabled={busy || routingSaving}
+                  />
+                )}
                 <label>
                   <span>
                     {t(
@@ -3712,6 +3727,7 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
       />
 
       <CodexAccountPoolHealthModal
+        unconfirmedCount={displayPoolHealth.unconfirmed}
         isOpen={healthModalOpen}
         accountIds={memberIds}
         pausedAccountIds={collection?.pausedAccountIds}
@@ -3772,12 +3788,12 @@ export function CodexApiServiceView(props: CodexApiServiceViewProps) {
         onSaveAccounts={async ({
           accountIds, backupAccountIds, preferredAccountIds,
           sessionAffinity, sessionAffinityTtlMs, imageGenerationAccountPolicies,
-          officialAccountBindings, sessionIdentityMappingEnabled, switchNoticeMode,
+          officialAccountBindings, sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
         }) => {
           return handleSaveMembersFromModal(
             accountIds, backupAccountIds, preferredAccountIds,
             imageGenerationAccountPolicies, officialAccountBindings,
-            sessionAffinity, sessionAffinityTtlMs, sessionIdentityMappingEnabled, switchNoticeMode,
+            sessionAffinity, sessionAffinityTtlMs, sessionIdentityMappingEnabled, switchNoticeMode, chatClientToolSearch,
           );
         }}
         onClearStats={() =>

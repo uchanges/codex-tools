@@ -11,8 +11,12 @@ pub(crate) mod legacy_json_input;
 pub(crate) mod antigravity_account_index_store;
 #[path = "../../../crates/cockpit-core/src/modules/codex_account_index_store.rs"]
 pub(crate) mod codex_account_index_store;
+#[path = "../../../crates/cockpit-core/src/modules/codex_client_policy.rs"]
+pub(crate) mod codex_client_policy;
 #[path = "../../../crates/cockpit-core/src/modules/provider_account_index.rs"]
 pub(crate) mod provider_account_index;
+pub(crate) mod provider_account_deletion;
+pub(crate) mod account_export;
 #[path = "../../../crates/cockpit-core/src/modules/provider_identity.rs"]
 pub(crate) mod provider_identity;
 pub(crate) mod provider_identity_maintenance;
@@ -39,6 +43,7 @@ mod antigravity_tier;
 pub(crate) mod antigravity_unified_oauth;
 mod antigravity_login_files;
 pub mod antigravity_credential;
+pub mod agy_powertools_sync;
 pub mod antigravity_ssh;
 pub(crate) mod antigravity_standalone_acp;
 pub mod antigravity_legacy_instance;
@@ -70,6 +75,7 @@ pub(crate) mod claude_desktop_gateway_config;
 pub mod claude_instance;
 pub mod client_version;
 pub(crate) mod client_initialization;
+mod buddy_desktop_session;
 pub mod codebuddy_account;
 mod codebuddy_plan;
 pub(crate) mod codebuddy_cli;
@@ -128,6 +134,7 @@ pub mod authorization_browser;
 pub(crate) mod codex_provider_protocol;
 pub(crate) mod codex_provider_discovered_models;
 pub(crate) mod codex_provider_tool_search;
+pub mod dubias_core;
 pub mod codex_pelican;
 pub mod codex_pelican_preview;
 pub mod codex_official_app_server;
@@ -355,3 +362,7 @@ pub mod buddy_resource_api;
 pub mod qoder_usage;
 
 pub mod client_extensions;
+pub(crate) mod main_window_theme;
+pub mod remote_environment;
+#[cfg(test)]
+pub(crate) mod account_storage_tests;

@@ -1,3 +1,4 @@
+import { defaultOrder, type CodexSwitchOrder } from '../components/codex/CodexSwitchRules';
 import { normalizeAntigravityRefreshMinutes } from '../utils/antigravityRefreshInterval';
 import type { AntigravityAutoSwitchFamilyConfig } from '../components/AntigravityAutoSwitchFamilySettings';
 import { readAntigravityDesktopSettings, type AntigravityDesktopSettings } from '../components/antigravity/AntigravityDesktopSettings';
@@ -8,7 +9,7 @@ import {
 } from '../services/antigravityWakeupStateService';
 import { resolveCodexAccountDisplayName } from "../utils/codexAccountDisplayName";
 import { ALL_CODEX_AUTO_REFRESH_PLAN_KEYS, sanitizeCodexAutoRefreshPlanKeys } from '../utils/codexAutoRefreshPlanScope';
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { startTransition, useState, useEffect, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -26,7 +27,8 @@ import {
 import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
 import { useAntigravityQuotaCapsuleSyncStatus } from '../hooks/useAntigravityQuotaCapsuleSyncStatus';
 import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
-import { usePlatformLayoutStore } from '../stores/usePlatformLayoutStore';
+import { useSideNavEntries } from '../components/layout/useSideNavEntries';
+import { platformSettingsOrderForMenu } from '../utils/platformSettingsOrder';
 import { useSideNavLayoutStore } from '../stores/useSideNavLayoutStore';
 import {
   type AutoSwitchAccountScopeMode,
@@ -43,7 +45,7 @@ import {
   buildAccountTierFilterOptions,
 } from '../utils/accountFilters';
 import {
-  getUpdaterReleaseHighlightLines,
+  prependUpdaterReleaseHighlights,
   resolveUpdaterDownloadUrl,
 } from '../utils/updaterReleaseNotes';
 import { applyReducedMotion } from '../utils/reducedMotion';
@@ -107,12 +109,13 @@ import {
   getTraeAccountPlatformId,
 } from '../types/trae';
 import { getZedAccountDisplayEmail } from '../types/zed';
-import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { PlatformId } from '../types/platform';
 import { useEscClose } from '../hooks/useEscClose';
 import './settings/Settings.css';
 import { RefreshCw } from 'lucide-react';
 import { SettingsPageView } from "./SettingsPageView";
 import { PlatformSettingsSection } from "./settings/PlatformSettingsSection";
+import { Switch } from '../components/ui/Switch';
 
 
 
@@ -277,6 +280,7 @@ interface GeneralConfig extends AntigravityDesktopSettings {
   codex_local_access_entry_visible: boolean;
   codex_hide_relay_quota?: boolean;
   antigravity_dual_switch_no_restart_enabled: boolean;
+  antigravity_powertools_auto_sync?: boolean;
   auto_switch_claude_enabled?: boolean;
   auto_switch_claude_threshold?: number | null;
   auto_switch_antigravity_enabled?: boolean;
@@ -293,6 +297,7 @@ interface GeneralConfig extends AntigravityDesktopSettings {
   auto_switch_selected_account_ids?: string[];
   codex_auto_switch_enabled?: boolean;
   codex_auto_switch_while_running?: boolean;
+  codex_auto_switch_order?: CodexSwitchOrder;
   codex_auto_switch_primary_threshold?: number;
   codex_auto_switch_secondary_threshold?: number;
   codex_auto_switch_account_scope_mode?: string;
@@ -364,35 +369,6 @@ const AUTO_SWITCH_SCOPE_SELECTED_ACCOUNTS: AutoSwitchAccountScopeMode = 'selecte
 const SETTINGS_PAGE_CONFIG_UPDATE_SOURCE_PREFIX = 'settings-page';
 export type MenuBarQuotaPlatform = PlatformId | "claude_cli";
 
-const FALLBACK_PLATFORM_SETTINGS_ORDER: Record<PlatformId, number> = {
-  antigravity: 0,
-  antigravity_ide: 1,
-  gemini_desktop: 24,
-  codex: 2,
-  codex_api_service: 3,
-  claude_manager: 4,
-  'github-copilot': 5,
-  windsurf: 6,
-  kiro: 7,
-  cursor: 8,
-  grok: 9,
-  codebuddy: 10,
-  codebuddy_cn: 11,
-  qoder: 12,
-  // Fractional so the CN section sits right after Qoder without renumbering.
-  qoder_cn: 12.5,
-  zcode: 13,
-  t3code: 23,
-  orca: 23.5,
-  trae: 14,
-  trae_solo: 15,
-  trae_cn: 16,
-  trae_solo_cn: 17,
-  workbuddy: 18,
-  workbuddy_ai: 22,
-  zed: 19,
-  minimaxcode: 20,
-};
 type ConfigUpdatedEventDetail = {
   source?: string;
 };
@@ -405,16 +381,10 @@ type UpdateCheckFinishedDetail = {
   error?: string;
 };
 
-type ReleaseHistorySectionKey = 'highlights' | 'added' | 'changed' | 'fixed' | 'removed';
-
 interface ReleaseHistoryItem {
   version: string;
   date: string;
-  highlights?: string[];
-  added: string[];
-  changed: string[];
-  fixed: string[];
-  removed: string[];
+  markdown: string;
 }
 
 const generateReportToken = () => {
@@ -476,7 +446,9 @@ export function useSettingsPageController() {
   const isLinux = usePlatformRuntimeSupport('linux-only');
   const sideNavLayoutMode = useSideNavLayoutStore((state) => state.mode);
   const setSideNavLayoutMode = useSideNavLayoutStore((state) => state.setMode);
-  const [activeTab, setActiveTab] = useState<'general' | 'network' | 'data' | 'about'>('general');
+  const [activeTab, setActiveTab] = useState<
+    'general' | 'appearance' | 'platforms' | 'network' | 'data' | 'about'
+  >('general');
   const [availableTerminals, setAvailableTerminals] = useState<string[]>(['system']);
 
   useEffect(() => {
@@ -524,17 +496,11 @@ export function useSettingsPageController() {
     ];
   }, [isMacOS, isWindows, isLinux, availableTerminals, t]);
 
-  const orderedPlatformIds = usePlatformLayoutStore((state) => state.orderedPlatformIds);
-  const platformSettingsOrder = useMemo<Record<PlatformId, number>>(() => {
-    const next: Record<PlatformId, number> = { ...FALLBACK_PLATFORM_SETTINGS_ORDER };
-    let order = 0;
-    for (const id of orderedPlatformIds) {
-      if (!ALL_PLATFORM_IDS.includes(id)) continue;
-      next[id] = order;
-      order += 1;
-    }
-    return next;
-  }, [orderedPlatformIds]);
+  const { sidebarMenuEntries, moreMenuEntries } = useSideNavEntries();
+  const platformSettingsOrder = useMemo(
+    () => platformSettingsOrderForMenu(sidebarMenuEntries, moreMenuEntries),
+    [sidebarMenuEntries, moreMenuEntries],
+  );
 
   const languageOptions = [
     { value: 'zh-cn', label: '简体中文' },
@@ -771,6 +737,7 @@ export function useSettingsPageController() {
   const [codexLocalAccessEntryVisible, setCodexLocalAccessEntryVisible] = useState(true);
   const [codexHideRelayQuota, setCodexHideRelayQuota] = useState(false);
   const [antigravityDualSwitchNoRestartEnabled, setAntigravityDualSwitchNoRestartEnabled] = useState(false);
+  const [antigravityPowertoolsAutoSync, setAntigravityPowertoolsAutoSync] = useState(false);
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(false);
   const [autoSwitchWeeklyResetFirst, setAutoSwitchWeeklyResetFirst] = useState(false);
   const [autoSwitchThreshold, setAutoSwitchThreshold] = useState('20');
@@ -785,6 +752,7 @@ export function useSettingsPageController() {
   const [autoSwitchSelectedAccountIds, setAutoSwitchSelectedAccountIds] = useState<string[]>([]);
   const [codexAutoSwitchEnabled, setCodexAutoSwitchEnabled] = useState(false);
   const [codexAutoSwitchWhileRunning, setCodexAutoSwitchWhileRunning] = useState(false);
+  const [codexSwitchOrder, setCodexSwitchOrder] = useState(defaultOrder);
   const [codexAutoSwitchAccountScopeMode, setCodexAutoSwitchAccountScopeMode] =
     useState<AutoSwitchAccountScopeMode>(AUTO_SWITCH_SCOPE_ALL_ACCOUNTS);
   const [codexAutoSwitchSelectedAccountIds, setCodexAutoSwitchSelectedAccountIds] = useState<
@@ -937,7 +905,7 @@ export function useSettingsPageController() {
 
   useEffect(() => {
     let mounted = true;
-    if (activeTab === 'general') {
+    if (activeTab === 'general' || activeTab === 'platforms') {
       const load = <T,>(read: () => Promise<T>, apply: (items: T) => void) => {
         void read().then((items) => {
           if (mounted) apply(items);
@@ -1322,6 +1290,7 @@ export function useSettingsPageController() {
       codex_local_access_entry_visible: codexLocalAccessEntryVisible,
       codex_hide_relay_quota: codexHideRelayQuota,
       antigravity_dual_switch_no_restart_enabled: antigravityDualSwitchNoRestartEnabled,
+      antigravity_powertools_auto_sync: antigravityPowertoolsAutoSync,
       ...agFamilySettings,
       auto_switch_enabled: autoSwitchEnabled,
       auto_switch_weekly_reset_first: autoSwitchWeeklyResetFirst,
@@ -1339,6 +1308,7 @@ export function useSettingsPageController() {
       auto_switch_selected_account_ids: autoSwitchSelectedAccountIds,
       codex_auto_switch_account_scope_mode: codexAutoSwitchAccountScopeMode,
       codex_auto_switch_while_running: codexAutoSwitchWhileRunning,
+      codex_auto_switch_order: codexSwitchOrder,
       codex_auto_switch_selected_account_ids: codexAutoSwitchSelectedAccountIds,
       quota_alert_enabled: quotaAlertEnabled,
       quota_alert_threshold: Number.isNaN(parsedQuotaAlertThreshold)
@@ -1621,6 +1591,7 @@ export function useSettingsPageController() {
     codexLocalAccessEntryVisible,
     codexHideRelayQuota,
     antigravityDualSwitchNoRestartEnabled,
+    antigravityPowertoolsAutoSync,
     autoSwitchEnabled,
     autoSwitchWeeklyResetFirst,
     autoSwitchThreshold,
@@ -1634,6 +1605,7 @@ export function useSettingsPageController() {
     autoSwitchSelectedAccountIds,
     codexAutoSwitchAccountScopeMode,
     codexAutoSwitchWhileRunning,
+    codexSwitchOrder,
     codexAutoSwitchSelectedAccountIds,
     quotaAlertEnabled,
     quotaAlertThreshold,
@@ -1997,6 +1969,7 @@ export function useSettingsPageController() {
       setAntigravityDualSwitchNoRestartEnabled(
         config.antigravity_dual_switch_no_restart_enabled ?? false
       );
+      setAntigravityPowertoolsAutoSync(config.antigravity_powertools_auto_sync ?? false);
       setAgFamilySettings({
         auto_switch_claude_enabled: config.auto_switch_claude_enabled ?? true,
         auto_switch_claude_threshold: config.auto_switch_claude_threshold ?? null,
@@ -2017,6 +1990,7 @@ export function useSettingsPageController() {
       setAutoSwitchSelectedAccountIds(config.auto_switch_selected_account_ids ?? []);
       setCodexAutoSwitchEnabled(config.codex_auto_switch_enabled ?? false);
       setCodexAutoSwitchWhileRunning(config.codex_auto_switch_while_running ?? false);
+      setCodexSwitchOrder(config.codex_auto_switch_order ?? defaultOrder);
       setCodexAutoSwitchAccountScopeMode(
         normalizeAutoSwitchAccountScopeMode(config.codex_auto_switch_account_scope_mode),
       );
@@ -3091,18 +3065,14 @@ export function useSettingsPageController() {
           </div>
         </div>
         <div className="row-control">
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={enabled}
-              onChange={(event) => setEnabled(event.target.checked)}
-            />
-            <span className="slider"></span>
-          </label>
+          <Switch
+            checked={enabled}
+            onChange={(event) => setEnabled(event.target.checked)}
+          />
         </div>
       </div>
       {enabled && (
-        <div className="settings-row" style={{ animation: 'fadeUp 0.3s ease both' }}>
+        <div className="settings-row anim-fade-up">
           <div className="row-label">
             <div className="row-title">{t('quickSettings.quotaAlert.threshold', '预警阈值')}</div>
             <div className="row-desc">
@@ -3170,14 +3140,10 @@ export function useSettingsPageController() {
         </div>
       </div>
       <div className="row-control">
-        <label className="switch">
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(event) => setEnabled(event.target.checked)}
-          />
-          <span className="slider"></span>
-        </label>
+        <Switch
+          checked={enabled}
+          onChange={(event) => setEnabled(event.target.checked)}
+        />
       </div>
     </div>
   );
@@ -3185,6 +3151,8 @@ export function useSettingsPageController() {
   const renderTraeVariantSettingsGroup = ({
     target,
     order,
+    active = true,
+    keepMounted = false,
     titleKey,
     titleDefault,
     appPathTitleKey,
@@ -3204,6 +3172,8 @@ export function useSettingsPageController() {
   }: {
     target: TraeAppPathTarget;
     order: number;
+    active?: boolean;
+    keepMounted?: boolean;
     titleKey: string;
     titleDefault: string;
     appPathTitleKey: string;
@@ -3224,7 +3194,7 @@ export function useSettingsPageController() {
     const displayName = getTraeAppDisplayName(target);
 
     return (
-      <PlatformSettingsSection platformId={target} order={order}>
+      <PlatformSettingsSection platformId={target} order={order} active={active} keepMounted={keepMounted}>
         <div className="group-title">{t(titleKey, titleDefault)}</div>
         <div className="settings-group">
           {renderPlatformAutoRefreshRow({
@@ -3308,19 +3278,6 @@ export function useSettingsPageController() {
     );
   };
 
-  const releaseHistorySections = useMemo<
-    Array<{ key: ReleaseHistorySectionKey; label: string }>
-  >(
-    () => [
-      { key: 'highlights', label: t('settings.about.releaseHistorySectionHighlights', '重要更新') },
-      { key: 'added', label: t('settings.about.releaseHistorySectionAdded', '新增') },
-      { key: 'changed', label: t('settings.about.releaseHistorySectionChanged', '变更') },
-      { key: 'fixed', label: t('settings.about.releaseHistorySectionFixed', '修复') },
-      { key: 'removed', label: t('settings.about.releaseHistorySectionRemoved', '移除') },
-    ],
-    [t],
-  );
-
   const loadReleaseHistory = async () => {
     setReleaseHistoryLoading(true);
     setReleaseHistoryError('');
@@ -3333,7 +3290,7 @@ export function useSettingsPageController() {
         Array.isArray(items)
           ? items.map((item) => ({
               ...item,
-              highlights: getUpdaterReleaseHighlightLines(item.version, language),
+              markdown: prependUpdaterReleaseHighlights(item.version, item.markdown, language),
             }))
           : [],
       );
@@ -3344,7 +3301,8 @@ export function useSettingsPageController() {
         error instanceof Error ? error.message : String(error || ''),
       );
     } finally {
-      setReleaseHistoryLoading(false);
+      // Keep close and scroll interactions responsive while mounting the history cards.
+      startTransition(() => setReleaseHistoryLoading(false));
     }
   };
 
@@ -3397,17 +3355,6 @@ export function useSettingsPageController() {
     }
   };
 
-  const renderReleaseHistoryLine = (line: string) => {
-    const parts = line.split(/\*\*(.*?)\*\*/g);
-    return parts.map((part, index) =>
-      index % 2 === 1 ? (
-        <strong key={index}>{part}</strong>
-      ) : (
-        <span key={index}>{part}</span>
-      ),
-    );
-  };
-
   const triggerUnlockFireworks = () => {
     if (unlockFireworksTimerRef.current !== null) {
       window.clearTimeout(unlockFireworksTimerRef.current);
@@ -3441,6 +3388,7 @@ export function useSettingsPageController() {
     antigravityAppPath,
     antigravityLegacyAppPath,
     antigravityDualSwitchNoRestartEnabled,
+    antigravityPowertoolsAutoSync,
     antigravityLaunchOnSwitch,
     antigravityDesktopSettings,
     antigravityScopeAccounts,
@@ -3515,6 +3463,7 @@ export function useSettingsPageController() {
     codexAutoRefreshIsPreset,
     codexAutoSwitchAccountScopeMode,
     codexAutoSwitchWhileRunning,
+    codexSwitchOrder,
     codexAutoSwitchEnabled,
     codexAutoSwitchSelectedAccountIds,
     codexGroups,
@@ -3657,13 +3606,11 @@ export function useSettingsPageController() {
     releaseHistoryItems,
     releaseHistoryLoading,
     releaseHistoryOpen,
-    releaseHistorySections,
     rememberMainWindowState,
     renderAccountLevelRefreshConfig,
     renderCurrentAccountRefreshRow,
     renderPlatformAutoRefreshRow,
     renderPlatformQuotaAlertRows,
-    renderReleaseHistoryLine,
     renderSessionSharingRow,
     renderTraeVariantSettingsGroup,
     reportActualPort,
@@ -3679,6 +3626,7 @@ export function useSettingsPageController() {
     setAntigravityAppPath,
     setAntigravityLegacyAppPath,
     setAntigravityDualSwitchNoRestartEnabled,
+    setAntigravityPowertoolsAutoSync,
     setAntigravityLaunchOnSwitch,
     setAntigravityDesktopSettings,
     setAppAutoLaunchEnabled,
@@ -3731,6 +3679,7 @@ export function useSettingsPageController() {
     setCodexAutoRefreshCustomMode,
     setCodexAutoSwitchAccountScopeMode,
     setCodexAutoSwitchWhileRunning,
+    setCodexSwitchOrder,
     setCodexAutoSwitchSelectedAccountIds,
     setCodexHideRelayQuota,
     setCodexLaunchCandidates,

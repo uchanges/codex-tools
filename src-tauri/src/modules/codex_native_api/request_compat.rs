@@ -314,6 +314,35 @@ fn reasoning_effort_max_repair(body: &Value, error: &Value) -> Option<Repair> {
         .then_some(Repair::ReasoningEffortMax)
 }
 
+fn contains_inline_audio(parts: &Value) -> bool {
+    parts.as_array().is_some_and(|parts| parts.iter().any(|part| {
+        part["type"] == "input_audio" && part["audio_url"].as_str().is_some_and(|url| {
+            url.strip_prefix("data:audio/")
+                .and_then(|rest| rest.split_once(";base64,"))
+                .is_some_and(|(format, data)| !format.trim().is_empty() && !data.trim().is_empty())
+        })
+    }))
+}
+
+/// Media emitted by a client tool is carried by the result's output array.
+/// Never parse text, arguments, opaque references or tool schemas as media.
+/// The full identity and portability checks in mapping still run afterwards.
+fn has_replayable_audio_input(body: &Value) -> bool {
+    let Some(items) = body["input"].as_array() else { return false };
+    let mut tool_audio = false;
+    for item in items {
+        match item["type"].as_str() {
+            Some("message") | None if item["role"] == "user"
+                && contains_inline_audio(&item["content"]) => return true,
+            Some("function_call_output" | "custom_tool_call_output")
+                if item["call_id"].as_str().is_some_and(|id| !id.trim().is_empty())
+                    && contains_inline_audio(&item["output"]) => tool_audio = true,
+            _ => {}
+        }
+    }
+    tool_audio && super::identity::rebuild::paired_tools(items)
+}
+
 /// This signal is only for a checked capability replacement. It never
 /// authorizes deleting audio, retrying a transient failure, or cooling a key.
 pub(super) fn audio_rejection(
@@ -333,15 +362,7 @@ pub(super) fn audio_rejection(
         && prepared.request.target_account_id.is_none()
         && prepared.request.auxiliary.is_none()
         && prepared.request.required_capabilities.iter().any(|id| id == "audio_input")
-        && prepared.body["input"].as_array().is_some_and(|items| items.iter().any(|item| {
-            item["role"] == "user" && item["content"].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["type"] == "input_audio" && part["audio_url"].as_str()
-                        .is_some_and(|url| url.starts_with("data:audio/")
-                            && url.split_once(";base64,").is_some_and(|(_, data)| !data.is_empty()))
-                })
-            })
-        }))
+        && has_replayable_audio_input(&prepared.body)
 }
 
 fn repair(body: &Value, error: &Value) -> Option<Repair> {
@@ -379,6 +400,26 @@ fn repair(body: &Value, error: &Value) -> Option<Repair> {
         && (code == "invalid_parameter" || message.contains("not supported on this model"))
     {
         return Some(Repair::Remove(pointer));
+    }
+    // Some upstream nodes intermittently reject the hosted web-search
+    // `indexed_web_access` declaration that other nodes accept. Only drop
+    // it after the upstream names it explicitly; pre-stripping would
+    // silently downgrade indexed search on every request.
+    if explicit {
+        if let Some(rest) = param.strip_prefix("tools[") {
+            if let Some((index, "indexed_web_access")) = rest.split_once("].") {
+                if let Ok(index) = index.parse::<usize>() {
+                    let tool = body["tools"].as_array().and_then(|tools| tools.get(index));
+                    if matches!(
+                        tool.and_then(|tool| tool["type"].as_str()),
+                        Some("web_search" | "web_search_preview" | "web_search_preview_2025_03_11")
+                    ) && tool.is_some_and(|tool| tool.get("indexed_web_access").is_some())
+                    {
+                        return Some(Repair::Remove(pointer));
+                    }
+                }
+            }
+        }
     }
     let rest = param.strip_prefix("input[")?;
     let (index, field) = rest.split_once("].")?;
@@ -550,6 +591,61 @@ mod tests {
             }
         });
         assert!(reasoning_effort_max_repair(&body, &error).is_none());
+    }
+
+    #[test]
+    fn removes_indexed_web_access_only_after_explicit_rejection() {
+        let body = json!({"tools":[
+            {"type":"function","name":"shell"},
+            {"type":"web_search","external_web_access":true,"indexed_web_access":true}
+        ]});
+        let error = json!({"error":{
+            "code":"unknown_parameter",
+            "param":"tools[1].indexed_web_access",
+            "message":"Unknown parameter: 'tools[1].indexed_web_access'."
+        }});
+        let repair = repair(&body, &error).expect("explicit rejection should be repairable");
+        let mut retry = body.clone();
+        assert!(repair.apply(&mut retry));
+        assert!(retry["tools"][1].get("indexed_web_access").is_none());
+        assert_eq!(retry["tools"][1]["external_web_access"], json!(true));
+        assert!(!repair.apply(&mut retry));
+    }
+
+    #[test]
+    fn grok_keeps_indexed_web_access_until_the_upstream_rejects_it() {
+        let (mut body, _) = super::super::grok_wire::prepare(json!({"tools":[{
+            "type":"web_search_preview","external_web_access":true,
+            "indexed_web_access":true,"search_context_size":"low"
+        }]})).unwrap();
+        assert_eq!(body["tools"][0], json!({"type":"web_search","indexed_web_access":true}));
+        let error = json!({"error":{"code":"unsupported_parameter","param":"tools[0].indexed_web_access"}});
+        assert!(repair(&body, &error).unwrap().apply(&mut body));
+        assert_eq!(body["tools"][0], json!({"type":"web_search"}));
+    }
+
+    #[test]
+    fn keeps_indexed_web_access_without_explicit_rejection() {
+        let body = json!({"tools":[
+            {"type":"web_search","external_web_access":true,"indexed_web_access":true}
+        ]});
+        for error in [
+            json!({"error":{"code":"rate_limit_exceeded","param":"tools[0].indexed_web_access","message":"slow down"}}),
+            json!({"error":{"code":"unknown_parameter","param":"tools[0].external_web_access","message":"Unknown parameter"}}),
+        ] {
+            assert!(repair(&body, &error).is_none());
+        }
+        // Same field name on a function tool is not the hosted declaration.
+        let function_body = json!({"tools":[{"type":"function","indexed_web_access":true}]});
+        let error = json!({"error":{
+            "code":"unknown_parameter",
+            "param":"tools[0].indexed_web_access",
+            "message":"Unknown parameter: 'tools[0].indexed_web_access'."
+        }});
+        assert!(repair(&function_body, &error).is_none());
+        // Field absent: nothing to repair.
+        let absent = json!({"tools":[{"type":"web_search"}]});
+        assert!(repair(&absent, &error).is_none());
     }
 
     #[test]

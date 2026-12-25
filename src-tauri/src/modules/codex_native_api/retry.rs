@@ -1,6 +1,9 @@
 //! Bounded retries before response bytes are exposed to a caller.
 use super::{
-    contract::{ExecutionPolicy, OfficialFallbackFailure, Route, ServiceError, WireApi},
+    contract::{
+        recoverable_cooldown_wait_limit, ExecutionPolicy, OfficialFallbackFailure, Route,
+        ServiceError, WireApi,
+    },
     events::retry_after_headers,
     lifecycle::{stopping_error, RequestTracker},
     mapping::{self, Prepared},
@@ -116,6 +119,9 @@ pub(super) fn stream_bootstrap_can_retry(
 }
 
 fn responses_upstream_supports_search(route: &Route) -> bool {
+    if let Some(declared) = route.client_tool_search {
+        return declared;
+    }
     let Some(value) = route
         .headers
         .get("authorization")
@@ -330,6 +336,19 @@ async fn send_inner(
                 )?);
         } else {
             prepared.plan_tools_context = None;
+            if !compact
+                && raw.is_none()
+                && prepared.route.chatgpt
+                && prepared.route.wire_api == WireApi::Responses
+                && !super::grok_errors::applies(&prepared.route)
+                && prepared.raw_chat.is_none()
+                && prepared.image_route_request.is_none()
+                && prepared.request.auxiliary.is_none()
+                && !headers.contains_key("x-codex-turn-state")
+                && !headers.contains_key("conversation_id")
+            {
+                super::codex_wire::trim_redundant_compacted_history(&mut body);
+            }
             super::codex_wire::normalize(
                 &mut headers,
                 &mut body,
@@ -459,6 +478,11 @@ async fn send_inner(
                 parent,
             ))
             .await?;
+        if codex_backend && !prepared.route.chatgpt_plan && !compact && protocol == WireApi::Responses {
+            super::request_metrics::trace_continuation(
+                tracker.diagnostic_request_id(), &prepared.source_body, &body,
+            );
+        }
         let request = prepared.route.client.post(url).headers(headers);
         let request = match summary_body {
             Some(encoded) => request.body(encoded),
@@ -1381,8 +1405,9 @@ async fn cooldown_round_inner(
     tracker: &mut RequestTracker,
     policy: &ExecutionPolicy,
     deadline: Deadline,
-    _status: u16,
+    status: u16,
 ) -> Result<bool, ServiceError> {
+    let cooldown_wait_limit = recoverable_cooldown_wait_limit(policy.retry_max_delay, status);
     let mut request = prepared.request.clone();
     request.excluded_account_ids.retain(|id| tracker.quota_exhausted_accounts.contains(id));
     if let Some(image_request) = &prepared.image_route_request {
@@ -1408,7 +1433,7 @@ async fn cooldown_round_inner(
                 _ = stop.wait() => Err(stopping_error()),
                 result = deadline::timeout_at(
                     deadline,
-                    state.host.retry_cooldown_wait(&prepared.caller, request, policy.retry_max_delay),
+                    state.host.retry_cooldown_wait(&prepared.caller, request, cooldown_wait_limit),
                 ) => result.map_err(|_| total_timeout())?,
             }
         }))
@@ -1416,12 +1441,12 @@ async fn cooldown_round_inner(
     let Some(wait) = wait else {
         return Ok(false);
     };
-    if wait > policy.retry_max_delay || tokio::time::Instant::now() + wait >= deadline {
+    if wait > cooldown_wait_limit || tokio::time::Instant::now() + wait >= deadline {
         return Ok(false);
     }
     tracker.release_route();
     prepared.route.permit = None;
-    delay(state, wait, policy.retry_max_delay, deadline).await?;
+    delay(state, wait, cooldown_wait_limit, deadline).await?;
     let mut stop = state.stop.clone();
     tokio::select! {
         _ = stop.wait() => return Err(stopping_error()),
@@ -1451,12 +1476,16 @@ pub(super) fn can_switch_account(prepared: &Prepared) -> bool {
     if prepared.request.capability_fallback_from.is_some() {
         return false;
     }
-    if prepared.rebuild_plan.is_some()
-        && prepared.raw_chat.is_none()
-        && prepared.image_route_request.is_none()
-        && prepared.route.wire_api == WireApi::Responses
+    if let Some(plan) = prepared
+        .rebuild_plan
+        .as_ref()
+        .filter(|_| prepared.raw_chat.is_none() && prepared.image_route_request.is_none())
     {
-        return true;
+        if prepared.route.wire_api == WireApi::Responses
+            || !super::capabilities::encrypted(&plan.body)
+        {
+            return true;
+        }
     }
     prepared.request.preferred_account_id.is_none()
         && prepared

@@ -152,6 +152,146 @@ fn restores_only_shared_ssh_project_keys_in_native_section_order() {
 }
 
 #[test]
+fn local_sections_restore_without_ssh_and_pick_up_new_projects_on_switch_back() {
+    let (dir, db) = profile("a");
+    let a = identity::scoped_owner_atoms_key("a");
+    let b = identity::scoped_owner_atoms_key("b");
+    put(&db, "global", "remote-projects", json!([]));
+    put(&db, "global", identity::CONNECTIONS, json!([]));
+    let mut projects = json!({});
+    let mut keys = Vec::new();
+    for n in 0..9 {
+        let id = format!("local-{n}");
+        projects[&id] = json!({"id":id});
+        keys.push(format!("codex:project:{id}"));
+    }
+    put(&db, "global", "local-projects", projects);
+    put(&db, &a, SECTIONS, sidebar("first", "s1", json!(keys[..6])));
+    put(&db, &b, SECTIONS, sidebar("second", "s2", json!([])));
+
+    assert!(startup(dir.path(), "b").1);
+    assert_eq!(
+        get(&db, &b, SECTIONS),
+        Some(sidebar("second", "s2", json!(keys[..6])))
+    );
+    assert!(!startup(dir.path(), "b").1);
+
+    put(&db, "global", identity::RENDERER_OWNER, json!("b"));
+    let mut updated = keys.clone();
+    updated[..6].reverse();
+    updated.push(keys[8].clone());
+    let donor = sidebar("second", "s2", json!(updated));
+    put(&db, &b, SECTIONS, donor.clone());
+    assert!(startup(dir.path(), "a").1);
+    assert_eq!(
+        get(&db, &a, SECTIONS),
+        Some(sidebar("first", "s1", json!(keys)))
+    );
+    assert_eq!(get(&db, &b, SECTIONS), Some(donor));
+    assert!(!startup(dir.path(), "a").1);
+}
+
+#[test]
+fn local_sections_preserve_existing_placements_pins_and_ssh_policy() {
+    let (dir, db) = profile("old");
+    let source = identity::scoped_owner_atoms_key("old");
+    let dest = identity::scoped_owner_atoms_key("target");
+    put(
+        &db,
+        "global",
+        "local-projects",
+        json!({
+            "new": {}, "moved": {}, "pin": {}, "global-pin": {},
+            "cloud": {"chatGptBacking":{}}, "removed": {}, "mapped": {},
+            "retired": {"rootPaths":["/home/.chatgpt-projects/test"]}
+        }),
+    );
+    let host = format!("local:{}", dir.path().display());
+    put(
+        &db,
+        "global",
+        "app-server-project-id-by-legacy-project-id-by-host",
+        json!({(&host):{"mapped":"native"}}),
+    );
+    put(
+        &db,
+        "global",
+        "app-server-pending-project-deletions-by-host",
+        json!({(&host):{"removed":{}, "other":{"projectId":"native"}}}),
+    );
+    put(&db, "global", "pinned-project-ids", json!(["global-pin"]));
+    put(
+        &db,
+        &dest,
+        "unified-sidebar-pinned-order-v1",
+        json!(["codex:project:pin"]),
+    );
+    put(
+        &db,
+        &source,
+        SECTIONS,
+        sidebar(
+            "first",
+            "s1",
+            json!([
+                "codex:project:one",
+                "codex:project:moved",
+                "codex:project:new",
+                "codex:project:pin",
+                "codex:project:global-pin",
+                "codex:project:cloud",
+                "codex:project:removed",
+                "codex:project:mapped",
+                "codex:project:retired",
+                "codex:project:unknown",
+                "codex:thread:local:private"
+            ]),
+        ),
+    );
+    let mut target = sidebar("second", "s2", json!(["codex:thread:local:mine"]));
+    target["second"]["sections"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "hostSectionIds":{"local":"different"}, "itemKeys":["codex:project:moved"]
+        }));
+    put(&db, &dest, SECTIONS, target.clone());
+    startup(dir.path(), "target");
+    target["second"]["sections"][0]["itemKeys"] =
+        json!(["codex:thread:local:mine", "codex:project:new"]);
+    assert_eq!(get(&db, &dest, SECTIONS), Some(target));
+}
+
+#[test]
+fn local_sections_need_an_active_source_and_unambiguous_destination() {
+    let (dir, db) = profile(identity::SIGNED_OUT_OWNER);
+    let source = identity::scoped_owner_atoms_key("old");
+    let dest = identity::scoped_owner_atoms_key("target");
+    put(&db, "global", "local-projects", json!({"x":{}}));
+    put(
+        &db,
+        &source,
+        SECTIONS,
+        sidebar("first", "s1", json!(["codex:project:x"])),
+    );
+    let mut target = sidebar("second", "s2", json!([]));
+    put(&db, &dest, SECTIONS, target.clone());
+    startup(dir.path(), "target");
+    assert_eq!(get(&db, &dest, SECTIONS), Some(target.clone()));
+
+    put(&db, "global", identity::RENDERER_OWNER, json!("old"));
+    target["second"]["sections"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "hostSectionIds":{"local":"shared"}, "itemKeys":["codex:project:other"]
+        }));
+    put(&db, &dest, SECTIONS, target.clone());
+    startup(dir.path(), "target");
+    assert_eq!(get(&db, &dest, SECTIONS), Some(target));
+}
+
+#[test]
 fn signed_out_sidebar_preserves_target_pins_and_rejects_conflicting_sections() {
     let (dir, db) = profile(identity::SIGNED_OUT_OWNER);
     let dest = identity::scoped_owner_atoms_key("target");
@@ -400,4 +540,215 @@ fn direct_switch_uses_active_owner_and_same_account_restart_preserves_empty_grou
     put(&db, "global", identity::RENDERER_OWNER, json!("target"));
     assert!(!startup(dir.path(), "target").1);
     assert_eq!(get(&db, &dest, SECTIONS), Some(empty));
+}
+
+#[test]
+fn switching_uses_global_thread_membership_before_legacy_owner_data() {
+    let (dir, db) = profile("old");
+    let assignments = "thread-project-assignments";
+    let ungrouped = "projectless-thread-ids";
+    let hosts = "thread-project-membership-host-ids";
+    let projects = "local-projects";
+    let mapping = "app-server-project-id-by-legacy-project-id-by-host";
+    let scoped = |key| identity::scoped_owner_value_key(key, "old");
+    let a = json!({"projectKind":"local","projectId":"a","projectOrigin":"chatgpt"});
+    let b = json!({"projectKind":"local","projectId":"b"});
+    put(&db, "global", assignments, json!({"moved":b, "grouped":b}));
+    put(&db, "global", ungrouped, json!(["removed"]));
+    put(&db, "global", hosts, json!({"moved":"local"}));
+    put(&db, "global", projects, json!({"b":{"rootPaths":["/new"]}}));
+    put(&db, "global", mapping, json!({"local":{"b":"server-b"}}));
+    put(
+        &db,
+        "global",
+        &scoped(assignments),
+        json!({
+            "moved":a, "removed":a, "missing":b
+        }),
+    );
+    put(
+        &db,
+        "global",
+        &scoped(ungrouped),
+        json!(["grouped", "other"]),
+    );
+    put(
+        &db,
+        "global",
+        &scoped(hosts),
+        json!({"moved":"remote","missing":"local"}),
+    );
+    put(
+        &db,
+        "global",
+        &scoped(projects),
+        json!({"b":{"rootPaths":["/old"]}}),
+    );
+    put(
+        &db,
+        "global",
+        &scoped(mapping),
+        json!({"local":{"b":"old-b","c":"server-c"}}),
+    );
+
+    startup(dir.path(), "target");
+    let expected = json!({"moved":b, "grouped":b, "missing":b});
+    assert_eq!(get(&db, "global", assignments), Some(expected.clone()));
+    assert_eq!(
+        get(&db, "global", ungrouped),
+        Some(json!(["removed", "other"]))
+    );
+    assert_eq!(
+        get(&db, "global", hosts),
+        Some(json!({"moved":"local","missing":"local"}))
+    );
+    assert_eq!(
+        get(&db, "global", projects),
+        Some(json!({"b":{"rootPaths":["/new"]}}))
+    );
+    assert_eq!(
+        get(&db, "global", mapping),
+        Some(json!({"local":{"b":"server-b","c":"server-c"}}))
+    );
+    for owner in ["old", "target"] {
+        let key = identity::scoped_owner_value_key(assignments, owner);
+        assert_eq!(get(&db, "global", &key), Some(expected.clone()));
+    }
+    put(&db, "global", identity::RENDERER_OWNER, json!("target"));
+    assert!(!startup(dir.path(), "old").1);
+}
+
+#[test]
+fn repair_does_not_restore_stale_assignments_or_projectless_flags() {
+    let (dir, db) = profile("old");
+    let assignments = "thread-project-assignments";
+    let ungrouped = "projectless-thread-ids";
+    let a = json!({"projectKind":"local","projectId":"a"});
+    let b = json!({"projectKind":"local","projectId":"b"});
+    let before = json!({(assignments):{"t":a}, (ungrouped):[]});
+    let after = json!({(assignments):{"t":b}, (ungrouped):[]});
+    put(&db, "global", assignments, before[assignments].clone());
+    put(&db, "global", ungrouped, json!([]));
+    put(
+        &db,
+        "global",
+        &identity::scoped_owner_value_key(assignments, "old"),
+        json!({"t":a}),
+    );
+    put(
+        &db,
+        "global",
+        &identity::scoped_owner_value_key(ungrouped, "third"),
+        json!(["t"]),
+    );
+    sync_repaired_project_state_to_sqlite(dir.path(), &before, &after).unwrap();
+    assert_eq!(
+        get(&db, "global", assignments),
+        Some(after[assignments].clone())
+    );
+    assert_eq!(get(&db, "global", ungrouped), Some(json!([])));
+}
+
+#[test]
+fn switch_syncs_local_order_and_expansion_without_copying_private_projects() {
+    let (dir, db) = profile("team");
+    let team = identity::scoped_owner_atoms_key("team");
+    let pro = identity::scoped_owner_atoms_key("pro");
+    let order = "unified-sidebar-project-order-v1";
+    let list = "sidebar-project-list-expanded-v1";
+    let a = "sidebar-project-expanded-v1-codex:a";
+    let b = "sidebar-project-expanded-v1-codex:b";
+    let remote = "sidebar-project-expanded-v1-codex:two";
+    put(
+        &db,
+        "global",
+        "local-projects",
+        json!({"a":{}, "b":{}, "c":{}}),
+    );
+    put(&db, "global", "project-order", json!(["a", "b", "c"]));
+    put(
+        &db,
+        &team,
+        order,
+        json!(["codex:project:c", "codex:project:one", "codex:project:a"]),
+    );
+    put(
+        &db,
+        &pro,
+        order,
+        json!(["codex:project:a", "codex:project:two", "codex:project:b"]),
+    );
+    put(&db, &team, list, json!(true));
+    put(&db, &team, a, json!(false));
+    put(&db, &pro, a, json!(true));
+    put(&db, &pro, b, json!(false));
+    put(&db, &pro, remote, json!(false));
+    put(&db, &team, remote, json!(true));
+    assert!(startup(dir.path(), "pro").1);
+    assert_eq!(
+        get(&db, &pro, order),
+        Some(json!([
+            "codex:project:c",
+            "codex:project:two",
+            "codex:project:a",
+            "codex:project:b"
+        ]))
+    );
+    assert_eq!(get(&db, &pro, list), Some(json!(true)));
+    assert_eq!(get(&db, &pro, a), Some(json!(false)));
+    assert_eq!(get(&db, &pro, b), None);
+    assert_eq!(get(&db, &pro, remote), Some(json!(false)));
+    assert!(!startup(dir.path(), "pro").1);
+    put(&db, "global", identity::RENDERER_OWNER, json!("pro"));
+    put(&db, &pro, a, json!(true));
+    put(
+        &db,
+        &pro,
+        order,
+        json!(["codex:project:b", "codex:project:c", "codex:project:a"]),
+    );
+    assert!(startup(dir.path(), "team").1);
+    assert_eq!(get(&db, &team, a), Some(json!(true)));
+    assert_eq!(
+        get(&db, &team, order),
+        Some(json!([
+            "codex:project:b",
+            "codex:project:one",
+            "codex:project:c",
+            "codex:project:a"
+        ]))
+    );
+}
+
+#[test]
+fn project_layout_stays_put_on_restart_signout_and_unsupported_orders() {
+    let (dir, db) = profile("team");
+    let order = "unified-sidebar-project-order-v1";
+    let team = identity::scoped_owner_atoms_key("team");
+    let pro = identity::scoped_owner_atoms_key("pro");
+    put(&db, "global", "local-projects", json!({"a":{}, "b":{}}));
+    put(&db, "global", "project-order", json!(["a", "b"]));
+    put(&db, &team, order, json!(["codex:project:b"]));
+    startup(dir.path(), "team");
+    assert_eq!(get(&db, &team, order), Some(json!(["codex:project:b"])));
+    startup(dir.path(), identity::SIGNED_OUT_OWNER);
+    assert_eq!(
+        get(
+            &db,
+            &identity::scoped_owner_atoms_key(identity::SIGNED_OUT_OWNER),
+            order
+        ),
+        None
+    );
+    put(&db, &pro, order, json!({"unknown":true}));
+    startup(dir.path(), "pro");
+    assert_eq!(get(&db, &pro, order), Some(json!({"unknown":true})));
+    put(
+        &db,
+        "global",
+        identity::RENDERER_OWNER,
+        json!(identity::SIGNED_OUT_OWNER),
+    );
+    startup(dir.path(), "team");
+    assert_eq!(get(&db, &team, order), Some(json!(["codex:project:b"])));
 }

@@ -1,9 +1,13 @@
-import { AntigravityRecoveryCancelled, withAntigravityRecovery } from '../services/antigravityRecovery';
+import { resetCreditCount } from '../utils/codexResetCreditExpiry';
+import { brieflyShowQuotaMessage, classifyQuotaFailure, quotaRefreshFeedback } from '../utils/antigravityQuotaIssue';
+import { AntigravityRecoveryCancelled, withQuotaRecovery } from '../services/antigravityRecovery';
 import { refreshAccountBatch, refreshCodexCardAccounts } from '../utils/accountRefreshBatch';
 import { AntigravityLaunchDialog } from '../components/AntigravityLaunchDialog';
+import { CodexServiceStat } from '../components/codex/CodexServiceStat';
 import { AntigravityQuotaForecast } from '../components/antigravity/AntigravityQuotaForecast';
 import * as antigravityLaunchService from '../services/accountService';
 import {
+  getRecommendedClaudeAccount,
   canSwitchCodexFromCard,
   getRecommendedCodexAccount,
   getRecommendedCodebuddyAccount,
@@ -152,7 +156,7 @@ import {
 import * as traeService from '../services/traeService';
 import type { TraePlatformId } from '../services/traeService';
 import { DashboardAllAccounts, dashboardAccountCards } from './DashboardAllAccounts';
-import { prefetchDashboardAccounts } from './dashboardAccountPrefetch';
+import { prefetchDashboardAccounts, storeAccountRead, type AccountRead, type AccountReadState } from './dashboardAccountPrefetch';
 import {
   buildEmptyTraeCurrentIdsByPlatform,
   getZedRecommendationScore,
@@ -179,6 +183,16 @@ interface DashboardCardCollapseState {
 }
 
 
+const fetchAgAccounts = storeAccountRead(useAccountStore);
+const fetchCodexAccounts = storeAccountRead(useCodexAccountStore);
+const fetchCodexCurrent = () => useCodexAccountStore.getState().fetchCurrentAccount({ throwOnError: true });
+const fetchQoderCnAccounts = storeAccountRead(useQoderCnAccountStore);
+const dashboardReads: Array<[PlatformId, AccountRead]> = [
+  ['antigravity', fetchAgAccounts],
+  ['codex', fetchCodexAccounts],
+  ['codex', fetchCodexCurrent],
+];
+
 export function DashboardPage({
   onNavigate,
   onOpenPlatformLayout,
@@ -189,7 +203,24 @@ export function DashboardPage({
   const relayBalanceDisabled = useCodexRelayBalanceDisabled();
   const [showAllAccounts, setShowAllAccounts] = React.useState(false);
   const [prefetchLoading, setPrefetchLoading] = React.useState(true);
-  const [readySources, setReadySources] = React.useState<Set<() => Promise<unknown>>>(() => new Set());
+  const [readStates, setReadStates] = React.useState(() => new Map<AccountRead, AccountReadState>());
+  const readController = React.useRef<AbortController | null>(null);
+  const reportRead = React.useCallback((read: AccountRead, status: AccountReadState) => {
+    setReadStates(previous => new Map(previous).set(read, status));
+  }, []);
+  const unavailable = dashboardReads.filter(([, read]) => {
+    const state = readStates.get(read);
+    return state && state !== 'ready';
+  });
+  const retryReads = () => {
+    const retries = unavailable.filter(([, read]) => readStates.get(read) === 'failed').map(([, read]) => read);
+    setReadStates(previous => {
+      const next = new Map(previous);
+      retries.forEach(read => next.delete(read));
+      return next;
+    });
+    void prefetchDashboardAccounts(retries, reportRead, { signal: readController.current?.signal });
+  };
 
   const [tagModalState, setTagModalState] = React.useState<{ accountId: string; platform: PlatformId | 'codebuddy_cn'; tags: string[] } | null>(null);
   const [dashboardCardCollapse, setDashboardCardCollapse] = React.useState<DashboardCardCollapseState>({
@@ -344,7 +375,6 @@ export function DashboardPage({
     loading: agAccountsLoading,
     currentAccountsByTarget: agCurrentAccountsByTarget,
     switchAccount: switchAgAccount,
-    fetchAccounts: fetchAgAccounts,
     fetchCurrentAccount: fetchAgCurrent
   } = useAccountStore();
   const agCurrent = agCurrentAccountsByTarget[antigravityRuntimeTarget] ?? null;
@@ -359,8 +389,6 @@ export function DashboardPage({
     accounts: codexAccounts,
     currentAccount: codexCurrent,
     switchAccount: switchCodexAccount,
-    fetchAccounts: fetchCodexAccounts,
-    fetchCurrentAccount: fetchCodexCurrent
   } = useCodexAccountStore();
 
   // Claude Code Data
@@ -426,7 +454,6 @@ export function DashboardPage({
   const {
     accounts: qoderCnAccounts,
     currentAccountId: qoderCnCurrentId,
-    fetchAccounts: fetchQoderCnAccounts,
     switchAccount: switchQoderCnAccount,
   } = useQoderCnAccountStore();
 
@@ -524,25 +551,21 @@ export function DashboardPage({
     };
 
     loadDisplayGroups();
-    const sources: Array<[PlatformId, () => Promise<unknown>]> = [
-      ['antigravity', fetchAgAccounts],
-      ['codex', fetchCodexAccounts],
-      ['codex', fetchCodexCurrent],
-    ];
     const order = visibleEntryOrder.flatMap((entry) => resolveEntryPlatformIds(entry, platformGroups))
       .map((id) => isTraeSuitePlatform(id) ? 'trae' : normalizeDashboardCardPlatformId(id));
     const rank = (id: PlatformId) => order.includes(id) ? order.indexOf(id) : order.length;
-    const reads = sources.sort(([a], [b]) => rank(a) - rank(b)).map(([, read]) => read);
-    void prefetchDashboardAccounts(reads, (read) => {
-      if (!disposed) setReadySources((ready) => new Set(ready).add(read));
-    }).then(() => {
+    const reads = [...dashboardReads].sort(([a], [b]) => rank(a) - rank(b)).map(([, read]) => read);
+    const controller = new AbortController();
+    readController.current = controller;
+    void prefetchDashboardAccounts(reads, reportRead, { signal: controller.signal }).then(() => {
       if (!disposed) setPrefetchLoading(false);
     });
 
     return () => {
       disposed = true;
+      controller.abort();
     };
-  }, []);
+  }, [reportRead]);
 
   React.useEffect(() => {
     void fetchAgCurrent(antigravityRuntimeTarget);
@@ -634,7 +657,7 @@ export function DashboardPage({
   const [switching, setSwitching] = React.useState<Set<string>>(new Set());
   const [dashboardActionMessage, setDashboardActionMessage] = React.useState<{
     text: string;
-    tone: 'error';
+    tone?: 'error';
   } | null>(null);
   const [codexApiUsageMap, setCodexApiUsageMap] =
     React.useState<Record<string, CodexApiKeyUsageState>>(() => readCodexApiKeyUsageCache());
@@ -683,9 +706,13 @@ export function DashboardPage({
     if (refreshing.has(accountId)) return;
     setRefreshing(prev => new Set(prev).add(accountId));
     try {
-      await withAntigravityRecovery(accountId, () => useAccountStore.getState().refreshQuota(accountId, antigravityRuntimeTarget));
+      await withQuotaRecovery(accountId, () => useAccountStore.getState().refreshQuota(accountId, antigravityRuntimeTarget));
     } catch (error) {
       if (error instanceof AntigravityRecoveryCancelled) return;
+      const issue = classifyQuotaFailure(error);
+      const current = useAccountStore.getState().accounts.find(a => a.id === accountId);
+      brieflyShowQuotaMessage(setDashboardActionMessage,
+        t(issue.kind === 'temporary' ? quotaRefreshFeedback(current) : issue.key));
       console.error('Refresh failed:', error);
     } finally {
       setRefreshing(prev => {
@@ -907,7 +934,10 @@ export function DashboardPage({
     setCardRefreshing((prev) => ({ ...prev, [key]: true }));
     try {
       const result = await refresh([...new Set(targets)]);
-      if (result.failed) {
+      if (result.failed && key === 'ag') {
+        brieflyShowQuotaMessage(setDashboardActionMessage,
+          t(result.succeeded ? 'common.codexUsage.refreshPartial' : 'common.codexUsage.accountRefreshFailed'));
+      } else if (result.failed) {
         setDashboardActionMessage({
           text: result.succeeded
             ? t('common.codexUsage.refreshPartial')
@@ -925,7 +955,7 @@ export function DashboardPage({
     return refreshCardTargets('ag', idsToRefresh, (ids) =>
       refreshAccountBatch(ids, async (id) => {
         try {
-          await withAntigravityRecovery(id, () => useAccountStore.getState().refreshQuota(id, antigravityRuntimeTarget));
+          await withQuotaRecovery(id, () => useAccountStore.getState().refreshQuota(id, antigravityRuntimeTarget));
         } catch (error) {
           if (error instanceof AntigravityRecoveryCancelled) return 'skipped';
           throw error;
@@ -1465,33 +1495,10 @@ export function DashboardPage({
     });
   });
 
-  const claudeRecommended = useMemo(() => {
-    if (claudeAccounts.length <= 1) return null;
-    const currentId = claudeCurrent?.id;
-    const others = claudeAccounts.filter((account) => account.id !== currentId);
-    if (others.length === 0) return null;
-
-    const getScore = (account: ClaudeAccount) => {
-      const usedValues = [
-        account.quota?.five_hour_percentage,
-        account.quota?.seven_day_percentage,
-      ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
-      const remaining = usedValues.length > 0 ? 100 - Math.max(...usedValues) : -1;
-      return {
-        remaining,
-        freshness: account.last_used || account.created_at || 0,
-      };
-    };
-
-    return others.reduce((best, candidate) => {
-      const bestScore = getScore(best);
-      const candidateScore = getScore(candidate);
-      if (candidateScore.remaining !== bestScore.remaining) {
-        return candidateScore.remaining > bestScore.remaining ? candidate : best;
-      }
-      return candidateScore.freshness > bestScore.freshness ? candidate : best;
-    });
-  }, [claudeAccounts, claudeCurrent?.id]);
+  const claudeRecommended = useMemo(
+    () => getRecommendedClaudeAccount(claudeAccounts, claudeCurrent?.id),
+    [claudeAccounts, claudeCurrent?.id],
+  );
 
   // This card presents subscription quotas. Provider keys use a separate balance query.
   const claudeCardRefreshIds = [claudeCurrent, claudeRecommended].flatMap((account) =>
@@ -1992,11 +1999,13 @@ export function DashboardPage({
     );
   };
 
-  const emptyAccount = (...reads: Array<() => Promise<unknown>>) => (
+  const emptyAccount = (...reads: AccountRead[]) => (
     <div className="empty-slot">
-      {prefetchLoading && reads.some((read) => !readySources.has(read))
+      {reads.some(read => !readStates.has(read))
         ? t('common.loading')
-        : t('dashboard.noAccount', '无账号')}
+        : reads.some(read => readStates.get(read) !== 'ready')
+          ? t('dashboard.readUnavailable')
+          : t('dashboard.noAccount', '无账号')}
     </div>
   );
 
@@ -2207,6 +2216,7 @@ export function DashboardPage({
     }
 
     const presentation = buildCodexAccountPresentation(account, t, countdownNowMs);
+    const creditCount = resetCreditCount(account.quota);
     return renderUnifiedAccountCard({
       presentation,
       sublineText: wakeupLabel,
@@ -2219,9 +2229,11 @@ export function DashboardPage({
       maxMetrics: 4,
       extraContent: !isCodexApiKeyAccount(account) ? (
         <div className="account-mini-reset-credits">
-          {!isCodexAgentIdentityAccount(account) && <button type="button" className={`codex-reset-credit-pill ${(account.quota?.reset_credits_available ?? 0) > 0 ? 'is-available' : 'is-unavailable'}`}
+          {!isCodexAgentIdentityAccount(account) && <button type="button" className={`codex-reset-credit-pill ${(creditCount ?? 0) > 0 ? 'is-available' : 'is-unavailable'}`}
+            title={account.quota?.reset_credits_available != null && account.quota.reset_credits_available !== creditCount
+              ? t('codex.quota.resetCreditReported', { count: account.quota.reset_credits_available }) : undefined}
             onClick={() => { requestCodexResetCreditDetails(account.id); onNavigate('codex'); }}>
-            <RotateCw size={13} />{typeof account.quota?.reset_credits_available === 'number' ? t('codex.quota.resetCredits', { count: account.quota.reset_credits_available }) : t('codex.quota.resetCreditDetailsTitle')}
+            <RotateCw size={13} />{creditCount != null ? t('codex.quota.resetCredits', { count: creditCount }) : t('codex.quota.resetCreditDetailsTitle')}
           </button>}
           <CodexResetCreditExpiry key={account.id} accountId={account.id} quota={account.quota}
             disabled={refreshing.has(account.id)} onClick={() => { requestCodexResetCreditDetails(account.id); onNavigate('codex'); }} />
@@ -3446,7 +3458,7 @@ export function DashboardPage({
       </header>
 
       {dashboardActionMessage && (
-        <div className={`action-message ${dashboardActionMessage.tone}`} role="alert">
+        <div className={`action-message ${dashboardActionMessage.tone ?? ''}`} role={dashboardActionMessage.tone ? 'alert' : 'status'}>
           <span className="action-message-text">{dashboardActionMessage.text}</span>
           <button
             type="button"
@@ -3459,8 +3471,24 @@ export function DashboardPage({
         </div>
       )}
 
+      {unavailable.length > 0 && (
+        <div className="dashboard-read-status" role="status">
+          {(['failed', 'timeout', 'waiting'] as const).map(state => {
+            const platforms = new Set(unavailable.filter(([, read]) => readStates.get(read) === state)
+              .map(([id]) => getPlatformLabel(id, t)));
+            if (!platforms.size) return null;
+            const names = [...platforms].join(', ');
+            const label = state === 'failed' ? t('dashboard.readFailed', { names })
+              : state === 'timeout' ? t('dashboard.readSlow', { names }) : t('dashboard.readWaiting', { names });
+            return <span key={state} title={label}>{label}</span>;
+          })}
+          {unavailable.some(([, read]) => readStates.get(read) === 'failed') &&
+            <button type="button" className="btn btn-sm btn-secondary" onClick={retryReads}>{t('common.retry')}</button>}
+        </div>
+      )}
+
       {showAllAccounts ? (
-        <DashboardAllAccounts accounts={allAccountCards} loading={prefetchLoading || agAccountsLoading} />
+        <DashboardAllAccounts accounts={allAccountCards} unavailable={unavailable.length > 0} loading={prefetchLoading || (agAccountsLoading && readStates.get(fetchAgAccounts) === 'ready')} />
       ) : (
         <>
           <section className="workspace-summary" aria-label={t('dashboard.workspace.summary', 'Account summary')}>
@@ -3501,7 +3529,11 @@ export function DashboardPage({
                       ) : renderPlatformIcon(group?.iconPlatformId ?? platformId, 18)}
                     </span>
                     <span className="workspace-summary-item-name">{label}</span>
-                    <strong>{(entryCounts.get(entryId) ?? 0).toLocaleString()}</strong>
+                    {platformId === 'codex_api_service' && platformIds.length === 1 ? (
+                      <CodexServiceStat />
+                    ) : (
+                      <strong>{(entryCounts.get(entryId) ?? 0).toLocaleString()}</strong>
+                    )}
                     <ArrowUpRight size={14} aria-hidden="true" />
                   </button>
                 );
@@ -3591,6 +3623,9 @@ export function DashboardPage({
           void useAccountStore.getState().fetchAccounts();
         }}
         onPrepareCopy={async () => { await antigravityLaunchService.switchAntigravityCli(launchAgAccount.id, false); }}
+        onSyncT3Code={async () => {
+          await antigravityLaunchService.syncAntigravityT3CodeAccount(launchAgAccount.id);
+        }}
       />}
 
       {tagModalState && (

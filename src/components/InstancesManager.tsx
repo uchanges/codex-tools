@@ -1,3 +1,4 @@
+import { CodexConfigMaintenance } from './codex/CodexConfigMaintenance';
 import { CodexWslCommand } from "./codex/CodexWslCommand";
 import type { CodexServiceModelScope } from "../utils/codexModelRoutingValue";
 import { AccountOverviewToolbar } from './AccountOverviewToolbar';
@@ -712,6 +713,7 @@ export function InstancesManager<TAccount extends AccountLike>({
     CodexInstanceApiRoute[]
   >([]);
   const [formMixedCatalog, setFormMixedCatalog] = useState<CodexRoutingCatalog>();
+  const [maintenanceRevision, setMaintenanceRevision] = useState(0);
   const [formCodexQuickConfig, setFormCodexQuickConfig] =
     useState<CodexQuickConfig | null>(null);
   const [
@@ -2314,7 +2316,7 @@ export function InstancesManager<TAccount extends AccountLike>({
     return () => {
       active = false;
     };
-  }, [applyFormCodexQuickConfig, editing, isCodexApp, showModal, t]);
+  }, [applyFormCodexQuickConfig, editing, isCodexApp, showModal, t, maintenanceRevision]);
 
   const renderAccountMenuItems = ({
     visibleAccounts,
@@ -2716,6 +2718,7 @@ export function InstancesManager<TAccount extends AccountLike>({
             isCodexApp ? " instances-list-codex" : ""
           }`}
         >
+          {isCodexApp && <div className="codex-instances-scroll-hint">{t('common.scrollHorizontally')}</div>}
           <div className="instances-list-header">
             <div></div>
             <div>{t("instances.columns.instance", "实例")}</div>
@@ -2771,6 +2774,104 @@ export function InstancesManager<TAccount extends AccountLike>({
                     "instances.actions.showFloatingCardDisabled",
                     "请先绑定账号后再显示悬浮框",
                   );
+            const floatingAction = (
+              <button
+                className="icon-button"
+                title={floatingCardActionTitle}
+                onClick={() => void handleShowFloatingCard(instance)}
+                disabled={
+                  !canShowFloatingCard ||
+                  isInstanceBusy ||
+                  restartingAll ||
+                  bulkActionLoading
+                }
+              >
+                <Eye size={16} />
+              </button>
+            );
+            const startAction = (
+              <button
+                className="icon-button"
+                title={t("instances.actions.start", "启动")}
+                onClick={() => handleStart(instance)}
+                disabled={
+                  isInstanceBusy || restartingAll || bulkActionLoading
+                }
+              >
+                <Play size={16} />
+              </button>
+            );
+            const windowActions = (
+              <>
+                {!isTerminalLaunchInstance && (
+                  <button
+                    className="icon-button"
+                    title={t("instances.actions.openWindow", "定位窗口")}
+                    onClick={() => handleLocateInstance(instance)}
+                    disabled={
+                      !instance.running ||
+                      isInstanceBusy ||
+                      restartingAll ||
+                      bulkActionLoading
+                    }
+                  >
+                    <ExternalLink size={16} />
+                  </button>
+                )}
+                {!isTerminalLaunchInstance && (
+                  <button
+                    className="icon-button danger"
+                    title={t("instances.actions.stop", "停止")}
+                    onClick={() => handleStop(instance)}
+                    disabled={
+                      !instance.running ||
+                      isInstanceBusy ||
+                      restartingAll ||
+                      bulkActionLoading
+                    }
+                  >
+                    <Square size={16} />
+                  </button>
+                )}
+                <button
+                  className="icon-button"
+                  title={t("instances.actions.duplicate")}
+                  onClick={() => openDuplicateModal(instance)}
+                  disabled={
+                    isInstanceBusy || restartingAll || bulkActionLoading
+                  }
+                >
+                  <Copy size={16} />
+                </button>
+              </>
+            );
+            const editAction = (
+              <button
+                className="icon-button"
+                title={t("instances.actions.edit", "编辑")}
+                onClick={() => openEditModal(instance)}
+                disabled={
+                  isInstanceBusy || restartingAll || bulkActionLoading
+                }
+              >
+                <Pencil size={16} />
+              </button>
+            );
+            const deleteAction = (
+              <button
+                className="icon-button danger"
+                title={t("common.delete", "删除")}
+                onClick={() => handleDelete(instance)}
+                disabled={
+                  instance.isDefault ||
+                  isInstanceBusy ||
+                  restartingAll ||
+                  bulkActionLoading
+                }
+              >
+                <Trash2 size={16} />
+              </button>
+            );
             return (
               <div
                 className={`instance-item ${openInlineMenuId === instance.id ? "dropdown-open" : ""}`}
@@ -2900,92 +3001,25 @@ export function InstancesManager<TAccount extends AccountLike>({
                       <Link2 size={16} />
                     </button>
                   )}
-                  <button
-                    className="icon-button"
-                    title={floatingCardActionTitle}
-                    onClick={() => void handleShowFloatingCard(instance)}
-                    disabled={
-                      !canShowFloatingCard ||
-                      isInstanceBusy ||
-                      restartingAll ||
-                      bulkActionLoading
-                    }
-                  >
-                    <Eye size={16} />
-                  </button>
-                  <button
-                    className="icon-button"
-                    title={t("instances.actions.start", "启动")}
-                    onClick={() => handleStart(instance)}
-                    disabled={
-                      isInstanceBusy || restartingAll || bulkActionLoading
-                    }
-                  >
-                    <Play size={16} />
-                  </button>
-                  {!isTerminalLaunchInstance && (
-                    <button
-                      className="icon-button"
-                      title={t("instances.actions.openWindow", "定位窗口")}
-                      onClick={() => handleLocateInstance(instance)}
-                      disabled={
-                        !instance.running ||
-                        isInstanceBusy ||
-                        restartingAll ||
-                        bulkActionLoading
-                      }
-                    >
-                      <ExternalLink size={16} />
-                    </button>
+                  {isCodexApp ? (
+                    <>
+                      {startAction}
+                      {editAction}
+                      <ResponsiveDisclosure variant="row">
+                        {windowActions}
+                        {floatingAction}
+                        {deleteAction}
+                      </ResponsiveDisclosure>
+                    </>
+                  ) : (
+                    <>
+                      {floatingAction}
+                      {startAction}
+                      {windowActions}
+                      {editAction}
+                      {deleteAction}
+                    </>
                   )}
-                  {!isTerminalLaunchInstance && (
-                    <button
-                      className="icon-button danger"
-                      title={t("instances.actions.stop", "停止")}
-                      onClick={() => handleStop(instance)}
-                      disabled={
-                        !instance.running ||
-                        isInstanceBusy ||
-                        restartingAll ||
-                        bulkActionLoading
-                      }
-                    >
-                      <Square size={16} />
-                    </button>
-                  )}
-                  <button
-                    className="icon-button"
-                    title={t("instances.actions.duplicate")}
-                    onClick={() => openDuplicateModal(instance)}
-                    disabled={
-                      isInstanceBusy || restartingAll || bulkActionLoading
-                    }
-                  >
-                    <Copy size={16} />
-                  </button>
-                  <button
-                    className="icon-button"
-                    title={t("instances.actions.edit", "编辑")}
-                    onClick={() => openEditModal(instance)}
-                    disabled={
-                      isInstanceBusy || restartingAll || bulkActionLoading
-                    }
-                  >
-                    <Pencil size={16} />
-                  </button>
-                  <button
-                    className="icon-button danger"
-                    title={t("common.delete", "删除")}
-                    onClick={() => handleDelete(instance)}
-                    disabled={
-                      instance.isDefault ||
-                      isInstanceBusy ||
-                      restartingAll ||
-                      bulkActionLoading
-                    }
-                  >
-                    <Trash2 size={16} />
-                  </button>
                 </div>
               </div>
             );
@@ -3480,6 +3514,8 @@ export function InstancesManager<TAccount extends AccountLike>({
                           )}
                     </button>
                   </div>
+                  <CodexConfigMaintenance instanceId={editing.id} disabled={Boolean(actionLoading)}
+                    onChanged={() => setMaintenanceRevision(value => value + 1)} />
                   {formCodexQuickConfigLoading ? (
                     <p className="form-hint">
                       {t("common.loading", "加载中...")}

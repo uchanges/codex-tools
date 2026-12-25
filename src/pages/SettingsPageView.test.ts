@@ -15,7 +15,10 @@ test('the network page opens report links only when a listener address is availa
     '../components/UnlockFireworksOverlay': { UnlockFireworksOverlay: Section },
     '../components/SettingsAccountTransferSection': { SettingsAccountTransferSection: Section },
     '../components/SettingsWebdavSyncSection': { SettingsWebdavSyncSection: Section },
-    '../components/SettingsInstanceCleanupSection': { SettingsInstanceCleanupSection: Section },
+    '../components/SettingsStorageOverviewSection': { SettingsStorageOverviewSection: Section },
+    './settings/SettingsAppearancePanel': { SettingsAppearancePanel: Section },
+    './settings/SettingsPlatformsPanel': { SettingsPlatformsPanel: Section },
+    './settings/DataDirectorySetting': { DataDirectorySetting: Section },
     './SettingsGeneralPanel': { SettingsGeneralPanel: Section },
   });
   const opened: string[] = [];
@@ -81,7 +84,10 @@ test('data settings mount only on first visit and retain their component tree ac
     '../components/UnlockFireworksOverlay': { UnlockFireworksOverlay: Section },
     '../components/SettingsAccountTransferSection': { SettingsAccountTransferSection: Section },
     '../components/SettingsWebdavSyncSection': { SettingsWebdavSyncSection: Section },
-    '../components/SettingsInstanceCleanupSection': { SettingsInstanceCleanupSection: Section },
+    '../components/SettingsStorageOverviewSection': { SettingsStorageOverviewSection: Section },
+    './settings/SettingsAppearancePanel': { SettingsAppearancePanel: Section },
+    './settings/SettingsPlatformsPanel': { SettingsPlatformsPanel: Section },
+    './settings/DataDirectorySetting': { DataDirectorySetting: Section },
     './SettingsGeneralPanel': { SettingsGeneralPanel: Section },
   });
   let activeTab = 'general';
@@ -94,11 +100,11 @@ test('data settings mount only on first visit and retain their component tree ac
   activeTab = 'data';
   let group = sections(h.render(render))[0];
   assert.equal(group.props.hidden, false);
-  assert.equal(group.props.children.length, 3);
+  assert.equal(group.props.children.length, 4);
   activeTab = 'general';
   group = sections(h.render(render))[0];
   assert.equal(group.props.hidden, true);
-  assert.equal(group.props.children.length, 3);
+  assert.equal(group.props.children.length, 4);
   activeTab = 'data';
   assert.equal(sections(h.render(render))[0].props.hidden, false);
   h.unmount();

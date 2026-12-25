@@ -76,7 +76,7 @@ A brand new visual dashboard providing a one-stop status overview:
 - **One account list**: Open the launch dialog from an account and choose Antigravity, Antigravity IDE, or the official CLI (`agy`). Switch accounts on its own or launch after switching. The CLI supports a working directory.
 - **Shared sign-in**: Starting with IDE 2.6, the default IDE, the App in system credential mode, and `agy` using Google sign-in can share credentials. Older IDE versions use a separate local sign-in.
 - **Separate CLI sign-in** — Choose an account → Antigravity CLI → **Use a separate CLI sign-in** → **Launch separately**. Keep account A on desktop while running B and C in separate official `agy` sessions (1.5.22 or newer). Each account has its own home folder, settings, history and local sign-in file. You can still choose the working directory. Moving an account to the recycle bin attempts to remove its sign-in file, leaving history and running processes alone. Shared sign-in remains the default.
-- **Multiple Import Methods**: OAuth, Refresh Token, Plugin Sync
+- **Import accounts** using OAuth, refresh tokens, or plugin sync. Cockpit detects the sign-in method for each pasted token, text row, or JSON entry. It uses the official `agy` CLI to refresh and verify each account. If the CLI is missing or outdated, Cockpit submits legacy or unmarked tokens to Google OAuth and retrieves the account email from Google after a successful refresh. Unified sign-in still requires `agy`.
 - **Wake-up Tasks**: Schedule AI model wake-ups to trigger quota reset cycles in advance
 
 > ![Antigravity IDE Accounts](docs/images/antigravity_list.png)
@@ -116,6 +116,8 @@ Older IDE versions with separate SQLite sign-ins can run multiple instances unde
 #### 3.1 Codex Multi-Instance
 
 **Windows plugin sign-in**  Windows may open the default instance for a browser callback to `codex://`. If the initiating instance stays disconnected and the default instance logs `pending_state_missing`, start and finish the connection with the intended account in the default instance. For GitHub access in a separate instance, configure and authorize GitHub MCP Server (STDIO) there. This leaves the desktop GitHub plugin disconnected. Keep callback URLs private.
+
+**Codex loses connectivity when Cockpit exits**  For direct sign-in with an official account, select **Use client settings** in the account proxy settings and restart the Codex instance. **Force direct** also works on networks that allow direct access. Instances bound to the local API service still need Cockpit running to handle requests.
 
 Codex also supports parallel multi-instance usage. For example, open two Codex instances, bind different accounts, and handle different projects independently.
 
@@ -439,6 +441,28 @@ brew install --cask --force cockpit-tools
 
 ### 🛠️ Troubleshooting
 
+#### Missing local projects after switching Codex accounts?
+
+Check the view selector at the top left of the desktop app. If it shows ChatGPT (Work), switch back to **Codex** and check the project list before adding folders again. The two views can show different projects.
+
+If a conversation title appears but the messages are missing, check which instance and `CODEX_HOME` were in use before and after the switch. Sidebar entries and project sections hold references. Check the original instance and its backups for the messages before replacing any directories.
+
+#### Why does Codex lose connectivity when I quit Cockpit?
+
+For a regular subscription account, choose **Use client settings** in its proxy settings and restart Codex to use its own network settings. If the instance connects to API Service or a local protocol gateway, keep that service running. Changing the account proxy leaves the client's API endpoint unchanged.
+
+#### Why can't I move an active conversation to a specific account?
+
+Return to automatic selection so the original account can finish pending tool calls. To switch accounts immediately, start a new conversation. When reporting an error, include the error code, time and whether a plugin was active. Omit messages and tokens.
+
+#### How can I check unexpected Codex quota usage?
+
+Compare **Quota history → Details**, provider usage and the API Service request log in the same time zone. Filter by account, instance and source. Check internal scheduling, wakeups and account tests. Session Usage and the gateway can record the same request, so adding their totals may double-count usage. The gateway only sees requests routed through it. Redact email addresses, IPs and keys before sharing times, models, statuses and usage.
+
+#### How does WSL sync differ from the isolated WSL command?
+
+With WSL sync enabled and a directory configured, starting the default Windows instance with API Service also syncs its connection settings to that directory in the background. WSL must be able to reach the local service. **Isolated WSL command** selects a separate directory for the CLI in that terminal. It requires a separate first login and leaves desktop WSL connections unchanged.
+
 #### Windows: Codex setup incomplete
 
 For the specific `helper_sandbox_lock_failed` / `.sandbox-bin` access-denied failure, see the [temporary Codex sandbox recovery guide](docs/codex-windows-sandbox-recovery.md). This is an upstream Codex issue; the recovery tool is read-only by default and offers explicit ownership repair with rollback.
@@ -508,6 +532,19 @@ cockpit-cli account switch codebuddy_cn_cli "account-id" --json
 cockpit-cli api-service members --json
 cockpit-cli api-service add "codex-account-id" --json
 cockpit-cli api-service remove "service-member-account-id" --json
+cockpit-cli pelican start "codex-account-id-1" "codex-account-id-2" --prompt "shared test prompt" --model "gpt-6.3-astra" --effort low --json
+cockpit-cli pelican providers --json
+cockpit-cli pelican start "codex-account-id" --mode fingerprint --model "gpt-6.3-astra" --fingerprint-tokenizer --json
+cockpit-cli pelican start --mode fingerprint --provider-target "provider-id:api-key-id:model-id" --fingerprint-image --json
+cockpit-cli pelican active --json
+cockpit-cli pelican get "batch-id" --json
+cockpit-cli pelican history --json
+cockpit-cli pelican cancel "batch-id" --json
+cockpit-cli account tags "codex-account-id" --add "正常" --remove "降智" --json
+cockpit-cli account groups --json
+cockpit-cli account group add "正常" "codex-account-id" --json
+cockpit-cli account group remove "正常" "codex-account-id" --json
+cockpit-cli account group move --from "降智" --to "正常" "codex-account-id" --json
 ```
 
 - `account platforms` lists the supported target IDs. `account list` returns account IDs, display details, original plan names, and tags. Use an exact account ID from the selected target for quota and switching.
@@ -518,6 +555,8 @@ cockpit-cli api-service remove "service-member-account-id" --json
 - Both queries include `rateLimit` from existing model probe results and associated local WorkBuddy logs. Entries include the model when known, the expected reset time `resetAtMs`, and the confirmed recovery time `recoveredAtMs`. `reset_elapsed` means the expected reset time passed and recovery is pending confirmation. `not_observed` means there are no recent records. `unavailable` means the records could not be read. Queries do not trigger a model probe.
 - `account switch codebuddy_cn_cli` requires CodeBuddy Code CLI to be installed and a running Cockpit desktop version that supports this target. Use an account ID from the list to launch the Chinese-site CLI in Cockpit's configured terminal. The selection applies to that launch only. `cli_launch_dispatched` means the launch command was handed to the terminal.
 - `api-service members` returns the global member list with member and source IDs, routing mode, and paused status. `add` adds saved Codex accounts under the existing local access rules and reports added IDs and skip reasons. `remove` takes the member's `accountId`, reports the IDs it removed, and keeps the saved accounts.
+- `pelican start <account ID>... --prompt <prompt> --model <model> --effort <effort> [--concurrency N] --json` starts a Codex account test (Pelican test) in the desktop app and returns the batch ID immediately; the test consumes quota on the selected accounts. Add `--mode fingerprint` to run the model fingerprint detector instead: `--fingerprint-image` uses rendered prompt images, `--fingerprint-tokenizer` enables differential tokenizer probes, and repeatable `--provider-target "provider-id:api-key-id:model-id"` selects saved model-provider targets (provider-only tests do not need account IDs and may omit `--model`). Fingerprint tests ignore `--prompt` and may omit `--effort`. `pelican providers --json` lists saved provider, API-key and model targets without returning secrets. `pelican active`, `pelican get <batch ID>`, and `pelican history` inspect progress and results. `pelican cancel <batch ID>` stops a test. Benchmark tests require a desktop app that advertises `pelican_tests_v1`; fingerprint tests and the provider list require `pelican_fingerprint_v1`.
+- `account tags <account ID>... --add <tag> --remove <tag> --json` updates one or more Codex accounts' tags. Supply at least one `--add` or `--remove`. Tags are trimmed, lowercased, limited to 20 characters, and deduplicated; other existing tags are preserved. `account groups --json` lists Codex groups and member account IDs. `account group add/remove/move` changes membership by group ID or unique group name. Add and remove preserve other group memberships. Move uses `--from` and `--to`, transfers only selected accounts currently in the source group, and preserves unrelated groups. These operations require a desktop app that advertises `codex_account_organization_v1`.
 - The new commands write JSON to stdout. Use `--json` for compact, single-line output. Failures use a nonzero exit code and stderr. The original top-level `list` and `switch` retain their existing standalone platform support.
 
 #### Local MCP and Agent Skill
@@ -530,7 +569,7 @@ On macOS or Windows, install or update the command under **Settings → About �
 codex mcp add cockpit-tools -- "/absolute/path/to/cockpit-cli" mcp
 ```
 
-Account operations use the Cockpit desktop app running on the same machine, under the same OS user and data profile. The tools list platforms and accounts, read stored quota, request live refreshes, switch accounts, and list, add or remove Codex API Service members. `list_platforms` also works against the CLI's own supported target list. Switches can start or restart clients and return the actual effect and warnings.
+Account operations use the Cockpit desktop app running on the same machine, under the same OS user and data profile. The tools list platforms and accounts, read stored quota, request live refreshes, switch accounts, start, inspect and stop Codex account tests, and list, add or remove Codex API Service members. `list_platforms` also works against the CLI's own supported target list. Switches can start or restart clients and return the actual effect and warnings.
 
 Select **Export skill** to save `SKILL.md`, or run `cockpit-cli skill` to get the same [cockpit-local skill](skills/cockpit-local/SKILL.md). Save the file in a `cockpit-local` skill directory used by your client. The skill can use the connected MCP server or invoke the equivalent CLI commands with `--json`.
 
@@ -547,6 +586,33 @@ Select **Export skill** to save `SKILL.md`, or run `cockpit-cli skill` to get th
 If you find this project useful, consider supporting it here: [☕ Donate](docs/DONATE.en.md)
 
 Every bit of support helps sustain open-source development. Thank you!
+
+---
+
+## 👥 Core Contributors
+
+Thank you to the developers who have helped shape Cockpit Tools.
+
+<table>
+  <tr>
+    <td align="center" width="16%"><a href="https://github.com/puzi12138"><img src="https://github.com/puzi12138.png?size=120" width="60" alt="" /><br /><sub>puzi12138</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/fx-an"><img src="https://github.com/fx-an.png?size=120" width="60" alt="" /><br /><sub>fx-an</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/Jonesxq"><img src="https://github.com/Jonesxq.png?size=120" width="60" alt="" /><br /><sub>Jonesxq</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/lcpdeb"><img src="https://github.com/lcpdeb.png?size=120" width="60" alt="" /><br /><sub>lcpdeb</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/xhrxgr"><img src="https://github.com/xhrxgr.png?size=120" width="60" alt="" /><br /><sub>xhrxgr</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/kin001"><img src="https://github.com/kin001.png?size=120" width="60" alt="" /><br /><sub>kin001</sub></a></td>
+  </tr>
+  <tr>
+    <td align="center" width="16%"><a href="https://github.com/xdd666t"><img src="https://github.com/xdd666t.png?size=120" width="60" alt="" /><br /><sub>xdd666t</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/CLBF5201314"><img src="https://github.com/CLBF5201314.png?size=120" width="60" alt="" /><br /><sub>CLBF5201314</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/Ac-spider"><img src="https://github.com/Ac-spider.png?size=120" width="60" alt="" /><br /><sub>Ac-spider</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/mikessslx"><img src="https://github.com/mikessslx.png?size=120" width="60" alt="" /><br /><sub>mikessslx</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/whisperLiang"><img src="https://github.com/whisperLiang.png?size=120" width="60" alt="" /><br /><sub>whisperLiang</sub></a></td>
+    <td align="center" width="16%"><a href="https://github.com/SkyblueeeLabs"><img src="https://github.com/SkyblueeeLabs.png?size=120" width="60" alt="" /><br /><sub>SkyblueeeLabs</sub></a></td>
+  </tr>
+</table>
+
+[View all contributors →](https://github.com/jlcodes99/cockpit-tools/graphs/contributors)
 
 ---
 

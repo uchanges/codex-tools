@@ -78,7 +78,9 @@ fn newer_client_session(account: &WorkbuddyAccount, local: &WorkbuddyOAuthComple
         last_refresh(account.auth_raw.as_ref()),
         last_refresh(local.auth_raw.as_ref()),
     ) {
-        (Some(a), Some(b)) => b > a && new >= old,
+        (Some(a), Some(b)) => {
+            b > a && (new >= old || new.is_some_and(|end| end > chrono::Utc::now().timestamp_millis()))
+        }
         _ => new.is_some() && new > old,
     }
 }
@@ -236,12 +238,21 @@ fn desktop_owns_session(
     local: &WorkbuddyOAuthCompletePayload,
     running: impl FnOnce() -> bool,
 ) -> bool {
-    matches_reauthorization_target(account, local)
-        && local
-            .refresh_token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty())
-        && running()
+    if !matches_reauthorization_target(account, local)
+        || local.refresh_token.as_deref().is_none_or(|token| token.trim().is_empty())
+    {
+        return false;
+    }
+    // The official app cannot maintain a separate, newer OAuth session that
+    // exists only in Cockpit. Keep the desktop as owner for shared credentials
+    // and when rotation order cannot be established.
+    let stored_is_newer = last_refresh(account.auth_raw.as_ref())
+        .zip(last_refresh(local.auth_raw.as_ref()))
+        .is_some_and(|(stored, desktop)| stored > desktop);
+    let separate = account.access_token != local.access_token
+        && account.refresh_token.as_deref().is_some_and(|token| !token.trim().is_empty())
+        && account.refresh_token != local.refresh_token;
+    !(stored_is_newer && separate) && running()
 }
 
 // Called on the keeper's bounded blocking worker. A desktop-owned session is
@@ -311,6 +322,31 @@ fn reconcile(before: WorkbuddyAccount) -> Result<(WorkbuddyAccount, bool), Strin
         crate::modules::process::resolve_workbuddy_pid(None, None).is_some()
     });
     Ok((before, owned))
+}
+
+// Only look up the existing UID in this tenant. Never import a previously
+// unknown desktop account or use the logout marker as a login source.
+pub(crate) fn preserve_before_switch(local: &WorkbuddyOAuthCompletePayload) -> Result<(), String> {
+    let Some(uid) = local.uid.as_deref().filter(|v| !v.trim().is_empty()) else { return Ok(()) };
+    let identity = crate::modules::provider_identity::identity(
+        "workbuddy", Some(uid), "", local.enterprise_id.as_deref(),
+    );
+    let rows = crate::modules::provider_identity::matching_index(
+        &index_store()?, &identity, "", load_account_index_checked,
+    )?;
+    let mut owners = rows.accounts.iter().filter(|row| {
+        row.query_identity.as_ref().is_some_and(|key| {
+            key.subject == identity.subject && key.tenant == identity.tenant
+        })
+    });
+    let Some(row) = owners.next() else { return Ok(()) };
+    if owners.next().is_some() { return Ok(()) }
+    if let Some(account) = load_account(&row.id) {
+        if newer_client_session(&account, local) {
+            adopt(&account, local.clone())?;
+        }
+    }
+    Ok(())
 }
 
 fn adopt(
@@ -520,6 +556,21 @@ mod tests {
     }
 
     #[test]
+    fn desktop_session_replacement_can_shorten_the_lifetime() {
+        let mut old = fixture();
+        let now = chrono::Utc::now().timestamp_millis();
+        old.expires_at = Some(now + DAY);
+        old.auth_raw.as_mut().unwrap()["auth"]["lastRefreshTime"] = json!(now - 120_000);
+        let mut local = build_local_import_payload("new".into(), Some(json!({
+            "account":{"uid":"owner"},
+            "auth":{"accessToken":"new","refreshToken":"rotated","expiresAt":now+600_000,"lastRefreshTime":now}
+        })), None);
+        assert!(newer_client_session(&old, &local));
+        local.expires_at = Some(now - 10);
+        assert!(!newer_client_session(&old, &local));
+    }
+
+    #[test]
     fn only_newer_local_session_for_same_owner_and_tenant_is_adopted() {
         let account = fixture();
         let mut local = build_local_import_payload(
@@ -547,6 +598,26 @@ mod tests {
         local.uid = account.uid.clone();
         local.auth_raw.as_mut().unwrap()["auth"]["lastRefreshTime"] = json!(NOW - DAY);
         assert!(!newer_client_session(&account, &local));
+    }
+
+    #[test]
+    fn older_desktop_login_does_not_suppress_a_separate_reauthorization() {
+        let account = fixture();
+        let mut desktop = build_local_import_payload(
+            "previous".into(),
+            Some(json!({
+                "account":{"uid":"owner"},
+                "auth":{"refreshToken":"older", "lastRefreshTime":NOW-DAY}
+            })),
+            None,
+        );
+        assert!(!desktop_owns_session(&account, &desktop, || true));
+        assert!(!newer_client_session(&account, &desktop));
+        desktop.refresh_token = account.refresh_token.clone();
+        assert!(desktop_owns_session(&account, &desktop, || true));
+        desktop.refresh_token = Some("older".into());
+        desktop.auth_raw = None;
+        assert!(desktop_owns_session(&account, &desktop, || true));
     }
 
     #[tokio::test]

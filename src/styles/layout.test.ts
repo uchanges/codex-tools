@@ -72,3 +72,60 @@ test('classic sidebar synchronizes collapse transitions across rail, main wrappe
   const collapsedText = styles('.side-nav.side-nav-classic.side-nav-classic-collapsed .nav-item-text');
   assert.equal(collapsedText.opacity, '0');
 });
+
+test('windows custom header blends into background and clears main content below titlebar', () => {
+  const stylesheet = postcss.parse(readFileSync(new URL('./layout.css', import.meta.url), 'utf8'));
+  function styles(selector: string) {
+    const values: Record<string, string> = {};
+    stylesheet.walkRules(selector, (rule) => {
+      rule.walkDecls((declaration) => { values[declaration.prop] = declaration.value; });
+    });
+    return values;
+  }
+
+  assert.equal(styles('.app-container-windows')['--windows-titlebar-height'], '34px');
+  assert.equal(
+    styles('.app-container-windows.app-container-side-nav-classic')['--side-nav-classic-top-padding'],
+    '40px',
+  );
+  assert.equal(
+    styles('.app-container-windows > .main-wrapper')['margin-block-start'],
+    'var(--windows-titlebar-height)',
+  );
+  assert.match(styles('.windows-window-titlebar').background ?? '', /var\(--primary\)/);
+  assert.equal(styles('.windows-window-control')['-webkit-app-region'], 'no-drag');
+  assert.match(
+    styles('.app-container-windows .side-nav.side-nav-classic')['--side-nav-classic-top-padding-scaled'] ?? '',
+    /max\(\s*38px/,
+  );
+  assert.equal(
+    styles('.app-container-windows .side-nav:not(.side-nav-classic)').top,
+    'calc(50% + var(--windows-titlebar-height) / 2)',
+  );
+});
+
+test('Antigravity tables keep horizontal scrolling without changing gutter height when the overlay attaches', () => {
+  const sheet = postcss.parse(readFileSync(new URL('./pages/antigravity-token-usage.css', import.meta.url), 'utf8'));
+  const props = (selector: string) => {
+    const values: Record<string, string> = {};
+    sheet.walkRules(selector, rule => {
+      rule.walkDecls(decl => { values[decl.prop] = decl.value; });
+    });
+    return values;
+  };
+  assert.equal(props('.ag-token-table-wrap')['overflow-x'], 'auto');
+  const gutter = ' .ag-token-usage-panel .ag-token-table-wrap::-webkit-scrollbar';
+  assert.equal(props('body:has(> .app-scrollbars)' + gutter).height, '0');
+  assert.equal(props(gutter.trim()).height, undefined, 'retain the native scrollbar without the app overlay');
+});
+
+test('long account identities shrink inside the pool health list and keep row actions visible', () => {
+  const sheet = postcss.parse(readFileSync(new URL('../components/CodexAccountPoolHealthModal.css', import.meta.url), 'utf8'));
+  const styles = new Map<string, string>();
+  sheet.walkRules(rule => {
+    rule.walkDecls(decl => { styles.set(rule.selector + ':' + decl.prop, decl.value); });
+  });
+  assert.equal(styles.get('.codex-account-pool-health-list:grid-template-columns'), 'minmax(0, 1fr)');
+  assert.equal(styles.get('.codex-account-pool-health-item-identity strong:text-overflow'), 'ellipsis');
+  assert.equal(styles.get('.codex-account-pool-health-item-primary > .btn:flex-shrink'), '0');
+});

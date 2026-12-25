@@ -37,6 +37,8 @@ mod native_handoff;
 mod continuation;
 #[path = "acp_client_tools.rs"]
 mod native_tools;
+#[path = "workbuddy_catalog_selection.rs"]
+mod catalog_selection;
 
 const LAUNCHER: &str = include_str!("workbuddy_delegate_launcher.cjs");
 const MAX_ACTORS: usize = 8;
@@ -194,6 +196,7 @@ struct Core {
     rpc_waiting: HashSet<String>,
     rpc_results: HashMap<String, Value>,
     session: String,
+    fresh_session: bool,
     compact_available: bool,
     compacting: bool,
     model_verified: bool,
@@ -211,6 +214,7 @@ struct Core {
     // post-document async work. InterruptedUsage consumes it on cancellation.
     pending_usage: Option<Value>,
     usage_updates: TurnUsage,
+    handoffs: super::acp_handoff_usage::Handoffs,
     generation: super::acp_usage::GenerationTime,
     context: super::acp_usage::ContextGauge,
     images: VecDeque<(Value, Value)>,
@@ -332,6 +336,7 @@ impl Default for Core {
             rpc_waiting: HashSet::new(),
             rpc_results: HashMap::new(),
             session: String::new(),
+            fresh_session: false,
             compact_available: false,
             compacting: false,
             model_verified: false,
@@ -347,6 +352,7 @@ impl Default for Core {
             usage: None,
             pending_usage: None,
             usage_updates: TurnUsage::default(),
+            handoffs: Default::default(),
             generation: Default::default(),
             context: Default::default(),
             images: VecDeque::new(),
@@ -1103,7 +1109,8 @@ impl Registry {
         &self,
         caller_id: &str,
         response_id: &str,
-    ) -> Result<bool, ServiceError> {
+        usage: Option<Value>,
+    ) -> Result<Option<Value>, ServiceError> {
         let entry = {
             let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
             let id = index.responses.get(response_id).ok_or_else(expired)?;
@@ -1118,7 +1125,16 @@ impl Registry {
             .and_then(|actor| actor.as_ref().ok())
             .ok_or_else(expired)?;
         let mut core = actor.core.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(core.accounting.insert(response_id.to_string()))
+        if !core.accounting.insert(response_id.to_string()) {
+            return Ok(None);
+        }
+        let core = &mut *core;
+        if !core.ready && core.latest_response.as_deref() == Some(response_id) {
+            return Ok(Some(core.handoffs.handoff(
+                &core.usage_updates.keyed, core.generation.milliseconds(),
+            )));
+        }
+        Ok(core.handoffs.settle(usage).or_else(|| Some(json!({"acp":{}}))))
     }
 
     pub(super) async fn shutdown(&self) {
@@ -1240,7 +1256,8 @@ impl Drop for InterruptedUsage<'_> {
                 return;
             }
             let previous = core.pending_usage.take().or(core.usage.take());
-            core.usage_updates.interrupted(previous, &Value::Null)
+            let measured = core.usage_updates.interrupted(previous, &Value::Null);
+            core.handoffs.settle(measured)
         };
         if let Some(usage) = measured {
             (self.capture)(usage);
@@ -1795,6 +1812,7 @@ impl Actor {
         } else {
             None
         };
+        let fresh_session = restored.is_none();
         let (mut new, session) = if let Some(restored) = restored {
             restored
         } else {
@@ -1807,6 +1825,7 @@ impl Actor {
         {
             let mut core = actor.core.lock().unwrap_or_else(|e| e.into_inner());
             core.session = session.clone();
+            core.fresh_session = fresh_session;
             core.capsule_owner = actor.entry.upgrade().and_then(|e| e.capsule_owner.clone());
             if let Some(observed) = core.rpc_results.get("catalog") {
                 for key in ["models", "configOptions"] {
@@ -2134,7 +2153,7 @@ impl Actor {
                         core.generation.fragment(Instant::now());
                         core.event_bytes += received;
                         core.activity("model_output");
-                        if !self.antigravity || core.display.quota_candidate().is_none() {
+                        if !self.antigravity || core.display.notice_candidate().is_none() {
                             self.published.store(true, std::sync::atomic::Ordering::Release);
                         }
                         if core.event_bytes > MAX_FRAME {
@@ -2181,7 +2200,9 @@ impl Actor {
                 return Err(conflict());
             }
             if self.antigravity {
-                if let Some(error) = core.display.quota_candidate().and_then(antigravity_acp::quota_notice) {
+                if let Some(error) = core.display.notice_candidate().and_then(antigravity_acp::terminal_notice) {
+                    let previous = core.usage.take();
+                    core.usage = core.usage_updates.interrupted(previous, &frame["result"]);
                     return Err(error);
                 }
             }
@@ -2434,6 +2455,7 @@ impl Actor {
             Some(acp_prompt::History::prepare(history, images, embedded, body)?)
         } else {None};
         let mut outgoing = Vec::new();
+        let mut new_session_usage = None;
         let mut changed = Default::default();
         let mut registrations = Vec::new();
         // ACP can fill its own window before Codex reaches its local limit.
@@ -2652,6 +2674,10 @@ impl Actor {
                 core.display = Display::default();
                 core.usage = None;
                 core.usage_updates = TurnUsage::default();
+                core.handoffs = Default::default();
+                if self.antigravity {
+                    new_session_usage = Some((core.session.clone(), std::mem::take(&mut core.fresh_session)));
+                }
                 core.generation = Default::default();
                 core.updates = acp_updates::Updates::default();
                 core.event_bytes = 0;
@@ -2724,6 +2750,10 @@ impl Actor {
                 "WorkBuddy declined a tool list update. Discovered tools remain available via call_discovered_tool",
             );
         }
+        if let Some((session, fresh)) = new_session_usage {
+            let cursor = super::acp_handoff_usage::Cursor::start(&self.profile_dir, &session, fresh).await;
+            self.core.lock().unwrap_or_else(|e| e.into_inner()).handoffs.cursor = cursor;
+        }
         for mut frame in outgoing {
             if !self.antigravity && frame["result"]["status"] == "success" {
                 if let Some(mut images) = acp_content::workbuddy_images(&mut frame["result"]) {
@@ -2780,6 +2810,15 @@ impl Actor {
             match document {
                 Ok(Some(mut document)) => {
                     if self.antigravity {
+                        let cursor = {
+                            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                            if core.ready { None } else { core.handoffs.cursor.clone() }
+                        };
+                        if let Some(cursor) = cursor {
+                            if let Some((next, sample)) = cursor.read().await {
+                                self.core.lock().unwrap_or_else(|e| e.into_inner()).handoffs.record(next, sample);
+                            }
+                        }
                         if let Some(used) = super::acp_usage::antigravity_sample_needed(&document["usage"]) {
                             let session = self.core.lock().unwrap_or_else(|e| e.into_inner()).session.clone();
                             // No actor lock across SQLite I/O. A missing measurement
@@ -2913,7 +2952,7 @@ impl Actor {
         let plan_only = !calls.is_empty() && calls.iter().all(|(id,_)|core.pending[id].rpc_id.is_null())
             && !progress.is_some_and(Progress::started);
         if !calls.is_empty() && !plan_only {core.display.before_tools();}
-        let pending_notice = self.antigravity && !terminal && core.display.quota_candidate().is_some();
+        let pending_notice = self.antigravity && !terminal && core.display.notice_candidate().is_some();
         if progress.is_some() && !plan_only && !pending_notice {
             *batch = core.display.flush(terminal);
         }
@@ -3100,69 +3139,6 @@ impl Actor {
         result
     }
 
-    async fn configure_selection(&self, model: &str, effort: &str) -> Result<(), ServiceError> {
-        let (session, mut catalog) = {
-            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.model_verified = false;
-            (core.session.clone(), core.rpc_results.get("catalog").cloned().unwrap_or_default())
-        };
-        if !model.is_empty() && antigravity_acp::current_model(&catalog) != Some(model) {
-            let option_id = antigravity_acp::model_config(&catalog)
-                .and_then(|option| option["id"].as_str())
-                .or_else(|| self.antigravity.then_some("model"));
-            if let Some(id) = option_id {
-                let updated = self.rpc("session/set_config_option", json!({
-                    "sessionId": session, "configId": id, "value": model,
-                })).await?;
-                if antigravity_acp::current_model(&updated) != Some(model) {
-                    return Err(error(400, "acp_model_unavailable", "The agent did not activate the selected model"));
-                }
-                catalog["configOptions"] = updated["configOptions"].clone();
-            } else {
-                self.rpc("session/set_model", json!({"sessionId": session, "modelId": model})).await?;
-                let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(updated) = core.rpc_results.get("catalog") {
-                    catalog = updated.clone();
-                }
-            }
-            catalog["models"]["currentModelId"] = json!(model);
-        }
-        if !effort.is_empty() {
-            let unavailable = || error(400, "acp_effort_unavailable",
-                "The selected model does not support this reasoning effort");
-            let option = effort_config(&catalog).ok_or_else(unavailable)?;
-            if option["currentValue"] != effort {
-                let id = option["id"].as_str().ok_or_else(unavailable)?;
-                let updated = self.rpc("session/set_config_option", json!({
-                    "sessionId": session, "configId": id, "value": effort,
-                })).await?;
-                if !effort_config(&updated).is_some_and(|option| option["currentValue"] == effort) {
-                    return Err(unavailable());
-                }
-                catalog["configOptions"] = updated["configOptions"].clone();
-            }
-        }
-        if !self.antigravity && !model.is_empty() {
-            validate_catalog(&catalog, model, effort)?;
-        }
-        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        if !core.model.is_empty() && core.model != model {
-            core.context = Default::default();
-            core.runtime_info_sent = false;
-        }
-        if core.context.max_tokens.is_none() {
-            core.context.max_tokens = catalog["models"]["availableModels"].as_array()
-                .and_then(|models| models.iter().find(|entry| entry["modelId"] == model))
-                .and_then(crate::models::codex_local_access::AcpPoolModel::advertised_window)
-                .map(|window| window as u64);
-        }
-        core.rpc_results.insert("catalog".into(), catalog);
-        core.model = model.to_owned();
-        core.effort = effort.to_owned();
-        core.model_verified = true;
-        Ok(())
-    }
-
     async fn discover_antigravity_efforts(&self, catalog: &mut Value) -> Result<(), ServiceError> {
         let Some(option) = antigravity_acp::model_config(catalog) else { return Ok(()); };
         let Some(option_id) = option["id"].as_str().map(str::to_owned) else { return Ok(()); };
@@ -3345,74 +3321,6 @@ pub(super) fn semantic(item: &Value) -> Value {
         }
         _ => item.clone(),
     }
-}
-
-fn effort_config(new: &Value) -> Option<&Value> {
-    new["configOptions"].as_array().and_then(|options| {
-        options.iter().find(|item| {
-            item["id"].as_str().is_some_and(|id| {
-                matches!(
-                    id,
-                    "thinking" | "thought_level" | "reasoning_effort" | "effort" | "thinkingLevel"
-                )
-            }) || item["category"].as_str().is_some_and(|category| {
-                matches!(
-                    category,
-                    "thought_level" | "thinking" | "reasoning" | "effort"
-                )
-            })
-        })
-    })
-}
-
-fn validate_catalog(new: &Value, model: &str, effort: &str) -> Result<(), ServiceError> {
-    // A catalog alias is not a pinned upstream model, even when the CLI marks
-    // that alias as current and advertises supported efforts for it.
-    if ["auto", "default", "enabled"]
-        .iter()
-        .any(|alias| model.eq_ignore_ascii_case(alias))
-    {
-        return Err(error(400, "workbuddy_model_unavailable", "Select an explicit WorkBuddy model; automatic or default model aliases are not permitted"));
-    }
-    let selected_model = new["models"]["availableModels"]
-        .as_array()
-        .and_then(|models| models.iter().find(|item| item["modelId"] == model));
-    if selected_model.is_none() || new["models"]["currentModelId"] != model {
-        return Err(error(400, "workbuddy_model_unavailable", "The explicitly selected WorkBuddy model is absent or not active in the current CLI catalog"));
-    }
-    if effort.is_empty() {
-        return Ok(());
-    }
-    if matches!(effort, "enabled" | "default" | "auto")
-        || !selected_model.unwrap()["_meta"]["effortOptions"]
-            .as_array()
-            .is_some_and(|options| {
-                options
-                    .iter()
-                    .any(|value| value.as_str() == Some(effort) || value["value"] == effort)
-            })
-    {
-        return Err(error(
-            400,
-            "workbuddy_effort_unavailable",
-            "The explicitly selected effort is not supported by this actual model",
-        ));
-    }
-    let choice = effort_config(new);
-    let allowed = choice.is_some_and(|choice| {
-        choice["options"]
-            .as_array()
-            .is_some_and(|options| options.iter().any(|option| option["value"] == effort))
-            && choice["currentValue"] == effort
-    });
-    if !allowed {
-        return Err(error(
-            400,
-            "workbuddy_effort_unavailable",
-            "The explicitly selected effort is absent or not active in the current model catalog",
-        ));
-    }
-    Ok(())
 }
 
 fn actual_usage(result: &Value) -> Option<Value> {

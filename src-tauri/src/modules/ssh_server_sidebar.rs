@@ -1,4 +1,4 @@
-//! Restore references to existing SSH bookmarks and local pins. Never copy
+//! Restore references to local projects, SSH bookmarks and pins. Never copy
 //! whole owner scopes, private thread lists or account IDs between accounts.
 use super::{identity, sqlite_error, Connection, StateResult, Value};
 use rusqlite::{OpenFlags, OptionalExtension};
@@ -9,9 +9,8 @@ use std::time::Duration;
 const SECTIONS: &str = "sidebar-custom-sections-v3";
 const PINNED: &str = "unified-sidebar-pinned-order-v1";
 const THREAD_ORDER: &str = "app-server-pinned-thread-order-v1";
-type Projects = BTreeSet<String>;
 
-pub(super) fn saved_projects(state: &Value) -> Projects {
+fn saved_ssh_projects(state: &Value) -> BTreeSet<String> {
     let aliases: BTreeSet<_> = state[identity::CONNECTIONS]
         .as_array()
         .into_iter()
@@ -129,14 +128,14 @@ fn local_id(section: &Value) -> Option<&str> {
 
 pub(super) fn restore_sections(
     db: &Connection,
+    profile: &Path,
     state: &Value,
     next: &str,
-    projects: &Projects,
 ) -> StateResult<bool> {
     let Some(active) = identity::renderer_owner(state) else {
         return Ok(false);
     };
-    if next == identity::SIGNED_OUT_OWNER || active == next || projects.is_empty() {
+    if next == identity::SIGNED_OUT_OWNER || active == next {
         return Ok(false);
     }
     let dest = identity::scoped_owner_atoms_key(next);
@@ -149,17 +148,30 @@ pub(super) fn restore_sections(
     let Some(groups) = sections(&mut target) else {
         return Ok(false);
     };
+    // Like project order, local membership follows the outgoing renderer.
+    // After sign-out there is no current local layout to import.
+    let local = if active == identity::SIGNED_OUT_OWNER {
+        Default::default()
+    } else {
+        crate::modules::codex_session_visibility::local_section_project_ids(profile, state)
+    };
+    let ssh = saved_ssh_projects(state);
+    if local.is_empty() && ssh.is_empty() {
+        return Ok(false);
+    }
+    let is_local = |key: &str| {
+        key.strip_prefix(PROJECT_PREFIX)
+            .is_some_and(|id| local.contains(id))
+    };
     let mut assigned = BTreeSet::new();
     let mut available = BTreeSet::new();
     for group in groups.iter() {
         let Some(items) = group["itemKeys"].as_array() else {
             return Ok(false);
         };
-        if items.is_empty() {
-            if let Some(id) = local_id(group) {
-                if !available.insert(id) {
-                    return Ok(false);
-                }
+        if let Some(id) = local_id(group) {
+            if !available.insert(id) {
+                return Ok(false);
             }
         }
         assigned.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
@@ -218,7 +230,7 @@ pub(super) fn restore_sections(
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if !projects.contains(key) || assigned.contains(key) {
+                if assigned.contains(key) || (!is_local(key) && !ssh.contains(key)) {
                     continue;
                 }
                 let previous = placements
@@ -248,21 +260,21 @@ pub(super) fn restore_sections(
     }
     let mut changed = false;
     for group in groups {
-        if !group["itemKeys"].as_array().is_some_and(Vec::is_empty) {
-            continue;
-        }
         let Some(keys) = local_id(group).and_then(|id| orders.remove(id)) else {
             continue;
         };
-        let items: Vec<_> = keys
-            .into_iter()
-            .filter(|key| !assigned.contains(key))
-            .map(Value::String)
-            .collect();
-        if !items.is_empty() {
-            group["itemKeys"] = Value::Array(items);
-            changed = true;
-        }
+        let Some(items) = group["itemKeys"].as_array_mut() else {
+            continue;
+        };
+        // SSH restoration remains empty-only. Append local additions without
+        // reordering the destination or moving a project from another section.
+        let before = items.len();
+        items.extend(
+            keys.into_iter()
+                .filter(|key| !assigned.contains(key) && (before == 0 || is_local(key)))
+                .map(Value::String),
+        );
+        changed |= items.len() != before;
     }
     if changed {
         db.execute(
@@ -270,6 +282,116 @@ pub(super) fn restore_sections(
             (target.to_string(), dest, SECTIONS),
         )
         .map_err(sqlite_error)?;
+    }
+    Ok(changed)
+}
+
+const PROJECT_ORDER: &str = "unified-sidebar-project-order-v1";
+const PROJECT_PREFIX: &str = "codex:project:";
+const EXPANDED: &str = "sidebar-project-expanded-v1-codex:";
+const LIST_EXPANDED: &str = "sidebar-project-list-expanded-v1";
+
+fn project_layout(db: &Connection, scope: &str) -> StateResult<BTreeMap<String, String>> {
+    let mut query = db
+        .prepare(
+            "SELECT key,value FROM settings WHERE scope=?1 AND
+         (key IN (?2,?3) OR key GLOB 'sidebar-project-expanded-v1-codex:*')",
+        )
+        .map_err(sqlite_error)?;
+    let rows = query
+        .query_map((scope, PROJECT_ORDER, LIST_EXPANDED), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(sqlite_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(sqlite_error)
+}
+
+pub(super) fn sync_local_layout(db: &Connection, state: &Value, next: &str) -> StateResult<bool> {
+    let (Some(active), Some(local)) = (
+        identity::renderer_owner(state),
+        state["local-projects"].as_object(),
+    ) else {
+        return Ok(false);
+    };
+    if active == next
+        || active == identity::SIGNED_OUT_OWNER
+        || next == identity::SIGNED_OUT_OWNER
+        || local.is_empty()
+    {
+        return Ok(false);
+    }
+    let dest = identity::scoped_owner_atoms_key(next);
+    let source = project_layout(db, &identity::scoped_owner_atoms_key(active))?;
+    let target = project_layout(db, &dest)?;
+    let mut changed = false;
+    let mut write = db
+        .prepare(
+            "INSERT INTO settings(scope,key,value) VALUES (?1,?2,?3)
+         ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",
+        )
+        .map_err(sqlite_error)?;
+    let order = |layout: &BTreeMap<String, String>| match layout.get(PROJECT_ORDER) {
+        Some(raw) => serde_json::from_str::<Vec<String>>(raw).ok(),
+        None => Some(Vec::new()),
+    };
+    if let (Some(from), Some(to)) = (order(&source), order(&target)) {
+        let is_local = |item: &str| {
+            item.strip_prefix(PROJECT_PREFIX)
+                .is_some_and(|id| local.contains_key(id))
+        };
+        // Desktop appends projects absent from the owner's saved order.
+        let fallback = state["project-order"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| format!("{PROJECT_PREFIX}{id}"));
+        let mut seen = BTreeSet::new();
+        let mut items = from
+            .into_iter()
+            .chain(fallback)
+            .chain(to.iter().cloned())
+            .filter(|item| is_local(item) && seen.insert(item.clone()));
+        // Only replace local slots. Never import another owner's private entries.
+        let mut merged = Vec::new();
+        for item in &to {
+            if !is_local(item) {
+                merged.push(item.clone());
+            } else if let Some(value) = items.next() {
+                merged.push(value);
+            }
+        }
+        merged.extend(items);
+        if merged != to {
+            write
+                .execute((&dest, PROJECT_ORDER, serde_json::json!(merged).to_string()))
+                .map_err(sqlite_error)?;
+            changed = true;
+        }
+    }
+    let keys = local
+        .keys()
+        .map(|id| format!("{EXPANDED}{id}"))
+        .chain(std::iter::once(LIST_EXPANDED.to_owned()));
+    for key in keys {
+        if source.get(&key) == target.get(&key) {
+            continue;
+        }
+        match source.get(&key).map(String::as_str) {
+            Some(value @ ("true" | "false" | "null")) => {
+                write.execute((&dest, &key, value)).map_err(sqlite_error)?;
+            }
+            None => {
+                // Missing means the native default, not the destination's last choice.
+                db.execute(
+                    "DELETE FROM settings WHERE scope=?1 AND key=?2",
+                    (&dest, &key),
+                )
+                .map_err(sqlite_error)?;
+            }
+            _ => continue,
+        }
+        changed = true;
     }
     Ok(changed)
 }

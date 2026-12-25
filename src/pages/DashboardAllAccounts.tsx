@@ -26,7 +26,8 @@ export function dashboardAccountCards<Account extends { id: string }>(
   }));
 }
 
-export function DashboardAllAccounts({ accounts, loading }: {
+export function DashboardAllAccounts({ accounts, loading, unavailable }: {
+  unavailable?: boolean;
   accounts: AccountCard[];
   loading: boolean;
 }) {
@@ -52,8 +53,8 @@ export function DashboardAllAccounts({ accounts, loading }: {
         <div className="workspace-collection-state">
           <span className="workspace-state-mark"><Inbox size={18} aria-hidden="true" /></span>
           <div>
-            <strong>{t('dashboard.workspace.noAccounts', 'No accounts yet')}</strong>
-            <p>{t('dashboard.workspace.noAccountsHint', 'Add or import an account to see its quota here.')}</p>
+            <strong>{unavailable ? t('dashboard.readUnavailable') : t('dashboard.workspace.noAccounts', 'No accounts yet')}</strong>
+            {!unavailable && <p>{t('dashboard.workspace.noAccountsHint', 'Add or import an account to see its quota here.')}</p>}
           </div>
         </div>
       )}
