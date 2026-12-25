@@ -12,6 +12,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [1.6.9] - 2026-12-25
 
+### codex tools release notes
+
+This release integrates upstream v1.6.6–v1.6.9 while retaining the streamlined Codex, Codex API Service and Antigravity workspace and this repository’s independent update channel.
+
+- **Codex session recovery:** Opt in per session to resume a turn interrupted by quota exhaustion in the default desktop instance. The original account and workspace must still match.
+- **Account management:** Search Codex accounts by local nickname and prioritize accounts by reset credit availability when switching. The dashboard keeps existing data and offers a retry if a read fails.
+- **Remote environments:** Manage remote Codex and Antigravity accounts over SSH and switch between local and remote environments in the sidebar.
+- **Antigravity API:** Create, copy or revoke dedicated keys from the account overview. These keys only grant access to Antigravity ACP models in the pool.
+- **Interface:** Appearance and platform settings now have separate tabs. Narrow windows group secondary actions under More, and Windows has a custom title bar.
+
+---
+
+### Upstream changes (including platforms not enabled in this build)
+
 ### Added
 
 - A selected session in the default Codex desktop instance can resume when the original account’s quota returns. This is off by default and only resumes an observed turn interrupted by quota exhaustion when the account and workspace still match. The settings scroll inside the dialog, keeping Save and Cancel in reach. [#3989](https://github.com/jlcodes99/cockpit-tools/pull/3989)
